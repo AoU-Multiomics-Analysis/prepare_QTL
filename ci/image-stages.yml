@@ -662,6 +662,7 @@ workflow_groups:
   - workflows/methylation/MethBat_jointseg_chromosome_subsets.wdl
   - workflows/methylation/MethBat_jointseg_bychromosome.wdl
   - workflows/methylation/MethBat_jointseg_merge.wdl
+  - workflows/methylation/MethBat_jointseg_genomewide.wdl
   stages: []
   policy: external_images_manual
 - paths:
