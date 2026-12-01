@@ -49,6 +49,12 @@ workflows:
   - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/MethBat_jointseg_chromosome_subsets.wdl
     name: MethBat_jointseg_chromosome_subsets
+  - subclass: WDL
+    primaryDescriptorPath: /workflows/methylation/MethBat_jointseg_bychromosome.wdl
+    name: MethBat_jointseg_bychromosome
+  - subclass: WDL
+    primaryDescriptorPath: /workflows/methylation/MethBat_jointseg_merge.wdl
+    name: MethBat_jointseg_merge
   - subclass: WDL 
     primaryDescriptorPath: /workflows/common/calculate_phenotypePCs.wdl
     name: calculate_phenotypePCs
