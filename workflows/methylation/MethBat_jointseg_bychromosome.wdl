@@ -36,6 +36,8 @@ workflow MethBat_jointseg {
 
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
+        Boolean profile_samples = false
+        Int profile_parallelism = 4
 
         RuntimeAttr? runtime_attr_override
     }
@@ -84,6 +86,8 @@ workflow MethBat_jointseg {
             gcs_billing_project = gcs_billing_project,
             condense_bed_labels = condense_bed_labels,
             enable_nodata_segments = enable_nodata_segments,
+            profile_samples = profile_samples,
+            profile_parallelism = profile_parallelism,
             runtime_attr_override = runtime_attr_override
     }
 
@@ -92,6 +96,9 @@ workflow MethBat_jointseg {
         File combined_methyl_bedgraph = MethBat_joint_segmentation.combined_methyl_bedgraph
         File asm_bedgraph = MethBat_joint_segmentation.asm_bedgraph
         File jointseg_log = MethBat_joint_segmentation.jointseg_log
+        File? profile_bed = MethBat_joint_segmentation.profile_bed
+        File? profile_table = MethBat_joint_segmentation.profile_table
+        File? region_summary = MethBat_joint_segmentation.region_summary
     }
 }
 
@@ -114,32 +121,63 @@ task MethBat_joint_segmentation {
         String? gcs_billing_project
         Boolean condense_bed_labels
         Boolean enable_nodata_segments
+        Boolean profile_samples = false
+        Int profile_parallelism = 4
         RuntimeAttr? runtime_attr_override
     }
 
     command <<<
         set -euo pipefail
 
+        read_job_value() {
+            local value
+            {
+                IFS= read -r value || return 1
+                if IFS= read -r _; then
+                    echo "ERROR expected one line in $1" >&2
+                    return 1
+                fi
+            } < "$1"
+            printf '%s' "${value}"
+        }
+
+        run_prefix="$(read_job_value '~{write_lines([prefix])}')"
+        chromo="$(read_job_value '~{write_lines([chromo])}')"
+        billing="$(read_job_value '~{write_lines([select_first([gcs_billing_project, ""])])}')"
+        manifest_path="$(read_job_value '~{write_lines([manifest_file])}')"
         mkdir -p output input_cpg tmp_fetch
-        cohort_tsv="output/~{prefix}.cohort.tsv"
-        log_file="output/~{prefix}.jointseg.log"
-        billing="~{if defined(gcs_billing_project) then gcs_billing_project else ""}"
-        chromo="~{chromo}"
+        cohort_tsv="output/${run_prefix}.cohort.tsv"
+        log_file="output/${run_prefix}.jointseg.log"
 
         # Wait for tee to flush the log before Cromwell collects the output.
         (
 
         log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"; }
 
-        log "start joint-seg chromo=${chromo} prefix=~{prefix}"
+        log "start joint-seg chromo=${chromo} prefix=${run_prefix}"
         log "requested threads=~{threads} mem_gb=~{mem_gb} disk_gb=~{disk_gb} download_parallelism=~{download_parallelism}"
 
         if (( ~{download_parallelism} < 1 || ~{threads} < 1 )); then
             log "ERROR threads and download_parallelism must be positive"
             exit 1
         fi
+        export PROFILE_SAMPLES="~{profile_samples}"
+        if [[ "${PROFILE_SAMPLES}" == true ]]; then
+            if (( ~{profile_parallelism} < 1 )); then
+                log "ERROR profile_parallelism must be positive"
+                exit 1
+            fi
+            if ! command -v bgzip >/dev/null || ! command -v tabix >/dev/null; then
+                log "ERROR profiling requires bgzip and tabix in the task image"
+                exit 1
+            fi
+        fi
 
         # Validate the TSV before staging. AWK preserves empty tab-separated fields.
+        if [[ "${manifest_path}" == gs://* || ! -r "${manifest_path}" ]]; then
+            log "ERROR localization failed for manifest: ${manifest_path}"
+            exit 1
+        fi
         printf 'identifier\tfilename\tlabels\n' > "${cohort_tsv}"
         : > fetch_jobs.tsv
         LC_ALL=C awk -F '\t' -v cohort="${cohort_tsv}" '
@@ -170,7 +208,7 @@ task MethBat_joint_segmentation {
                     exit 1
                 }
             }
-        ' "~{manifest_file}" > fetch_jobs.tsv
+        ' "${manifest_path}" > fetch_jobs.tsv
 
         export CHROMO="${chromo}" BILLING="${billing}" ALLOW_FALLBACK="~{allow_full_file_fallback}"
         export FETCH_TMP="${PWD}/tmp_fetch" TOKEN_FILE="${PWD}/tmp_fetch/gcs_token" TOKEN_SH="${PWD}/token.sh"
@@ -225,6 +263,14 @@ set -euo pipefail
 identifier="$1"; src="$2"; out="$3"
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
+compress_slice() {
+    if [[ "${PROFILE_SAMPLES}" == true ]]; then
+        bgzip -l 1 -c
+    else
+        gzip -1 -c
+    fi
+}
+
 if [[ "${src}" != gs://* && "${src}" != /* ]]; then
     src="${PWD}/${src}"
 fi
@@ -250,7 +296,7 @@ if [[ "${USE_TABIX}" == "1" ]]; then
     attempts=1
     if [[ "${src}" == gs://* ]]; then attempts=3; fi
     for (( attempt=1; attempt<=attempts; attempt++ )); do
-        if ( cd "${work}" && tabix -h "${src}" "${CHROMO}" ) | gzip -1 -c > "${tmp}"; then
+        if ( cd "${work}" && tabix -h "${src}" "${CHROMO}" ) | compress_slice > "${tmp}"; then
             method=tabix
             break
         fi
@@ -274,11 +320,15 @@ if [[ "${method}" == none ]]; then
         cat "${src}"
     fi | gzip -dc \
        | LC_ALL=C awk -v c="${CHROMO}" 'BEGIN{OFS="\t"} $1 ~ /^#/ || $1==c {print}' \
-       | gzip -1 -c > "${tmp}"
+       | compress_slice > "${tmp}"
     method=stream
 fi
 
 mkdir -p "${out%/*}"
+if [[ "${PROFILE_SAMPLES}" == true ]]; then
+    tabix -p bed "${tmp}"
+    mv -f "${tmp}.tbi" "${out}.tbi"
+fi
 mv -f "${tmp}" "${out}"
 if [[ "${method}" == stream ]]; then
     printf 'stream\n' >> "${FETCH_TMP}/methods.txt"
@@ -326,8 +376,8 @@ FETCH
         python3 - "${chromo}" methbat joint-segment \
             -t ~{threads} \
             --input-collection "${cohort_tsv}" \
-            --output-prefix "output/~{prefix}" \
-            "${extra_args[@]}" <<'PYTHON'
+            --output-prefix "output/${run_prefix}" \
+            ${extra_args[@]+"${extra_args[@]}"} <<'PYTHON'
 import gzip
 from pathlib import Path
 import resource
@@ -349,8 +399,227 @@ print(f"segment_seconds={time.monotonic() - start:.1f} methbat_peak_rss_kib={pea
 sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
 PYTHON
 
-        log "output_disk_kib=$(du -sk output | cut -f 1)"
         log "methbat joint-segment finished"
+        if [[ "${PROFILE_SAMPLES}" == true ]]; then
+            log "starting methbat profile"
+            python3 - "${cohort_tsv}" "output/${run_prefix}" "${chromo}" \
+                "~{profile_parallelism}" "~{threads}" <<'PYTHON_PROFILE'
+import csv
+import gzip
+from itertools import groupby
+from math import isfinite, nan
+from operator import itemgetter
+from pathlib import Path
+from statistics import fmean, stdev
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from tempfile import TemporaryDirectory
+
+
+def write_regions(bed, output, chromosome):
+    regions = {}
+    with open(bed) as handle:
+        for line in handle:
+            if line.startswith("#") or not line.strip():
+                continue
+            chrom, start, end, label = line.rstrip("\r\n").split("\t")[:4]
+            start, end = int(start), int(end)
+            if chrom != chromosome or start < 0 or end <= start:
+                raise ValueError(f"Unexpected region in {bed}: {chrom}:{start}-{end}")
+            regions.setdefault((start, end), set()).add(label)
+    records = []
+    with open(output, "w", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(("chrom", "start", "end", "cpg_label"))
+        for (start, end), labels in sorted(regions.items()):
+            region_id = f"{chromosome}:{start}-{end}"
+            writer.writerow((chromosome, start, end, region_id))
+            records.append((region_id, chromosome, start, end, ";".join(sorted(labels))))
+    return records
+
+
+def number(row, key):
+    value = row[key].strip()
+    if value.upper() in ("", "NA", "NAN"):
+        return None
+    parsed = float(value)
+    if not isfinite(parsed):
+        raise ValueError(f"Nonfinite value in profile field {key}: {value}")
+    return parsed
+
+
+def has_coverage(prefix):
+    with gzip.open(prefix + ".combined.bed.gz", "rb") as handle:
+        return any(line.strip() and not line.startswith(b"#") for line in handle)
+
+
+def profile_sample(sample, regions_path, region_ids, scratch):
+    identifier, prefix = sample["identifier"], sample["filename"]
+    if not region_ids or not has_coverage(prefix):
+        return {}
+    with TemporaryDirectory(dir=scratch) as work:
+        output = Path(work) / "profile.tsv"
+        try:
+            subprocess.run(
+                ["methbat", "profile", "--input-prefix", prefix, "--input-regions",
+                 str(regions_path), "--output-region-profile", str(output)],
+                check=True, stdout=subprocess.DEVNULL,
+            )
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(f"MethBat profile failed for sample {identifier}: exit {error.returncode}") from error
+        result = {}
+        with output.open(newline="") as handle:
+            rows = csv.DictReader((line for line in handle if not line.startswith("#")), delimiter="\t")
+            required = {
+                "chrom", "start", "end", "summary_label", "mean_combined_methyl", "mean_hap1_methyl",
+                "mean_hap2_methyl", "mean_meth_delta", "median_total_coverage",
+                "num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs",
+            }
+            if not required.issubset(rows.fieldnames or ()):
+                raise ValueError(f"Missing columns in the MethBat profile for sample {identifier}")
+            for row in rows:
+                region_id = f"{row['chrom']}:{int(row['start'])}-{int(row['end'])}"
+                if region_id not in region_ids or region_id in result:
+                    raise ValueError(f"Unexpected or repeated region {region_id} for sample {identifier}")
+                label = row["summary_label"]
+                if label == "NoData":
+                    result[region_id] = ("NoData", None, None, None, None, None, 0, 0, 0)
+                    continue
+                combined, hap1, hap2, delta, coverage = (
+                    number(row, key) for key in (
+                        "mean_combined_methyl", "mean_hap1_methyl", "mean_hap2_methyl",
+                        "mean_meth_delta", "median_total_coverage",
+                    )
+                )
+                counts = tuple(int(row[key]) for key in ("num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs"))
+                if any(value is not None and not 0 <= value <= 1 for value in (combined, hap1, hap2)):
+                    raise ValueError(f"Expected MethBat v0.17 methylation fractions for {identifier}, {region_id}")
+                if delta is not None and not -1 <= delta <= 1:
+                    raise ValueError(f"Invalid haplotype delta for {identifier}, {region_id}")
+                if any(count < 0 for count in counts) or (coverage is not None and coverage < 0):
+                    raise ValueError(f"Invalid CpG count or coverage for {identifier}, {region_id}")
+                if not any(counts):
+                    result[region_id] = ("NoData", None, None, None, None, None, 0, 0, 0)
+                    continue
+                if delta is not None and (hap1 is None or hap2 is None):
+                    delta = None
+                result[region_id] = (label, combined, hap1, hap2, delta, coverage, *counts)
+        return result
+
+
+def quantile(values, fraction):
+    if not values:
+        return None
+    position = fraction * (len(values) - 1)
+    lower = int(position)
+    upper = min(lower + 1, len(values) - 1)
+    return values[lower] + (position - lower) * (values[upper] - values[lower])
+
+
+def field(value):
+    return "NA" if value is None else value
+
+
+def summarize(group):
+    methyl, coverage, cpgs, delta, no_data = zip(*group)
+    valid_methyl = sorted(value for value in methyl if value is not None)
+    valid_coverage = sorted(value for value in coverage if value is not None)
+    valid_cpgs = sorted(count for count in cpgs if count > 0)
+    valid_deltas = [abs(value) for value in delta if value is not None]
+    mean = fmean(valid_methyl) if valid_methyl else None
+    sd = stdev(valid_methyl) if len(valid_methyl) > 1 else None
+    cv = sd / mean if sd is not None and mean else None
+    n_na = len(group) - len(valid_methyl)
+    iqr = quantile(valid_methyl, .75) - quantile(valid_methyl, .25) if valid_methyl else None
+    return (
+        len(group), len(valid_methyl), sum(no_data), n_na, n_na / len(group),
+        len(valid_coverage), fmean(valid_coverage) if valid_coverage else None,
+        quantile(valid_coverage, .50), quantile(valid_coverage, .10), quantile(valid_cpgs, .50),
+        mean, quantile(valid_methyl, .50), sd, iqr, cv,
+        len(valid_deltas), fmean(valid_deltas) if valid_deltas else None,
+    )
+
+
+def gzip_writer(path):
+    handle = gzip.open(path, "wt", encoding="utf-8", newline="", compresslevel=1)
+    return handle, csv.writer(handle, delimiter="\t", lineterminator="\n")
+
+
+def main():
+    cohort, prefix, chromosome, parallelism, threads = sys.argv[1:]
+    with open(cohort, newline="") as handle:
+        samples = list(csv.DictReader(handle, delimiter="\t", quoting=csv.QUOTE_NONE))
+    workers = min(int(parallelism), int(threads), len(samples))
+    with TemporaryDirectory(prefix="profile-work-", dir=".") as directory:
+        scratch = Path(directory)
+        regions_path = scratch / "regions.tsv"
+        regions = write_regions(prefix + ".meth_regions.bed", regions_path, chromosome)
+        region_ids = {region[0] for region in regions}
+        stats_input = scratch / "values.unsorted.tsv"
+        stats_sorted = scratch / "values.sorted.tsv"
+        long_handle, long_writer = gzip_writer(prefix + ".sample_profiles.tsv.gz")
+        with long_handle, stats_input.open("w", newline="") as stats, ThreadPoolExecutor(workers) as pool:
+            stats_writer = csv.writer(stats, delimiter="\t", lineterminator="\n")
+            long_writer.writerow((
+                "sample_id", "region_id", "summary_label", "mean_combined_methyl", "mean_hap1_methyl",
+                "mean_hap2_methyl", "mean_meth_delta", "median_total_coverage",
+                "num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs",
+            ))
+            for start in range(0, len(samples), workers):
+                batch = samples[start:start + workers]
+                jobs = pool.map(lambda sample: profile_sample(sample, regions_path, region_ids, scratch), batch)
+                for sample_index, (sample, measurements) in enumerate(zip(batch, jobs), start):
+                    for region_index, (region_id, _, _, _, _) in enumerate(regions):
+                        metrics = measurements.get(region_id, ("NoData", None, None, None, None, None, 0, 0, 0))
+                        label, combined, _, _, delta, coverage, phased, partial, unphased = metrics
+                        long_writer.writerow((sample["identifier"], region_id, *map(field, metrics)))
+                        stats_writer.writerow((region_index, sample_index, combined, coverage,
+                                               phased + partial + unphased, delta, int(label == "NoData")))
+        subprocess.run(
+            ["sort", "-t", "\t", "-k1,1n", "-k2,2n", "-S", "64M", "-T", str(scratch),
+             "-o", str(stats_sorted), str(stats_input)], check=True, env=dict(os.environ, LC_ALL="C"),
+        )
+        stats_input.unlink()
+        bed_handle, bed_writer = gzip_writer(prefix + ".profile.bed.gz")
+        summary_handle, summary_writer = gzip_writer(prefix + ".region_summary.tsv.gz")
+        with bed_handle, summary_handle, stats_sorted.open(newline="") as stats:
+            bed_writer.writerow(("#chr", "start", "end", "phenotype_id", *(sample["identifier"] for sample in samples)))
+            summary_writer.writerow((
+                "region_id", "chrom", "start", "end", "length_bp", "cohort_labels", "n_samples_expected",
+                "n_combined_observed", "n_no_data", "n_combined_na", "fraction_combined_na", "n_with_coverage",
+                "mean_sample_median_coverage", "median_sample_median_coverage", "p10_sample_median_coverage",
+                "median_observed_cpgs", "mean_combined_methyl", "median_combined_methyl", "sd_combined_methyl",
+                "iqr_combined_methyl", "cv_combined_methyl", "n_haplotype_delta", "mean_abs_haplotype_delta",
+            ))
+            groups = groupby(csv.reader(stats, delimiter="\t"), key=itemgetter(0))
+            for region_index, (region_id, chrom, start, end, labels) in enumerate(regions):
+                observed_index, rows = next(groups)
+                if int(observed_index) != region_index:
+                    raise ValueError(f"Missing profile data for region {region_id}")
+                group = []
+                for sample_index, row in enumerate(rows):
+                    _, index, methyl, coverage, cpgs, delta, no_data = row
+                    if int(index) != sample_index:
+                        raise ValueError(f"Missing or repeated sample for region {region_id}")
+                    group.append((float(methyl) if methyl else None, float(coverage) if coverage else None,
+                                  int(cpgs), float(delta) if delta else None, int(no_data)))
+                if len(group) != len(samples):
+                    raise ValueError(f"Incomplete sample group for region {region_id}")
+                bed_writer.writerow((chrom, start, end, region_id, *(field(row[0]) for row in group)))
+                summary_writer.writerow((region_id, chrom, start, end, end - start, labels, *map(field, summarize(group))))
+            if next(groups, None) is not None:
+                raise ValueError("Unexpected remaining profile groups")
+    print(f"profiled {len(samples)} samples across {len(regions)} regions", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+PYTHON_PROFILE
+            log "methbat profiling finished"
+        fi
+        log "output_disk_kib=$(du -sk output | cut -f 1)"
         ) 2>&1 | tee "${log_file}"
     >>>
 
@@ -359,6 +628,9 @@ PYTHON
         File combined_methyl_bedgraph = "output/~{prefix}.combined_methyl.bedgraph"
         File asm_bedgraph = "output/~{prefix}.asm.bedgraph"
         File jointseg_log = "output/~{prefix}.jointseg.log"
+        File? profile_bed = "output/~{prefix}.profile.bed.gz"
+        File? profile_table = "output/~{prefix}.sample_profiles.tsv.gz"
+        File? region_summary = "output/~{prefix}.region_summary.tsv.gz"
     }
 
     #########################
