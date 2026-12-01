@@ -94,6 +94,7 @@ workflow MethBat_jointseg_genomewide {
 
         Array[File] jointseg_logs = segment_chromosome.jointseg_log
         Array[File] chromosome_profile_beds = select_all(segment_chromosome.profile_bed)
+        Array[File] chromosome_asm_profile_beds = select_all(segment_chromosome.asm_profile_bed)
         Array[File] chromosome_profile_tables = select_all(segment_chromosome.profile_table)
         File? region_summary = WriteProfileMetadata.region_summary
         File? profile_catalog = WriteProfileMetadata.profile_catalog
