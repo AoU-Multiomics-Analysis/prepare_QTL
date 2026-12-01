@@ -97,6 +97,7 @@ workflow MethBat_jointseg {
         File asm_bedgraph = MethBat_joint_segmentation.asm_bedgraph
         File jointseg_log = MethBat_joint_segmentation.jointseg_log
         File? profile_bed = MethBat_joint_segmentation.profile_bed
+        File? asm_profile_bed = MethBat_joint_segmentation.asm_profile_bed
         File? profile_table = MethBat_joint_segmentation.profile_table
         File? region_summary = MethBat_joint_segmentation.region_summary
     }
@@ -418,6 +419,9 @@ from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 
 
+NO_DATA = ("NoData", None, None, None, None, None, 0, 0, 0, None)
+
+
 def write_regions(bed, output, chromosome):
     regions = {}
     with open(bed) as handle:
@@ -476,6 +480,7 @@ def profile_sample(sample, regions_path, region_ids, scratch):
                 "chrom", "start", "end", "summary_label", "mean_combined_methyl", "mean_hap1_methyl",
                 "mean_hap2_methyl", "mean_meth_delta", "median_total_coverage",
                 "num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs",
+                "asm_fishers_pvalue",
             }
             if not required.issubset(rows.fieldnames or ()):
                 raise ValueError(f"Missing columns in the MethBat profile for sample {identifier}")
@@ -485,7 +490,7 @@ def profile_sample(sample, regions_path, region_ids, scratch):
                     raise ValueError(f"Unexpected or repeated region {region_id} for sample {identifier}")
                 label = row["summary_label"]
                 if label == "NoData":
-                    result[region_id] = ("NoData", None, None, None, None, None, 0, 0, 0)
+                    result[region_id] = NO_DATA
                     continue
                 combined, hap1, hap2, delta, coverage = (
                     number(row, key) for key in (
@@ -501,11 +506,15 @@ def profile_sample(sample, regions_path, region_ids, scratch):
                 if any(count < 0 for count in counts) or (coverage is not None and coverage < 0):
                     raise ValueError(f"Invalid CpG count or coverage for {identifier}, {region_id}")
                 if not any(counts):
-                    result[region_id] = ("NoData", None, None, None, None, None, 0, 0, 0)
+                    result[region_id] = NO_DATA
                     continue
-                if delta is not None and (hap1 is None or hap2 is None):
+                paired = counts[0] > 0 and hap1 is not None and hap2 is not None
+                pvalue = number(row, "asm_fishers_pvalue") if paired else None
+                if pvalue is not None and not 0 <= pvalue <= 1:
+                    raise ValueError(f"Invalid ASM p-value for {identifier}, {region_id}")
+                if not paired:
                     delta = None
-                result[region_id] = (label, combined, hap1, hap2, delta, coverage, *counts)
+                result[region_id] = (label, combined, hap1, hap2, delta, coverage, *counts, pvalue)
         return result
 
 
@@ -566,14 +575,15 @@ def main():
                 "sample_id", "region_id", "summary_label", "mean_combined_methyl", "mean_hap1_methyl",
                 "mean_hap2_methyl", "mean_meth_delta", "median_total_coverage",
                 "num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs",
+                "asm_fishers_pvalue",
             ))
             for start in range(0, len(samples), workers):
                 batch = samples[start:start + workers]
                 jobs = pool.map(lambda sample: profile_sample(sample, regions_path, region_ids, scratch), batch)
                 for sample_index, (sample, measurements) in enumerate(zip(batch, jobs), start):
                     for region_index, (region_id, _, _, _, _) in enumerate(regions):
-                        metrics = measurements.get(region_id, ("NoData", None, None, None, None, None, 0, 0, 0))
-                        label, combined, _, _, delta, coverage, phased, partial, unphased = metrics
+                        metrics = measurements.get(region_id, NO_DATA)
+                        label, combined, _, _, delta, coverage, phased, partial, unphased, _ = metrics
                         long_writer.writerow((sample["identifier"], region_id, *map(field, metrics)))
                         stats_writer.writerow((region_index, sample_index, combined, coverage,
                                                phased + partial + unphased, delta, int(label == "NoData")))
@@ -583,9 +593,12 @@ def main():
         )
         stats_input.unlink()
         bed_handle, bed_writer = gzip_writer(prefix + ".profile.bed.gz")
+        asm_handle, asm_writer = gzip_writer(prefix + ".asm_profile.bed.gz")
         summary_handle, summary_writer = gzip_writer(prefix + ".region_summary.tsv.gz")
-        with bed_handle, summary_handle, stats_sorted.open(newline="") as stats:
-            bed_writer.writerow(("#chr", "start", "end", "phenotype_id", *(sample["identifier"] for sample in samples)))
+        with bed_handle, asm_handle, summary_handle, stats_sorted.open(newline="") as stats:
+            bed_header = ("#chr", "start", "end", "phenotype_id", *(sample["identifier"] for sample in samples))
+            bed_writer.writerow(bed_header)
+            asm_writer.writerow(bed_header)
             summary_writer.writerow((
                 "region_id", "chrom", "start", "end", "length_bp", "cohort_labels", "n_samples_expected",
                 "n_combined_observed", "n_no_data", "n_combined_na", "fraction_combined_na", "n_with_coverage",
@@ -607,7 +620,9 @@ def main():
                                   int(cpgs), float(delta) if delta else None, int(no_data)))
                 if len(group) != len(samples):
                     raise ValueError(f"Incomplete sample group for region {region_id}")
-                bed_writer.writerow((chrom, start, end, region_id, *(field(row[0]) for row in group)))
+                region = (chrom, start, end, region_id)
+                bed_writer.writerow((*region, *(field(row[0]) for row in group)))
+                asm_writer.writerow((*region, *(abs(row[3]) if row[3] is not None else "NA" for row in group)))
                 summary_writer.writerow((region_id, chrom, start, end, end - start, labels, *map(field, summarize(group))))
             if next(groups, None) is not None:
                 raise ValueError("Unexpected remaining profile groups")
@@ -629,6 +644,7 @@ PYTHON_PROFILE
         File asm_bedgraph = "output/~{prefix}.asm.bedgraph"
         File jointseg_log = "output/~{prefix}.jointseg.log"
         File? profile_bed = "output/~{prefix}.profile.bed.gz"
+        File? asm_profile_bed = "output/~{prefix}.asm_profile.bed.gz"
         File? profile_table = "output/~{prefix}.sample_profiles.tsv.gz"
         File? region_summary = "output/~{prefix}.region_summary.tsv.gz"
     }
