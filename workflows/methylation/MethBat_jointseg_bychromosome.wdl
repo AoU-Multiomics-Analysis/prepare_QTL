@@ -62,10 +62,14 @@ workflow MethBat_jointseg {
     Float cpg_millions = cpg_sites / 1000000.0
     Int manifest_rows = length(read_lines(manifest_file))
 
-    # methbat joint-segment keeps per-CpG cohort aggregates rather than per-sample values.
-    # Measured on v0.17: peak RSS ~0.6 KB/CpG + ~0.08 KB/CpG per thread, unchanged
-    # from 25 to 100 samples. chr1 at 16 threads is ~5 GB; allow 4x plus 8 GB headroom.
-    Int auto_mem_gb = ceil(cpg_millions * (0.6 + 0.08 * threads) * 4.0) + 8
+    # Retain the v0.17 estimate from the 25- to 100-sample tests as a minimum.
+    Int small_cohort_mem_gb = ceil(cpg_millions * (0.6 + 0.08 * threads) * 4.0) + 8
+    # A chr12 job with 12,262 samples and 32 threads reached 251.08 GiB of VM
+    # memory before it stopped during loading. Scale that measurement by the
+    # CpG count and manifest row count. Add 25% headroom and 8 GiB.
+    Float cohort_mem_gb = 8.0 + 251.08 * 1.25 * (cpg_sites / 1315968.0) * (manifest_rows / 12262.0)
+    Int rounded_cohort_mem_gb = if cohort_mem_gb <= 64.0 then ceil(cohort_mem_gb) else ceil(cohort_mem_gb / 64.0) * 64
+    Int auto_mem_gb = if rounded_cohort_mem_gb > small_cohort_mem_gb then rounded_cohort_mem_gb else small_cohort_mem_gb
     Int floor_mem_gb = if threads > 16 then threads else 16
     # Staged chromosome slices (combined + hap1 + hap2) were 27 B per CpG per sample at
     # gzip -6 on chr21; budget 50 B for gzip -1. Keep at least 250 GB because
@@ -212,48 +216,103 @@ task MethBat_joint_segmentation {
         ' "${manifest_path}" > fetch_jobs.tsv
 
         export CHROMO="${chromo}" BILLING="${billing}" ALLOW_FALLBACK="~{allow_full_file_fallback}"
-        export FETCH_TMP="${PWD}/tmp_fetch" TOKEN_FILE="${PWD}/tmp_fetch/gcs_token" TOKEN_SH="${PWD}/token.sh"
+        export FETCH_TMP="${PWD}/tmp_fetch" TOKEN_FILE="${PWD}/tmp_fetch/gcs_token" TOKEN_HELPER="${PWD}/gcs_token.py"
         if [[ -n "${billing}" ]]; then
             # htslib's GCS plugin sends this as X-Goog-User-Project (requester pays).
             export GCS_REQUESTER_PAYS_PROJECT="${billing}"
         fi
 
-        # Prints an OAuth token for htslib (empty if none can be had). Tokens last 1 h,
-        # so the cached copy is refreshed after 30 min; writes go through a temp file
-        # so parallel callers never see a partial token. Serialize refreshes and fall back to the GCE
-        # metadata server, which works on Cromwell/Terra VMs even without gcloud.
-        cat > token.sh <<'TOKEN'
-#!/usr/bin/env bash
-set -uo pipefail
-fresh_token() {
-    [[ -s "${TOKEN_FILE}" ]] && (( $(date +%s) - $(stat -c %Y "${TOKEN_FILE}") < 1800 ))
-}
-if fresh_token; then
-    cat "${TOKEN_FILE}"
-    exit 0
-fi
-if command -v flock >/dev/null 2>&1; then
-    exec 9>"${TOKEN_FILE}.lock"
-    flock -x 9
-    if fresh_token; then
-        cat "${TOKEN_FILE}"
-        exit 0
-    fi
-fi
-t="${TOKEN_FILE}.$$"
-{
-    gcloud auth application-default print-access-token 2>/dev/null \
-    || gcloud auth print-access-token 2>/dev/null \
-    || curl -sf --max-time 10 -H 'Metadata-Flavor: Google' \
-        'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' 2>/dev/null \
-       | sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p'
-} | head -n 1 | tr -d '[:space:]' > "${t}"
-if [[ -s "${t}" ]]; then
-    mv -f "${t}" "${TOKEN_FILE}"
-else
-    rm -f "${t}"
-fi
-cat "${TOKEN_FILE}" 2>/dev/null || true
+        # Share VM credentials across indexed fetches. Keep credentials out of logs.
+        cat > gcs_token.py <<'TOKEN'
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+import time
+
+
+CACHE_PATH = Path(os.environ["TOKEN_FILE"])
+METADATA_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+REFRESH_MARGIN_SECONDS = 240
+# Let workers with concurrent read failures share a refresh, even if the
+# metadata server returns the same token while it is still valid.
+RETRY_REFRESH_COOLDOWN_SECONDS = 2
+
+
+def read_token(command):
+    try:
+        return subprocess.check_output(command, stderr=subprocess.DEVNULL, text=True, timeout=10).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def fetch_token():
+    requested_at = time.time()
+    metadata = read_token([
+        "curl", "--noproxy", "*", "--fail", "--silent", "--max-time", "5",
+        "-H", "Metadata-Flavor: Google", METADATA_URL,
+    ])
+    try:
+        response = json.loads(metadata)
+        token = response["access_token"]
+        refresh_at = requested_at + int(response["expires_in"]) - REFRESH_MARGIN_SECONDS
+        if isinstance(token, str) and token and refresh_at > time.time():
+            return token, refresh_at, "VM metadata"
+    except (ValueError, TypeError, KeyError):
+        pass
+
+    # Outside GCE, gcloud can supply a token but does not report its expiry.
+    token = read_token(["gcloud", "auth", "application-default", "print-access-token"])
+    if not token:
+        token = read_token(["gcloud", "auth", "print-access-token"])
+    return token, time.time() + 60, "gcloud"
+
+
+def cached_token(retried_token):
+    try:
+        with CACHE_PATH.open() as handle:
+            record = json.load(handle)
+        now = time.time()
+        if now >= record["refresh_at"]:
+            return ""
+        if record["token"] == retried_token and now >= record["checked_at"] + RETRY_REFRESH_COOLDOWN_SECONDS:
+            return ""
+        return record["token"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
+def token_for_read(retried_token):
+    token = cached_token(retried_token)
+    if token:
+        return token
+    with Path(str(CACHE_PATH) + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        token = cached_token(retried_token)
+        if token:
+            return token
+
+        token, refresh_at, source = fetch_token()
+        if not token:
+            return ""
+        with NamedTemporaryFile(mode="w", dir=CACHE_PATH.parent, delete=False) as handle:
+            temporary_path = Path(handle.name)
+            try:
+                json.dump({"token": token, "refresh_at": refresh_at, "checked_at": time.time()}, handle)
+                handle.close()
+                temporary_path.replace(CACHE_PATH)
+            finally:
+                temporary_path.unlink(missing_ok=True)
+        print(f"GCS token cache updated using {source}", file=sys.stderr)
+        return token
+
+
+os.umask(0o077)
+retried_token = os.environ.get("GCS_OAUTH_TOKEN") if int(sys.argv[1]) > 1 else None
+print(token_for_read(retried_token))
 TOKEN
 
         # fetch_one.sh IDENTIFIER SRC_BED_GZ OUT_BED_GZ
@@ -288,15 +347,15 @@ tmp="${work}/part.bed.gz"
 
 method=none
 if [[ "${USE_TABIX}" == "1" ]]; then
-    if [[ "${src}" == gs://* ]]; then
-        # An empty GCS_OAUTH_TOKEN would make htslib send a blank Authorization header.
-        tok="$(bash "${TOKEN_SH}")"
-        if [[ -n "${tok}" ]]; then export GCS_OAUTH_TOKEN="${tok}"; else unset GCS_OAUTH_TOKEN; fi
-    fi
     # Retrying remote range reads is cheaper than rerunning the task.
     attempts=1
     if [[ "${src}" == gs://* ]]; then attempts=3; fi
     for (( attempt=1; attempt<=attempts; attempt++ )); do
+        if [[ "${src}" == gs://* ]]; then
+            tok="$(python3 "${TOKEN_HELPER}" "${attempt}")"
+            # An empty GCS_OAUTH_TOKEN would send a blank Authorization header.
+            if [[ -n "${tok}" ]]; then export GCS_OAUTH_TOKEN="${tok}"; else unset GCS_OAUTH_TOKEN; fi
+        fi
         if ( cd "${work}" && tabix -h "${src}" "${CHROMO}" ) | compress_slice > "${tmp}"; then
             method=tabix
             break

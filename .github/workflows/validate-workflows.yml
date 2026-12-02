@@ -85,6 +85,7 @@ jobs:
           sudo apt-get install -y tabix
           python tests/methylation/test_methbat_chromosome_subsets.py
           python tests/methylation/test_methbat_genomewide_merge.py
+          python tests/methylation/test_methbat_gcs_tokens.py
 
       - name: Check CI path selection
         run: python tests/test_ci_path_filters.py
