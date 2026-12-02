@@ -68,7 +68,7 @@ workflow MethBat_jointseg_merge {
 
 task MergeChromosomeFiles {
     meta {
-        description: "Concatenate per-chromosome BED/bedGraph files in chromosome order, keeping the '#' header of the first chromosome only."
+        description: "Merge chromosome BED or bedGraph files in chromosome order, using a single column header."
     }
 
     input {
@@ -85,10 +85,11 @@ task MergeChromosomeFiles {
     command <<<
         set -euo pipefail
 
-        python3 - "~{output_name}" "~{if defined(regions_tsv_name) then regions_tsv_name else ""}" "~{sep='" "' files}" <<'PYTHON'
+        output_name_list='~{write_lines([output_name])}'
+        python3 - "${output_name_list}" '~{write_lines([select_first([regions_tsv_name, ""])])}' \
+            '~{write_lines(files)}' <<'PYTHON'
 import sys
 
-out_path, tsv_path, paths = sys.argv[1], sys.argv[2], sys.argv[3:]
 CHROM_RANK = {str(i): i for i in range(1, 23)}
 CHROM_RANK.update({"X": 23, "Y": 24, "M": 25, "MT": 25})
 
@@ -101,6 +102,31 @@ def rank(chrom):
 def fail(msg):
     sys.exit(f"ERROR {msg}")
 
+
+def open_local(path):
+    if path.startswith("gs://"):
+        fail(f"localization error: unresolved cloud URI {path}")
+    try:
+        return open(path)
+    except OSError as error:
+        fail(f"localization error: cannot read {path}: {error.strerror}")
+
+
+def read_value(list_path):
+    with open_local(list_path) as handle:
+        values = handle.read().splitlines()
+    if len(values) != 1:
+        fail(f"expected one value in {list_path}")
+    return values[0]
+
+
+out_path = read_value(sys.argv[1])
+tsv_path = read_value(sys.argv[2])
+with open_local(sys.argv[3]) as handle:
+    paths = handle.read().splitlines()
+if not paths:
+    fail("no input files to merge")
+
 repeated = sorted({p for p in paths if paths.count(p) > 1})
 if repeated:
     fail(f"same file passed more than once: {repeated}")
@@ -110,7 +136,7 @@ rows = []        # (rank, start, end, input order, line)
 owner = {}       # chromosome -> file that holds it
 for path in paths:
     header, first = [], None
-    with open(path) as fh:
+    with open_local(path) as fh:
         for n, line in enumerate(fh, 1):
             if line.startswith("#"):
                 if first is not None:
@@ -132,22 +158,27 @@ for path in paths:
             if first is None:
                 first = rank(chrom)
             rows.append((rank(chrom), start, end, len(rows), "\t".join(fields) + "\n"))
-    # Files with no data rows (e.g. a contig with no segments) sort last.
-    inputs.append((first or (2, 0, ""), path, header))
-
-inputs.sort(key=lambda x: x[0])
-header = inputs[0][2]
+    inputs.append((first, path, header))
 
 def header_value(lines, key):
     return next((l.rstrip("\n") for l in lines if l.startswith(key)), None)
 
+inputs.sort(key=lambda entry: entry[0] or (2, 0, ""))
+# Empty shards can have no column header. Compare headers for files with data or a schema.
+with_schema = [entry for entry in inputs if entry[0] is not None or header_value(entry[2], "#chrom") is not None]
+reference = with_schema[0] if with_schema else next((entry for entry in inputs if entry[2]), inputs[0])
+_, reference_path, header = reference
 columns = header_value(header, "#chrom")
-for _, path, other in inputs[1:]:
+for _, path, other in with_schema[1:]:
     if header_value(other, "#chrom") != columns:
-        fail(f"column header in {path} differs from {inputs[0][1]}; are BED and bedGraph files mixed?")
+        fail(f"column header in {path} differs from {reference_path}; are BED and bedGraph files mixed?")
 versions = {header_value(h, "#methbat_version") for _, _, h in inputs}
+versions.discard(None)
 if len(versions) > 1:
-    print(f"WARN inputs come from different methbat versions: {sorted(v for v in versions if v)}", file=sys.stderr)
+    print(f"WARN inputs come from different methbat versions: {sorted(versions)}", file=sys.stderr)
+without_schema = len(inputs) - len(with_schema)
+if without_schema:
+    print(f"Skipped header comparison for {without_schema} input files with no data or column header", file=sys.stderr)
 
 rows.sort(key=lambda r: r[:4])
 with open(out_path, "w") as out:
@@ -176,8 +207,9 @@ for chrom, count in per_chrom.items():
 PYTHON
 
         if [[ "~{bgzip_and_index}" == "true" ]]; then
-            bgzip -c "~{output_name}" > "~{output_name}.gz"
-            tabix -p bed "~{output_name}.gz"
+            IFS= read -r output_name < "${output_name_list}"
+            bgzip -c "${output_name}" > "${output_name}.gz"
+            tabix -p bed "${output_name}.gz"
         fi
     >>>
 
