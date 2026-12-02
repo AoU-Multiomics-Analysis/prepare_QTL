@@ -365,6 +365,10 @@ if [[ "${USE_TABIX}" == "1" ]]; then
 fi
 
 if [[ "${method}" == none ]]; then
+    if [[ "${FETCH_PASS:-2}" == 1 && "${USE_TABIX}" == 1 && "${src}" == gs://* ]]; then
+        echo "[$(ts)] WARN ${identifier}: indexed fetch failed for ${src}; queued for the second staging pass" >&2
+        exit 1
+    fi
     if [[ "${ALLOW_FALLBACK}" != true ]]; then
         echo "[$(ts)] ERROR ${identifier}: indexed fetch failed for ${src}. Check the BED, index, and access permissions." >&2
         exit 1
@@ -409,10 +413,32 @@ FETCH
         log "fetching ${chromo} from ${n_files} BEDs ($((n_files / 3)) samples), ~{download_parallelism} at a time"
         fetch_start=${SECONDS}
         : > tmp_fetch/methods.txt
-        # GNU xargs stops dispatching new jobs when a worker exits 255.
+
+        fetch_pass() {
+            local job_list="$1" pass="$2"
+            # Use exit 1 for worker failures so xargs finishes the rest of the queue.
+            tr '\t\n' '\000\000' < "${job_list}" \
+                | FETCH_PASS="${pass}" xargs -0 -n 3 -P ~{download_parallelism} \
+                    bash -c 'bash fetch_one.sh "$@" || exit 1' _
+        }
+
+        stage_with_retry() {
+            if fetch_pass fetch_jobs.tsv 1; then return 0; fi
+
+            local identifier src out retry_jobs="${FETCH_TMP}/retry_jobs.tsv"
+            while IFS=$'\t' read -r identifier src out; do
+                if [[ ! -s "${out}" || ( "${PROFILE_SAMPLES}" == true && ! -s "${out}.tbi" ) ]]; then
+                    printf '%s\t%s\t%s\n' "${identifier}" "${src}" "${out}" || return 1
+                fi
+            done < fetch_jobs.tsv > "${retry_jobs}" || return 1
+            if [[ ! -s "${retry_jobs}" ]]; then return 1; fi
+
+            log "retrying $(wc -l < "${retry_jobs}" | tr -d ' ') unfinished BED files after the first staging pass"
+            fetch_pass "${retry_jobs}" 2
+        }
+
         # Each worker reports success after installing its BED and any required index.
-        if ! tr '\t\n' '\000\000' < fetch_jobs.tsv \
-                | xargs -0 -n 3 -P ~{download_parallelism} bash -c 'bash fetch_one.sh "$@" || exit 255' _ \
+        if ! stage_with_retry \
                 | TZ=UTC LC_ALL=C awk -F '\t' -v total_beds="${n_files}" '
                     BEGIN { total_samples = total_beds / 3 }
                     function report() {
