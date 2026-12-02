@@ -22,7 +22,11 @@ workflow MethBat_jointseg_genomewide {
         Int threads = 16
         Int? mem_gb
         Int? disk_gb
-        Int download_parallelism = 32
+        # Optional Google Compute Engine VM type for each selected chromosome.
+        String? predefined_machine_type
+        # Set to 0 to detect available CPUs. If unset, named VMs use detection
+        # and custom VMs use 32 workers.
+        Int? download_parallelism
         Int preemptible_tries = 3
         SegmentationRuntimeAttr? segmentation_runtime_attr_override
         MergeRuntimeAttr? merge_runtime_attr_override
@@ -48,6 +52,7 @@ workflow MethBat_jointseg_genomewide {
                 threads = threads,
                 mem_gb = mem_gb,
                 disk_gb = disk_gb,
+                predefined_machine_type = predefined_machine_type,
                 download_parallelism = download_parallelism,
                 preemptible_tries = preemptible_tries,
                 allow_full_file_fallback = allow_full_file_fallback,
