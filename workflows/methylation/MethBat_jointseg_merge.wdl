@@ -2,7 +2,7 @@ version 1.0
 
 workflow MethBat_jointseg_merge {
     meta {
-        description: "Merge per-chromosome MethBat joint-segment outputs (from MethBat_jointseg_bychromosome.wdl) into genome-wide files with a single header."
+        description: "Merge MethBat tracks and sample profile BEDs into compressed genome-wide files with a single header."
     }
 
     input {
@@ -10,9 +10,11 @@ workflow MethBat_jointseg_merge {
         Array[File] meth_regions_beds
         Array[File] combined_methyl_bedgraphs = []
         Array[File] asm_bedgraphs = []
+        Array[File] profile_beds = []
+        Array[File] asm_profile_beds = []
         String prefix
 
-        # Also write a bgzipped copy with a tabix index next to each merged file.
+        # Write a tabix index next to each compressed track or profile BED.
         Boolean bgzip_and_index = false
 
         RuntimeAttr? runtime_attr_override
@@ -47,21 +49,45 @@ workflow MethBat_jointseg_merge {
         }
     }
 
+    if (length(profile_beds) > 0) {
+        call MergeChromosomeFiles as merge_profiles {
+            input:
+                files = profile_beds,
+                output_name = prefix + ".profile.bed",
+                is_profile_bed = true,
+                bgzip_and_index = bgzip_and_index,
+                runtime_attr_override = runtime_attr_override
+        }
+    }
+
+    if (length(asm_profile_beds) > 0) {
+        call MergeChromosomeFiles as merge_asm_profiles {
+            input:
+                files = asm_profile_beds,
+                output_name = prefix + ".asm_profile.bed",
+                is_profile_bed = true,
+                bgzip_and_index = bgzip_and_index,
+                runtime_attr_override = runtime_attr_override
+        }
+    }
+
     output {
-        File meth_regions_bed = merge_meth_regions.merged
         # Same regions for `methbat profile --input-regions`: one plain header row
         # (chrom, start, end, cpg_label) and no '#' lines, which methbat cannot parse.
         File meth_regions_profile_tsv = select_first([merge_meth_regions.regions_tsv])
-        File? meth_regions_bed_gz = merge_meth_regions.merged_gz
+        File meth_regions_bed_gz = merge_meth_regions.merged_gz
         File? meth_regions_bed_tbi = merge_meth_regions.merged_tbi
 
-        File? combined_methyl_bedgraph = merge_combined_methyl.merged
         File? combined_methyl_bedgraph_gz = merge_combined_methyl.merged_gz
         File? combined_methyl_bedgraph_tbi = merge_combined_methyl.merged_tbi
 
-        File? asm_bedgraph = merge_asm.merged
         File? asm_bedgraph_gz = merge_asm.merged_gz
         File? asm_bedgraph_tbi = merge_asm.merged_tbi
+
+        File? profile_bed_gz = merge_profiles.merged_gz
+        File? profile_bed_tbi = merge_profiles.merged_tbi
+        File? asm_profile_bed_gz = merge_asm_profiles.merged_gz
+        File? asm_profile_bed_tbi = merge_asm_profiles.merged_tbi
     }
 }
 
@@ -76,6 +102,7 @@ task MergeChromosomeFiles {
         String output_name
         # If set, also write a methbat profile regions TSV with this name.
         String? regions_tsv_name
+        Boolean is_profile_bed = false
         Boolean bgzip_and_index
         RuntimeAttr? runtime_attr_override
     }
@@ -86,9 +113,14 @@ task MergeChromosomeFiles {
         set -euo pipefail
 
         output_name_list='~{write_lines([output_name])}'
+        IFS= read -r output_name < "${output_name_list}"
+        echo "[$(date -u +%FT%TZ)] merging chromosome files into ${output_name}.gz" >&2
         python3 - "${output_name_list}" '~{write_lines([select_first([regions_tsv_name, ""])])}' \
-            '~{write_lines(files)}' <<'PYTHON'
+            '~{write_lines(files)}' '~{is_profile_bed}' <<'PYTHON' | bgzip -c > "${output_name}.gz"
+import gzip
 import sys
+from collections import Counter
+from itertools import chain
 
 CHROM_RANK = {str(i): i for i in range(1, 23)}
 CHROM_RANK.update({"X": 23, "Y": 24, "M": 25, "MT": 25})
@@ -107,7 +139,9 @@ def open_local(path):
     if path.startswith("gs://"):
         fail(f"localization error: unresolved cloud URI {path}")
     try:
-        return open(path)
+        with open(path, "rb") as handle:
+            compressed = handle.read(2) == b"\x1f\x8b"
+        return gzip.open(path, "rt") if compressed else open(path)
     except OSError as error:
         fail(f"localization error: cannot read {path}: {error.strerror}")
 
@@ -119,59 +153,89 @@ def read_value(list_path):
         fail(f"expected one value in {list_path}")
     return values[0]
 
+def header_value(lines, key):
+    if key == "columns":
+        return next((line.rstrip("\n") for line in lines if line.split("\t", 1)[0] in {"#chr", "#chrom"}), None)
+    return next((line.rstrip("\n") for line in lines if line.startswith(key)), None)
 
-out_path = read_value(sys.argv[1])
+
+def read_shard(handle, path):
+    header = []
+    lines = enumerate(handle, 1)
+    for n, line in lines:
+        if line.startswith("#"):
+            header.append(line)
+        elif line.strip():
+            return header, parse_rows(chain([(n, line)], lines), path)
+    return header, iter(())
+
+
+def parse_rows(lines, path):
+    for n, line in lines:
+        if line.startswith("#"):
+            fail(f"{path}:{n}: header line after data rows")
+        if not line.strip():
+            continue
+        fields = line.rstrip("\r\n").split("\t", 3)
+        if len(fields) < 3:
+            fail(f"{path}:{n}: expected at least 3 tab-separated columns")
+        chrom = fields[0]
+        if owner.setdefault(chrom, path) != path:
+            fail(f"{chrom} appears in both {owner[chrom]} and {path}; pass each chromosome once")
+        try:
+            start, end = int(fields[1]), int(fields[2])
+        except ValueError:
+            fail(f"{path}:{n}: non-integer start/end")
+        yield (rank(chrom), start, end, chrom, line.rstrip("\r\n") + "\n")
+
+
+def sorted_profile_rows(path, chrom):
+    with open_local(path) as handle:
+        _, rows = read_shard(handle, path)
+        previous = None
+        for _, start, end, row_chrom, line in rows:
+            if row_chrom != chrom:
+                fail(f"{path}: profile BED contains more than one chromosome")
+            coordinate = (start, end)
+            if previous is not None and coordinate < previous:
+                fail(f"{path}: profile BED is not in coordinate order")
+            previous = coordinate
+            yield line
+
+
+out_path = read_value(sys.argv[1]) + ".gz"
 tsv_path = read_value(sys.argv[2])
+is_profile_bed = sys.argv[4] == "true"
 with open_local(sys.argv[3]) as handle:
     paths = handle.read().splitlines()
 if not paths:
     fail("no input files to merge")
-
-repeated = sorted({p for p in paths if paths.count(p) > 1})
+repeated = sorted(path for path, count in Counter(paths).items() if count > 1)
 if repeated:
     fail(f"same file passed more than once: {repeated}")
 
-inputs = []      # (first chromosome rank, path, header lines)
-rows = []        # (rank, start, end, input order, line)
-owner = {}       # chromosome -> file that holds it
+inputs, rows, owner = [], [], {}
 for path in paths:
-    header, first = [], None
-    with open_local(path) as fh:
-        for n, line in enumerate(fh, 1):
-            if line.startswith("#"):
-                if first is not None:
-                    fail(f"{path}:{n}: header line after data rows")
-                header.append(line)
-                continue
-            if not line.strip():
-                continue
-            fields = line.rstrip("\r\n").split("\t")
-            if len(fields) < 3:
-                fail(f"{path}:{n}: expected at least 3 tab-separated columns")
-            chrom = fields[0]
-            if owner.setdefault(chrom, path) != path:
-                fail(f"{chrom} appears in both {owner[chrom]} and {path}; pass each chromosome once")
-            try:
-                start, end = int(fields[1]), int(fields[2])
-            except ValueError:
-                fail(f"{path}:{n}: non-integer start/end")
-            if first is None:
-                first = rank(chrom)
-            rows.append((rank(chrom), start, end, len(rows), "\t".join(fields) + "\n"))
-    inputs.append((first, path, header))
+    with open_local(path) as handle:
+        header, shard_rows = read_shard(handle, path)
+        first = next(shard_rows, None)
+        if is_profile_bed:
+            columns = header_value(header, "columns")
+            if columns is None or columns.split("\t")[:4] != ["#chr", "start", "end", "phenotype_id"]:
+                fail(f"{path}: missing or invalid profile BED column header")
+        elif first is not None:
+            rows.extend(chain([first], shard_rows))
+        inputs.append((first, path, header))
 
-def header_value(lines, key):
-    return next((l.rstrip("\n") for l in lines if l.startswith(key)), None)
-
-inputs.sort(key=lambda entry: entry[0] or (2, 0, ""))
+inputs.sort(key=lambda entry: entry[0][0] if entry[0] is not None else (2, 0, ""))
 # Empty shards can have no column header. Compare headers for files with data or a schema.
-with_schema = [entry for entry in inputs if entry[0] is not None or header_value(entry[2], "#chrom") is not None]
+with_schema = [entry for entry in inputs if entry[0] is not None or header_value(entry[2], "columns") is not None]
 reference = with_schema[0] if with_schema else next((entry for entry in inputs if entry[2]), inputs[0])
 _, reference_path, header = reference
-columns = header_value(header, "#chrom")
+columns = header_value(header, "columns")
 for _, path, other in with_schema[1:]:
-    if header_value(other, "#chrom") != columns:
-        fail(f"column header in {path} differs from {reference_path}; are BED and bedGraph files mixed?")
+    if header_value(other, "columns") != columns:
+        fail(f"column header in {path} differs from {reference_path}; check the file type and sample order")
 versions = {header_value(h, "#methbat_version") for _, _, h in inputs}
 versions.discard(None)
 if len(versions) > 1:
@@ -180,10 +244,18 @@ without_schema = len(inputs) - len(with_schema)
 if without_schema:
     print(f"Skipped header comparison for {without_schema} input files with no data or column header", file=sys.stderr)
 
-rows.sort(key=lambda r: r[:4])
-with open(out_path, "w") as out:
-    out.writelines(header)
-    out.writelines(r[4] for r in rows)
+if is_profile_bed:
+    # Each profile shard is already sorted. Stream the sample columns to bound memory use.
+    data_lines = chain.from_iterable(sorted_profile_rows(path, first[3]) for first, path, _ in inputs if first is not None)
+else:
+    rows.sort(key=lambda row: row[:3])
+    data_lines = (row[4] for row in rows)
+
+sys.stdout.writelines(header)
+per_chrom = Counter()
+for line in data_lines:
+    sys.stdout.write(line)
+    per_chrom[line.split("\t", 1)[0]] += 1
 
 if tsv_path:
     # methbat profile treats '#' lines as comments and reads the next line as the
@@ -197,25 +269,19 @@ if tsv_path:
         out.write("\t".join(names) + "\n")
         out.writelines(r[4] for r in rows)
 
-per_chrom = {}
-for r in rows:
-    chrom = r[4].split("\t", 1)[0]
-    per_chrom[chrom] = per_chrom.get(chrom, 0) + 1
-print(f"merged {len(paths)} files, {len(rows)} rows, {len(per_chrom)} chromosomes into {out_path}", file=sys.stderr)
+print(f"merged {len(paths)} files, {sum(per_chrom.values())} rows, {len(per_chrom)} chromosomes into {out_path}", file=sys.stderr)
 for chrom, count in per_chrom.items():
     print(f"  {chrom}\t{count}", file=sys.stderr)
 PYTHON
 
         if [[ "~{bgzip_and_index}" == "true" ]]; then
-            IFS= read -r output_name < "${output_name_list}"
-            bgzip -c "${output_name}" > "${output_name}.gz"
-            tabix -p bed "${output_name}.gz"
+            echo "[$(date -u +%FT%TZ)] indexing ${output_name}.gz" >&2
+            tabix -p bed -- "${output_name}.gz"
         fi
     >>>
 
     output {
-        File merged = output_name
-        File? merged_gz = output_name + ".gz"
+        File merged_gz = output_name + ".gz"
         File? merged_tbi = output_name + ".gz.tbi"
         # Missing optional outputs resolve to null, so the placeholder is never returned.
         File? regions_tsv = select_first([regions_tsv_name, "regions_tsv_not_requested"])
