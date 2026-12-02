@@ -34,6 +34,8 @@ workflow MethBat_jointseg_genomewide {
         Boolean bgzip_and_index = false
         Boolean profile_samples = true
         Int profile_parallelism = 4
+        # Restrict ASM bedGraph and sample ASM BED outputs to autosomes.
+        Boolean autosomal_asm_only = false
     }
 
     scatter (chromosome in chromosomes) {
@@ -55,13 +57,19 @@ workflow MethBat_jointseg_genomewide {
                 profile_parallelism = profile_parallelism,
                 runtime_attr_override = segmentation_runtime_attr_override
         }
+
+        Boolean is_autosome = sub(chromosome, "^(chr)?([1-9]|1[0-9]|2[0-2])$", "") != chromosome
+        if (!autosomal_asm_only || is_autosome) {
+            File selected_asm_bedgraph = segment_chromosome.asm_bedgraph
+            File? selected_asm_profile_bed = segment_chromosome.asm_profile_bed
+        }
     }
 
     call aggregation.MethBat_jointseg_merge as merge_chromosomes {
         input:
             meth_regions_beds = segment_chromosome.meth_regions_bed,
             combined_methyl_bedgraphs = segment_chromosome.combined_methyl_bedgraph,
-            asm_bedgraphs = segment_chromosome.asm_bedgraph,
+            asm_bedgraphs = select_all(selected_asm_bedgraph),
             prefix = prefix,
             bgzip_and_index = bgzip_and_index,
             runtime_attr_override = merge_runtime_attr_override
@@ -83,7 +91,7 @@ workflow MethBat_jointseg_genomewide {
         File meth_regions_bed = merge_chromosomes.meth_regions_bed
         File meth_regions_profile_tsv = merge_chromosomes.meth_regions_profile_tsv
         File combined_methyl_bedgraph = select_first([merge_chromosomes.combined_methyl_bedgraph])
-        File asm_bedgraph = select_first([merge_chromosomes.asm_bedgraph])
+        File? asm_bedgraph = merge_chromosomes.asm_bedgraph
 
         File? meth_regions_bed_gz = merge_chromosomes.meth_regions_bed_gz
         File? meth_regions_bed_tbi = merge_chromosomes.meth_regions_bed_tbi
@@ -94,7 +102,7 @@ workflow MethBat_jointseg_genomewide {
 
         Array[File] jointseg_logs = segment_chromosome.jointseg_log
         Array[File] chromosome_profile_beds = select_all(segment_chromosome.profile_bed)
-        Array[File] chromosome_asm_profile_beds = select_all(segment_chromosome.asm_profile_bed)
+        Array[File] chromosome_asm_profile_beds = select_all(selected_asm_profile_bed)
         Array[File] chromosome_profile_tables = select_all(segment_chromosome.profile_table)
         File? region_summary = WriteProfileMetadata.region_summary
         File? profile_catalog = WriteProfileMetadata.profile_catalog
