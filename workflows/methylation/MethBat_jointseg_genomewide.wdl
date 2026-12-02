@@ -31,6 +31,7 @@ workflow MethBat_jointseg_genomewide {
         String? gcs_billing_project
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
+        # Add tabix indexes to the compressed genome-wide BED and bedGraph files.
         Boolean bgzip_and_index = false
         Boolean profile_samples = true
         Int profile_parallelism = 4
@@ -70,6 +71,8 @@ workflow MethBat_jointseg_genomewide {
             meth_regions_beds = segment_chromosome.meth_regions_bed,
             combined_methyl_bedgraphs = segment_chromosome.combined_methyl_bedgraph,
             asm_bedgraphs = select_all(selected_asm_bedgraph),
+            profile_beds = select_all(segment_chromosome.profile_bed),
+            asm_profile_beds = select_all(selected_asm_profile_bed),
             prefix = prefix,
             bgzip_and_index = bgzip_and_index,
             runtime_attr_override = merge_runtime_attr_override
@@ -88,17 +91,18 @@ workflow MethBat_jointseg_genomewide {
     }
 
     output {
-        File meth_regions_bed = merge_chromosomes.meth_regions_bed
         File meth_regions_profile_tsv = merge_chromosomes.meth_regions_profile_tsv
-        File combined_methyl_bedgraph = select_first([merge_chromosomes.combined_methyl_bedgraph])
-        File? asm_bedgraph = merge_chromosomes.asm_bedgraph
 
-        File? meth_regions_bed_gz = merge_chromosomes.meth_regions_bed_gz
+        File meth_regions_bed_gz = merge_chromosomes.meth_regions_bed_gz
         File? meth_regions_bed_tbi = merge_chromosomes.meth_regions_bed_tbi
-        File? combined_methyl_bedgraph_gz = merge_chromosomes.combined_methyl_bedgraph_gz
+        File combined_methyl_bedgraph_gz = select_first([merge_chromosomes.combined_methyl_bedgraph_gz])
         File? combined_methyl_bedgraph_tbi = merge_chromosomes.combined_methyl_bedgraph_tbi
         File? asm_bedgraph_gz = merge_chromosomes.asm_bedgraph_gz
         File? asm_bedgraph_tbi = merge_chromosomes.asm_bedgraph_tbi
+        File? profile_bed_gz = merge_chromosomes.profile_bed_gz
+        File? profile_bed_tbi = merge_chromosomes.profile_bed_tbi
+        File? asm_profile_bed_gz = merge_chromosomes.asm_profile_bed_gz
+        File? asm_profile_bed_tbi = merge_chromosomes.asm_profile_bed_tbi
 
         Array[File] jointseg_logs = segment_chromosome.jointseg_log
         Array[File] chromosome_profile_beds = select_all(segment_chromosome.profile_bed)
