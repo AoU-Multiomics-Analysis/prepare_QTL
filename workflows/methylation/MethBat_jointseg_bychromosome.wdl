@@ -393,6 +393,7 @@ mv -f "${tmp}" "${out}"
 if [[ "${method}" == stream ]]; then
     printf 'stream\n' >> "${FETCH_TMP}/methods.txt"
 fi
+printf 'STAGED_BED\t%s\n' "${out%/*}"
 FETCH
 
         USE_TABIX=0
@@ -409,8 +410,27 @@ FETCH
         fetch_start=${SECONDS}
         : > tmp_fetch/methods.txt
         # GNU xargs stops dispatching new jobs when a worker exits 255.
+        # Each worker reports success after installing its BED and any required index.
         if ! tr '\t\n' '\000\000' < fetch_jobs.tsv \
-                | xargs -0 -n 3 -P ~{download_parallelism} bash -c 'bash fetch_one.sh "$@" || exit 255' _; then
+                | xargs -0 -n 3 -P ~{download_parallelism} bash -c 'bash fetch_one.sh "$@" || exit 255' _ \
+                | TZ=UTC LC_ALL=C awk -F '\t' -v total_beds="${n_files}" '
+                    BEGIN { total_samples = total_beds / 3 }
+                    function report() {
+                        printf "[%s] staged samples=%d/%d beds=%d/%d\n",
+                               strftime("%Y-%m-%dT%H:%M:%SZ"), samples, total_samples, beds, total_beds
+                        fflush()
+                    }
+                    $1 == "STAGED_BED" && NF == 2 {
+                        ++beds
+                        if (++beds_by_sample[$2] == 3) {
+                            ++samples
+                            if (samples % 250 == 0 || samples == total_samples) report()
+                        }
+                        next
+                    }
+                    { print; fflush() }
+                    END { if (beds != total_beds || samples != total_samples) exit 1 }
+                '; then
             log "ERROR one or more fetches failed"
             exit 1
         fi
@@ -433,13 +453,14 @@ FETCH
             extra_args+=(--enable-nodata-segments)
         fi
 
-        python3 - "${chromo}" methbat joint-segment \
+        python3 - "${chromo}" "$((n_files / 3))" methbat joint-segment \
             -t ~{threads} \
             --input-collection "${cohort_tsv}" \
             --output-prefix "output/${run_prefix}" \
             ${extra_args[@]+"${extra_args[@]}"} <<'PYTHON'
 import gzip
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
@@ -452,8 +473,27 @@ def has_data(path):
 if not any(has_data(path) for path in Path("input_cpg").glob("*/pileup.combined.bed.gz")):
     sys.exit(f"ERROR no combined CpG rows for {sys.argv[1]} in the cohort. Check contig naming.")
 
+load_message = re.compile(
+    r'^\[?(\S+)\s+INFO\s+methbat::cpg_parser\] Loading '
+    r'"(?:\./)?input_cpg/([0-9]+)/pileup\.(?:combined|hap1|hap2)\.bed\.gz"\.\.\.\s*$'
+)
+sample_count = int(sys.argv[2])
+started_samples = set()
 start = time.monotonic()
-result = subprocess.run(sys.argv[2:])
+with subprocess.Popen(sys.argv[3:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                      text=True, errors="replace") as result:
+    for line in result.stdout:
+        load = load_message.match(line)
+        if load is None:
+            print(line, end="", flush=True)
+            continue
+        timestamp, sample = load.groups()
+        if sample in started_samples:
+            continue
+        started_samples.add(sample)
+        started = len(started_samples)
+        if started % 250 == 0 or started == sample_count:
+            print(f"[{timestamp}] methbat loading samples_started={started}/{sample_count}", flush=True)
 peak_rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
 print(f"segment_seconds={time.monotonic() - start:.1f} methbat_peak_rss_kib={peak_rss}", flush=True)
 sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
@@ -465,6 +505,7 @@ PYTHON
             python3 - "${cohort_tsv}" "output/${run_prefix}" "${chromo}" \
                 "~{profile_parallelism}" "~{threads}" <<'PYTHON_PROFILE'
 import csv
+from datetime import datetime, timezone
 import gzip
 from itertools import groupby
 from math import isfinite, nan
@@ -472,6 +513,7 @@ from operator import itemgetter
 from pathlib import Path
 from statistics import fmean, stdev
 import os
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -479,6 +521,7 @@ from tempfile import TemporaryDirectory
 
 
 NO_DATA = ("NoData", None, None, None, None, None, 0, 0, 0, None)
+PROFILE_ROUTINE_LOG = re.compile(r'^\[\S+\s+(?:INFO|DEBUG|TRACE)\s+methbat(?:::.*?)?\]')
 
 
 def write_regions(bed, output, chromosome):
@@ -525,13 +568,19 @@ def profile_sample(sample, regions_path, region_ids, scratch):
     with TemporaryDirectory(dir=scratch) as work:
         output = Path(work) / "profile.tsv"
         try:
-            subprocess.run(
+            profile = subprocess.run(
                 ["methbat", "profile", "--input-prefix", prefix, "--input-regions",
                  str(regions_path), "--output-region-profile", str(output)],
-                check=True, stdout=subprocess.DEVNULL,
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True, errors="replace",
             )
         except subprocess.CalledProcessError as error:
+            if error.stderr:
+                print(error.stderr, end="", file=sys.stderr, flush=True)
             raise RuntimeError(f"MethBat profile failed for sample {identifier}: exit {error.returncode}") from error
+        for line in profile.stderr.splitlines(keepends=True):
+            if not PROFILE_ROUTINE_LOG.match(line):
+                print(line, end="", file=sys.stderr, flush=True)
         result = {}
         with output.open(newline="") as handle:
             rows = csv.DictReader((line for line in handle if not line.startswith("#")), delimiter="\t")
@@ -646,6 +695,10 @@ def main():
                         long_writer.writerow((sample["identifier"], region_id, *map(field, metrics)))
                         stats_writer.writerow((region_index, sample_index, combined, coverage,
                                                phased + partial + unphased, delta, int(label == "NoData")))
+                    processed = sample_index + 1
+                    if processed % 250 == 0 or processed == len(samples):
+                        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        print(f"[{timestamp}] methbat profile samples_processed={processed}/{len(samples)}", flush=True)
         subprocess.run(
             ["sort", "-t", "\t", "-k1,1n", "-k2,2n", "-S", "64M", "-T", str(scratch),
              "-o", str(stats_sorted), str(stats_input)], check=True, env=dict(os.environ, LC_ALL="C"),
