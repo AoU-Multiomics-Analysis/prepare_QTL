@@ -27,8 +27,11 @@ workflow MethBat_jointseg {
         # Reference CpG count for chromo. Needed only for contigs missing from the table;
         # unknown contigs otherwise get chr1-sized resources.
         Int? n_cpg_sites
-        # Fetches are network-bound, so this can exceed threads.
-        Int download_parallelism = 32
+        # A named Google Compute Engine VM determines the task's CPU and RAM.
+        String? predefined_machine_type
+        # Set to 0 to detect available CPUs. If unset, named VMs use detection
+        # and custom VMs use 32 workers.
+        Int? download_parallelism
         # Spot attempts before Cromwell falls back to an on-demand VM.
         Int preemptible_tries = 3
         Boolean allow_full_file_fallback = false
@@ -84,7 +87,8 @@ workflow MethBat_jointseg {
             threads = threads,
             mem_gb = select_first([mem_gb, if auto_mem_gb > floor_mem_gb then auto_mem_gb else floor_mem_gb]),
             disk_gb = select_first([disk_gb, if auto_disk_gb > 250 then auto_disk_gb else 250]),
-            download_parallelism = download_parallelism,
+            predefined_machine_type = predefined_machine_type,
+            download_parallelism = select_first([download_parallelism, if defined(predefined_machine_type) then 0 else 32]),
             preemptible_tries = preemptible_tries,
             allow_full_file_fallback = allow_full_file_fallback,
             gcs_billing_project = gcs_billing_project,
@@ -120,6 +124,7 @@ task MethBat_joint_segmentation {
         Int threads
         Int mem_gb
         Int disk_gb
+        String? predefined_machine_type
         Int download_parallelism
         Int preemptible_tries
         Boolean allow_full_file_fallback = false
@@ -150,6 +155,7 @@ task MethBat_joint_segmentation {
         chromo="$(read_job_value '~{write_lines([chromo])}')"
         billing="$(read_job_value '~{write_lines([select_first([gcs_billing_project, ""])])}')"
         manifest_path="$(read_job_value '~{write_lines([manifest_file])}')"
+        requested_machine_type="$(read_job_value '~{write_lines([select_first([predefined_machine_type, ""])])}')"
         mkdir -p output input_cpg tmp_fetch
         cohort_tsv="output/${run_prefix}.cohort.tsv"
         log_file="output/${run_prefix}.jointseg.log"
@@ -160,10 +166,36 @@ task MethBat_joint_segmentation {
         log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"; }
 
         log "start joint-seg chromo=${chromo} prefix=${run_prefix}"
-        log "requested threads=~{threads} mem_gb=~{mem_gb} disk_gb=~{disk_gb} download_parallelism=~{download_parallelism}"
+        # Ignore OpenMP limits when measuring the CPUs available to this task.
+        if ! detected_cpus="$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null)"; then
+            detected_cpus="$(python3 -c '
+import os
+try:
+    print(len(os.sched_getaffinity(0)))
+except (AttributeError, OSError):
+    print(os.cpu_count() or 1)
+' 2>/dev/null)" || detected_cpus=unknown
+        fi
+        if [[ ! "${detected_cpus}" =~ ^[1-9][0-9]*$ ]]; then
+            detected_cpus=unknown
+        fi
 
-        if (( ~{download_parallelism} < 1 || ~{threads} < 1 )); then
-            log "ERROR threads and download_parallelism must be positive"
+        metadata_type="$(curl --noproxy '*' --fail --silent --max-time 2 \
+            --header 'Metadata-Flavor: Google' \
+            http://metadata.google.internal/computeMetadata/v1/instance/machine-type)" || metadata_type=
+        machine_type="${metadata_type##*/}"
+        if [[ ! "${machine_type}" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            machine_type=unknown
+        fi
+        log "runtime machine_type=${machine_type} detected_cpus=${detected_cpus}"
+        if [[ -n "${requested_machine_type}" ]]; then
+            log "requested machine_type=${requested_machine_type} threads=~{threads} disk_gb=~{disk_gb}"
+        else
+            log "requested threads=~{threads} mem_gb=~{mem_gb} disk_gb=~{disk_gb}"
+        fi
+
+        if (( ~{download_parallelism} < 0 || ~{threads} < 1 )); then
+            log "ERROR threads must be positive and download_parallelism must be zero or positive"
             exit 1
         fi
         export PROFILE_SAMPLES="~{profile_samples}"
@@ -409,7 +441,15 @@ FETCH
         export USE_TABIX
 
         n_files=$(wc -l < fetch_jobs.tsv | tr -d ' ')
-        log "fetching ${chromo} from ${n_files} BEDs ($((n_files / 3)) samples), ~{download_parallelism} at a time"
+        download_workers=~{download_parallelism}
+        if (( download_workers == 0 )); then
+            if [[ "${detected_cpus}" == unknown ]]; then
+                log "ERROR could not detect CPUs for automatic download concurrency"
+                exit 1
+            fi
+            download_workers="${detected_cpus}"
+        fi
+        log "fetching ${chromo} from ${n_files} BEDs ($((n_files / 3)) samples), ${download_workers} at a time"
         fetch_start=${SECONDS}
         : > tmp_fetch/methods.txt
 
@@ -417,7 +457,7 @@ FETCH
             local job_list="$1" pass="$2"
             # Use exit 1 for worker failures so xargs finishes the rest of the queue.
             tr '\t\n' '\000\000' < "${job_list}" \
-                | FETCH_PASS="${pass}" xargs -0 -n 3 -P ~{download_parallelism} \
+                | FETCH_PASS="${pass}" xargs -0 -n 3 -P "${download_workers}" \
                     bash -c 'bash fetch_one.sh "$@" || exit 1' _
         }
 
@@ -799,6 +839,10 @@ PYTHON_PROFILE
     }
     RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])
     runtime {
+        # Omit the Google Batch attribute entirely for custom VMs.
+        gcp: if defined(predefined_machine_type) then object {
+            predefinedMachineType: select_first([predefined_machine_type])
+        } else object {}
         cpu:                    select_first([runtime_attr.cpu_cores,         default_attr.cpu_cores])
         memory:                 select_first([runtime_attr.mem_gb,            default_attr.mem_gb]) + " GiB"
         disks: "local-disk " +  select_first([runtime_attr.disk_gb,           default_attr.disk_gb]) + " " + select_first([runtime_attr.disk_type, default_attr.disk_type])
