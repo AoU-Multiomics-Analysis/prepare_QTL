@@ -260,7 +260,7 @@ def fetch_token():
         token = response["access_token"]
         refresh_at = requested_at + int(response["expires_in"]) - REFRESH_MARGIN_SECONDS
         if isinstance(token, str) and token and refresh_at > time.time():
-            return token, refresh_at, "VM metadata"
+            return token, refresh_at
     except (ValueError, TypeError, KeyError):
         pass
 
@@ -268,7 +268,7 @@ def fetch_token():
     token = read_token(["gcloud", "auth", "application-default", "print-access-token"])
     if not token:
         token = read_token(["gcloud", "auth", "print-access-token"])
-    return token, time.time() + 60, "gcloud"
+    return token, time.time() + 60
 
 
 def cached_token(retried_token):
@@ -295,7 +295,7 @@ def token_for_read(retried_token):
         if token:
             return token
 
-        token, refresh_at, source = fetch_token()
+        token, refresh_at = fetch_token()
         if not token:
             return ""
         with NamedTemporaryFile(mode="w", dir=CACHE_PATH.parent, delete=False) as handle:
@@ -306,7 +306,6 @@ def token_for_read(retried_token):
                 temporary_path.replace(CACHE_PATH)
             finally:
                 temporary_path.unlink(missing_ok=True)
-        print(f"GCS token cache updated using {source}", file=sys.stderr)
         return token
 
 
