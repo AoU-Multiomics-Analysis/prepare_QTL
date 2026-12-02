@@ -59,10 +59,12 @@ class TokenTest(unittest.TestCase):
         self.response.write_text(json.dumps({"access_token": token, "expires_in": lifespan}))
 
     def token(self, attempt="1"):
-        return subprocess.check_output(
+        result = subprocess.run(
             [sys.executable, self.env["TOKEN_HELPER"], attempt],
-            env=self.env, text=True,
-        ).strip()
+            env=self.env, text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(result.stderr, "")
+        return result.stdout.strip()
 
     def test_workers_share_a_refresh_before_token_expires(self):
         self.set_metadata("synthetic-short-token", lifespan=300)
@@ -89,6 +91,7 @@ test "$3" = chr2
 test "$GCS_REQUESTER_PAYS_PROJECT" = synthetic-billing-project
 case "$GCS_OAUTH_TOKEN" in
     synthetic-old-token)
+        echo "synthetic Tabix warning" >&2
         printf '%s' '{"access_token":"synthetic-retry-token","expires_in":3600}' > "$METADATA_RESPONSE"
         exit 1 ;;
     synthetic-retry-token)
@@ -103,7 +106,7 @@ esac
             env=self.env, cwd=self.root, capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("synthetic-retry-token", result.stderr)
+        self.assertEqual(result.stderr, "synthetic Tabix warning\n")
         self.assertEqual(self.calls.read_text().splitlines(), ["request", "request"])
         with gzip.open(output, "rt") as handle:
             self.assertEqual(handle.read(), "chr2\t1\t2\t50\n")
