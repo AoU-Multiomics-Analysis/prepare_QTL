@@ -28,6 +28,8 @@ if [[ "$1" == broken && "$2" == hp2 ]]; then
     echo "synthetic fetch failure" >&2
     exit 1
 fi
+mkdir -p "${3%/*}"
+printf "synthetic BED\\n" > "$3"
 printf 'STAGED_BED\\t%s\\n' "${3%/*}"
 """)
         # Interleave the samples so 750 completed BEDs do not imply 250 completed samples.
@@ -37,7 +39,7 @@ printf 'STAGED_BED\\t%s\\n' "${3%/*}"
             for track in ("combined", "hp1", "hp2") for sample in identifiers
         ))
         return subprocess.run(
-            ["bash", "-c", 'set -euo pipefail\nchromo=chr2\nlog() { printf "%s\\n" "$*"; }\n' + script],
+            ["bash", "-c", 'set -euo pipefail\nchromo=chr2\nexport FETCH_TMP="$PWD/tmp_fetch" PROFILE_SAMPLES=false\nlog() { printf "%s\\n" "$*"; }\n' + script],
             cwd=root, capture_output=True, text=True, env=os.environ,
         )
 
@@ -62,7 +64,8 @@ def test_staging():
     result = run(3, fail_sample=True)
     assert result.returncode != 0, result.stdout
     assert "ERROR one or more fetches failed" in result.stdout, result.stdout
-    assert "synthetic fetch failure" in result.stderr, result.stderr
+    assert "retrying 1 unfinished BED" in result.stdout, result.stdout
+    assert result.stderr.count("synthetic fetch failure") == 2, result.stderr
     assert all(completed < total for completed, total, _, _ in progress(result)), result.stdout
     # Check that awk flushes a checkpoint while the last sample is still pending.
     with TemporaryDirectory() as directory:
@@ -90,7 +93,7 @@ def test_staging():
         job_log = root / "job.log"
         with job_log.open("w") as logfile:
             process = subprocess.Popen(
-                ["bash", "-c", 'set -euo pipefail\nchromo=chr2\nlog() { printf "%s\\n" "$*"; }\n' + script],
+                ["bash", "-c", 'set -euo pipefail\nchromo=chr2\nexport FETCH_TMP="$PWD/tmp_fetch" PROFILE_SAMPLES=false\nlog() { printf "%s\\n" "$*"; }\n' + script],
                 cwd=root, stdout=logfile, stderr=logfile, env=os.environ | {"PATH": f"{root}:{os.environ['PATH']}"},
             )
             try:
