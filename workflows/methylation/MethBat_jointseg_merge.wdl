@@ -2,7 +2,7 @@ version 1.0
 
 workflow MethBat_jointseg_merge {
     meta {
-        description: "Merge MethBat tracks and sample profile BEDs into compressed genome-wide files with a single header."
+        description: "Merge MethBat chromosome tracks, region summaries, and sample profiles into compressed files with one column header."
     }
 
     input {
@@ -12,6 +12,8 @@ workflow MethBat_jointseg_merge {
         Array[File] asm_bedgraphs = []
         Array[File] profile_beds = []
         Array[File] asm_profile_beds = []
+        Array[File] region_summaries = []
+        Array[File] profile_tables = []
         String prefix
 
         # Write a tabix index next to each compressed track or profile BED.
@@ -71,6 +73,26 @@ workflow MethBat_jointseg_merge {
         }
     }
 
+    if (length(region_summaries) > 0) {
+        call MergeChromosomeTables as merge_region_summaries {
+            input:
+                files = region_summaries,
+                output_name = prefix + ".region_summary.tsv",
+                table_type = "summary",
+                runtime_attr_override = runtime_attr_override
+        }
+    }
+
+    if (length(profile_tables) > 0) {
+        call MergeChromosomeTables as merge_profile_tables {
+            input:
+                files = profile_tables,
+                output_name = prefix + ".sample_profiles.tsv",
+                table_type = "profile",
+                runtime_attr_override = runtime_attr_override
+        }
+    }
+
     output {
         # Same regions for `methbat profile --input-regions`: one plain header row
         # (chrom, start, end, cpg_label) and no '#' lines, which methbat cannot parse.
@@ -88,6 +110,8 @@ workflow MethBat_jointseg_merge {
         File? profile_bed_tbi = merge_profiles.merged_tbi
         File? asm_profile_bed_gz = merge_asm_profiles.merged_gz
         File? asm_profile_bed_tbi = merge_asm_profiles.merged_tbi
+        File? region_summary = merge_region_summaries.merged_gz
+        File? profile_table = merge_profile_tables.merged_gz
     }
 }
 
@@ -288,6 +312,136 @@ PYTHON
     }
 
     #########################
+    RuntimeAttr default_attr = object {
+        cpu_cores:          1,
+        mem_gb:             4,
+        disk_gb:            auto_disk_gb,
+        disk_type:          "HDD",
+        boot_disk_gb:       10,
+        preemptible_tries:  3,
+        max_retries:        0,
+        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/methylationanalysis:v2"
+    }
+    RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])
+    runtime {
+        cpu:                    select_first([runtime_attr.cpu_cores,         default_attr.cpu_cores])
+        memory:                 select_first([runtime_attr.mem_gb,            default_attr.mem_gb]) + " GiB"
+        disks: "local-disk " +  select_first([runtime_attr.disk_gb,           default_attr.disk_gb]) + " " + select_first([runtime_attr.disk_type, default_attr.disk_type])
+        bootDiskSizeGb:         select_first([runtime_attr.boot_disk_gb,      default_attr.boot_disk_gb])
+        preemptible:            select_first([runtime_attr.preemptible_tries, default_attr.preemptible_tries])
+        maxRetries:             select_first([runtime_attr.max_retries,       default_attr.max_retries])
+        docker:                 select_first([runtime_attr.docker,            default_attr.docker])
+    }
+}
+
+
+task MergeChromosomeTables {
+    input {
+        Array[File] files
+        String output_name
+        String table_type
+        RuntimeAttr? runtime_attr_override
+    }
+
+    Int auto_disk_gb = ceil(size(files, "GB") * 3) + 10
+
+    command <<<
+        set -euo pipefail
+
+        echo "[$(date -u +%FT%TZ)] merging chromosome TSV files"
+        python3 - '~{write_lines(files)}' '~{write_lines([output_name])}' '~{table_type}' <<'PYTHON'
+import gzip
+import sys
+from pathlib import Path
+
+CHROM_RANK = {str(i): i for i in range(1, 23)}
+CHROM_RANK.update({"X": 23, "Y": 24, "M": 25, "MT": 25})
+
+
+def fail(message):
+    sys.exit(f"ERROR {message}")
+
+
+def open_local(path):
+    if path.startswith("gs://"):
+        fail(f"localization error: unresolved cloud URI {path}")
+    try:
+        with open(path, "rb") as handle:
+            compressed = handle.read(2) == b"\x1f\x8b"
+        return gzip.open(path, "rb") if compressed else open(path, "rb")
+    except OSError as error:
+        fail(f"localization error: cannot read {path}: {error.strerror}")
+
+
+def order(chromosome):
+    bare = chromosome[3:] if chromosome.lower().startswith("chr") else chromosome
+    rank = CHROM_RANK.get(bare.upper())
+    return (0, rank, "") if rank is not None else (1, 0, chromosome)
+
+
+paths = Path(sys.argv[1]).read_text().splitlines()
+output_names = Path(sys.argv[2]).read_text().splitlines()
+table_type = sys.argv[3]
+if not paths or len(output_names) != 1 or not output_names[0]:
+    fail("expected input files and one output name")
+if len(set(paths)) != len(paths):
+    fail("same input file passed more than once")
+
+required = {
+    "profile": [b"sample_id", b"region_id"],
+    "summary": [b"region_id", b"chrom", b"start", b"end"],
+}[table_type]
+header = None
+owners = {}
+shards = []
+for path in paths:
+    with open_local(path) as source:
+        columns = source.readline().rstrip(b"\r\n")
+        first = source.readline()
+    if columns.split(b"\t")[:len(required)] != required:
+        fail(f"invalid {table_type} column header in {path}")
+    if header is None:
+        header = columns
+    elif columns != header:
+        fail(f"{table_type} column header in {path} differs from {paths[0]}")
+    if not first:
+        continue  # A chromosome can have a header and no regions.
+
+    fields = first.rstrip(b"\r\n").split(b"\t")
+    if len(fields) != len(columns.split(b"\t")):
+        fail(f"invalid first {table_type} row in {path}")
+    region_id = fields[1] if table_type == "profile" else fields[0]
+    chrom, separator, coordinates = region_id.partition(b":")
+    if not chrom or not separator or not coordinates or (table_type == "summary" and chrom != fields[1]):
+        fail(f"invalid region ID in {path}: {region_id!r}")
+    chromosome = chrom.decode("utf-8")
+    key = order(chromosome)
+    if key in owners:
+        fail(f"{chromosome} passed more than once: {owners[key]} and {path}")
+    owners[key] = path
+    shards.append((key, chromosome, path))
+
+output_path = output_names[0] + ".gz"
+with gzip.open(output_path, "wb", compresslevel=1) as output:
+    output.write(header + b"\n")
+    for _, chromosome, path in sorted(shards):
+        print(f"merging {table_type} rows for {chromosome}", flush=True)
+        with open_local(path) as source:
+            source.readline()  # The merged file already has a header.
+            last = b"\n"
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                output.write(chunk)
+                last = chunk[-1:]
+            if last != b"\n":
+                output.write(b"\n")
+print(f"merged {len(paths)} {table_type} files into {output_path}", flush=True)
+PYTHON
+    >>>
+
+    output {
+        File merged_gz = output_name + ".gz"
+    }
+
     RuntimeAttr default_attr = object {
         cpu_cores:          1,
         mem_gb:             4,
