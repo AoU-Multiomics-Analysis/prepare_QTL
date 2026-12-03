@@ -33,6 +33,8 @@ workflow MethBat_jointseg_genomewide {
 
         Boolean allow_full_file_fallback = false
         String? gcs_billing_project
+        Int min_cpgs = 20
+        Float target_confidence = 0.99
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
         # Add tabix indexes to the compressed genome-wide BED and bedGraph files.
@@ -57,6 +59,8 @@ workflow MethBat_jointseg_genomewide {
                 preemptible_tries = preemptible_tries,
                 allow_full_file_fallback = allow_full_file_fallback,
                 gcs_billing_project = gcs_billing_project,
+                min_cpgs = min_cpgs,
+                target_confidence = target_confidence,
                 condense_bed_labels = condense_bed_labels,
                 enable_nodata_segments = enable_nodata_segments,
                 profile_samples = profile_samples,
