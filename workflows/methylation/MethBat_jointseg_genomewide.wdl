@@ -1,7 +1,7 @@
 version 1.0
 
 import "MethBat_jointseg_bychromosome.wdl" as segmentation alias RuntimeAttr as SegmentationRuntimeAttr
-import "MethBat_jointseg_merge.wdl" as aggregation alias RuntimeAttr as MergeRuntimeAttr
+import "MethBat_jointseg_merge_files.wdl" as aggregation alias RuntimeAttr as MergeRuntimeAttr
 
 workflow MethBat_jointseg_genomewide {
     meta {
@@ -71,7 +71,7 @@ workflow MethBat_jointseg_genomewide {
         }
     }
 
-    call aggregation.MethBat_jointseg_merge as merge_chromosomes {
+    call aggregation.MethBat_jointseg_merge_files as merge_chromosomes {
         input:
             meth_regions_beds = segment_chromosome.meth_regions_bed,
             combined_methyl_bedgraphs = segment_chromosome.combined_methyl_bedgraph,
