@@ -11,7 +11,8 @@ import WDL
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DESCRIPTOR = ROOT / "workflows/methylation/MethBat_jointseg_merge.wdl"
+MERGE = ROOT / "workflows/methylation/MethBat_jointseg_merge.wdl"
+DESCRIPTOR = MERGE.with_name("MethBat_jointseg_merge_files.wdl")
 BEDGRAPH_HEADER = "#chrom\tstart\tend\tscore\n"
 PROFILE_HEADER = "#chr\tstart\tend\tphenotype_id\tsample_a\tsample_b\n"
 LONG_PROFILE_HEADER = "sample_id\tregion_id\tsummary_label\tmean_combined_methyl\tasm_fishers_pvalue\n"
@@ -163,6 +164,55 @@ class MethBatMergeTest(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("localization error: unresolved cloud URI gs://synthetic-bucket/chr2.tsv.gz", result.stderr)
+
+
+class MethBatManifestTest(unittest.TestCase):
+    def render_manifest(self, root, localize=True):
+        document = WDL.load(str(MERGE))
+        self.assertIn("manifest_file", document.workflow.required_inputs)
+        self.assertNotIn("meth_regions_beds", document.workflow.available_inputs)
+        task = next(task for task in document.tasks if task.name == "ReadAggregationManifest")
+        values = WDL.values_from_json(
+            {"manifest_file": "gs://synthetic-bucket/aggregation.tsv"}, task.available_inputs
+        )
+        if localize:
+            values = WDL.Value.rewrite_env_paths(values, lambda _: str(root / "localized manifest.tsv"))
+        command = task.command.eval(values, LocalFiles("1.0", str(root))).value
+        return subprocess.run(["bash", "-c", command], cwd=root, text=True, capture_output=True)
+
+    def test_localized_terra_export_preserves_file_paths_and_sparse_tracks(self):
+        with TemporaryDirectory(prefix="methbat manifest ") as temporary:
+            root = Path(temporary)
+            (root / "localized manifest.tsv").write_text(
+                "entity:methbat_chromosome_id\tchromosome\tprefix\tmeth_regions_bed\tasm_bedgraph\n"
+                "chrX\tchrX\tignored\tgs://synthetic-bucket/chrX.bed\t\n"
+                "chr2\tchr2\tignored\tgs://synthetic-bucket/chr2.bed\tgs://synthetic-bucket/chr2.asm.bedgraph\n"
+            )
+            result = self.render_manifest(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                (root / "meth_regions_bed.list").read_text().splitlines(),
+                ["gs://synthetic-bucket/chrX.bed", "gs://synthetic-bucket/chr2.bed"],
+            )
+            self.assertEqual(
+                (root / "asm_bedgraph.list").read_text().splitlines(),
+                ["gs://synthetic-bucket/chr2.asm.bedgraph"],
+            )
+            self.assertEqual((root / "profile_table.list").read_text(), "")
+
+    def test_manifest_rejects_pending_chromosome(self):
+        with TemporaryDirectory(prefix="methbat manifest ") as temporary:
+            root = Path(temporary)
+            (root / "localized manifest.tsv").write_text("chromosome\tmeth_regions_bed\nchr2\t\n")
+            result = self.render_manifest(root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing meth_regions_bed", result.stderr)
+
+    def test_manifest_reports_unlocalized_uri(self):
+        with TemporaryDirectory(prefix="methbat manifest ") as temporary:
+            result = self.render_manifest(Path(temporary), localize=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("localization error", result.stderr)
 
 
 if __name__ == "__main__":
