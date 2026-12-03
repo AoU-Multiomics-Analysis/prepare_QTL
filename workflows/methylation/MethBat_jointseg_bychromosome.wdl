@@ -37,6 +37,8 @@ workflow MethBat_jointseg {
         Boolean allow_full_file_fallback = false
         String? gcs_billing_project
 
+        Int min_cpgs = 20
+        Float target_confidence = 0.99
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
         Boolean profile_samples = false
@@ -92,6 +94,8 @@ workflow MethBat_jointseg {
             preemptible_tries = preemptible_tries,
             allow_full_file_fallback = allow_full_file_fallback,
             gcs_billing_project = gcs_billing_project,
+            min_cpgs = min_cpgs,
+            target_confidence = target_confidence,
             condense_bed_labels = condense_bed_labels,
             enable_nodata_segments = enable_nodata_segments,
             profile_samples = profile_samples,
@@ -129,6 +133,8 @@ task MethBat_joint_segmentation {
         Int preemptible_tries
         Boolean allow_full_file_fallback = false
         String? gcs_billing_project
+        Int min_cpgs = 20
+        Float target_confidence = 0.99
         Boolean condense_bed_labels
         Boolean enable_nodata_segments
         Boolean profile_samples = false
@@ -508,7 +514,7 @@ FETCH
         # ------------------------------------------------------------------
         # Joint segmentation
         # ------------------------------------------------------------------
-        log "starting methbat joint-segment"
+        log "starting methbat joint-segment min_cpgs=~{min_cpgs} target_confidence=~{target_confidence}"
 
         extra_args=()
         if [[ "~{condense_bed_labels}" == "true" ]]; then
@@ -520,6 +526,8 @@ FETCH
 
         python3 - "${chromo}" "$((n_files / 3))" methbat joint-segment \
             -t ~{threads} \
+            --min-cpgs "~{min_cpgs}" \
+            --target-confidence "~{target_confidence}" \
             --input-collection "${cohort_tsv}" \
             --output-prefix "output/${run_prefix}" \
             ${extra_args[@]+"${extra_args[@]}"} <<'PYTHON'
