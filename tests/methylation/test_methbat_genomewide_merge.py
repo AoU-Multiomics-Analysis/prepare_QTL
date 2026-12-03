@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DESCRIPTOR = ROOT / "workflows/methylation/MethBat_jointseg_merge.wdl"
 BEDGRAPH_HEADER = "#chrom\tstart\tend\tscore\n"
 PROFILE_HEADER = "#chr\tstart\tend\tphenotype_id\tsample_a\tsample_b\n"
+LONG_PROFILE_HEADER = "sample_id\tregion_id\tsummary_label\tmean_combined_methyl\tasm_fishers_pvalue\n"
+REGION_SUMMARY_HEADER = "region_id\tchrom\tstart\tend\tn_combined_na\tcv_combined_methyl\n"
 
 
 class LocalFiles(WDL.StdLib.Base):
@@ -24,9 +26,9 @@ class LocalFiles(WDL.StdLib.Base):
 class MethBatMergeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.task = WDL.load(str(DESCRIPTOR)).tasks[0]
+        cls.tasks = {task.name: task for task in WDL.load(str(DESCRIPTOR)).tasks}
 
-    def run_merge(self, shards, *, profile=False, index=False, localize=True):
+    def run_merge(self, shards, *, profile=False, index=False, table_type=None, localize=True):
         temporary = TemporaryDirectory(prefix="methbat merge ")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -40,20 +42,25 @@ class MethBatMergeTest(unittest.TestCase):
                 path.write_text(content)
             paths[f"gs://synthetic-bucket/{name}"] = str(path)
 
-        output = "result $chr's track.bed"
-        values = WDL.values_from_json(
-            {
-                "files": list(paths),
-                "output_name": output,
+        if table_type is None:
+            task = self.tasks["MergeChromosomeFiles"]
+            output = "result $chr's track.bed"
+            options = {
                 "regions_tsv_name": None,
                 "is_profile_bed": profile,
                 "bgzip_and_index": index,
-            },
-            self.task.available_inputs,
+            }
+        else:
+            task = self.tasks["MergeChromosomeTables"]
+            output = "result $chr's table.tsv"
+            options = {"table_type": table_type}
+        values = WDL.values_from_json(
+            {"files": list(paths), "output_name": output, **options},
+            task.available_inputs,
         )
         if localize:
             values = WDL.Value.rewrite_env_paths(values, lambda value: paths[value.value])
-        command = self.task.command.eval(values, LocalFiles("1.0", str(root))).value
+        command = task.command.eval(values, LocalFiles("1.0", str(root))).value
         result = subprocess.run(
             ["bash", "-c", command], cwd=root, capture_output=True, text=True,
         )
@@ -111,6 +118,51 @@ class MethBatMergeTest(unittest.TestCase):
         result, _ = self.run_merge([("chr1.bedgraph", BEDGRAPH_HEADER)], localize=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("localization error: unresolved cloud URI gs://synthetic-bucket/chr1.bedgraph", result.stderr)
+
+    def test_merge_region_summary_preserves_missing_values(self):
+        chr2 = "chr2:3-4\tchr2\t3\t4\t0\t0.4\n"
+        chr10 = "chr10:1-2\tchr10\t1\t2\t1\tNA\n"
+        result, output = self.run_merge(
+            [
+                ("chr10.region_summary.tsv.gz", REGION_SUMMARY_HEADER + chr10),
+                ("chr2.region_summary.tsv.gz", REGION_SUMMARY_HEADER + chr2),
+            ],
+            table_type="summary",
+        )
+        with gzip.open(self.compressed_output(result, output), "rt") as source:
+            self.assertEqual(source.read(), REGION_SUMMARY_HEADER + chr2 + chr10)
+
+    def test_merge_long_profile_in_chromosome_order(self):
+        chr1 = "sample_a\tchr1:1-2\tNoData\tNA\tNA"
+        chr2 = "sample_b\tchr2:3-4\tMethylated\t0.25\t1e-5\n"
+        result, output = self.run_merge(
+            [
+                ("chr2.sample_profiles.tsv.gz", LONG_PROFILE_HEADER + chr2),
+                ("chrY.sample_profiles.tsv.gz", LONG_PROFILE_HEADER),
+                ("chr1 sample profiles.tsv.gz", LONG_PROFILE_HEADER + chr1),
+            ],
+            table_type="profile",
+        )
+        with gzip.open(self.compressed_output(result, output), "rt") as source:
+            self.assertEqual(source.read(), LONG_PROFILE_HEADER + chr1 + "\n" + chr2)
+
+    def test_merge_tables_rejects_incompatible_headers(self):
+        result, _ = self.run_merge(
+            [
+                ("first.tsv.gz", LONG_PROFILE_HEADER),
+                ("second.tsv.gz", LONG_PROFILE_HEADER.rstrip() + "\textra\n"),
+            ],
+            table_type="profile",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("column header", result.stderr)
+
+    def test_merge_table_reports_unlocalized_uri(self):
+        result, _ = self.run_merge(
+            [("chr2.tsv.gz", REGION_SUMMARY_HEADER)], table_type="summary", localize=False
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("localization error: unresolved cloud URI gs://synthetic-bucket/chr2.tsv.gz", result.stderr)
 
 
 if __name__ == "__main__":
