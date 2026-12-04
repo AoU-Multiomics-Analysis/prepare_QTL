@@ -38,8 +38,12 @@ jobs:
           WOMTOOL_JAR: ${{ runner.temp }}/womtool-87.jar
         run: python tests/cell_type_specific_expression/test_cromwell_wdl.py
 
-      - name: Validate MethBat segment profiles with Cromwell
-        run: java -jar "$RUNNER_TEMP/womtool-87.jar" validate workflows/methylation/MethBat_profile_segments.wdl
+      - name: Validate MethBat segmentation and profiles with Cromwell
+        run: |
+          set -euo pipefail
+          for workflow in MethBat_jointseg_bychromosome MethBat_jointseg_genomewide MethBat_profile_segments; do
+            java -jar "$RUNNER_TEMP/womtool-87.jar" validate "workflows/methylation/$workflow.wdl"
+          done
 
   validate:
     runs-on: ubuntu-latest
@@ -93,6 +97,7 @@ jobs:
           python tests/methylation/test_methbat_progress_logging.py
           python tests/methylation/test_methbat_second_staging_pass.py
           python tests/methylation/test_methbat_segmentation_options.py
+          python tests/methylation/test_methbat_cpg_mask.py
           python tests/methylation/test_methbat_profile_segments.py
 
       - name: Check CI path selection

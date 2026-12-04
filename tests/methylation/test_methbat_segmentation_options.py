@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Check MethBat segmentation inputs and the rendered task arguments."""
 
+import gzip
+import os
 from pathlib import Path
 import shlex
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -53,10 +57,10 @@ class SegmentationOptionsTest(unittest.TestCase):
                     self.assertIn(name, call.inputs)
                     self.assertEqual(str(call.inputs[name]), name)
 
-    def render_command(self, directory, **overrides):
+    def render_command(self, directory, *, manifest_body="identifier\tfilename\n", **overrides):
         manifest_uri = "gs://workspace/manifest.tsv"
         localized_manifest = directory / "localized manifest.tsv"
-        localized_manifest.write_text("identifier\tfilename\n")
+        localized_manifest.write_text(manifest_body)
         inputs = {
             "manifest_file": manifest_uri, "prefix": "result", "chromo": "chr21", "threads": 2,
             "mem_gb": 16, "disk_gb": 250, "download_parallelism": 2, "preemptible_tries": 0,
@@ -97,11 +101,96 @@ class SegmentationOptionsTest(unittest.TestCase):
                 for name in OPTIONS:
                     self.assertIn(name, {decl.name for decl in self.task.inputs})
                 command = self.render_command(Path(directory), **overrides)
-                joint_command = command.split("methbat joint-segment \\\n", 1)[1].split("<<'PYTHON'", 1)[0]
+                joint_command = command.split("joint-segment \\\n", 1)[1].split("<<'PYTHON'", 1)[0]
                 args = shlex.split(joint_command.replace("\\\n", ""))
                 for flag, value in zip(("--min-cpgs", "--target-confidence"), expected):
                     self.assertEqual(args.count(flag), 1)
                     self.assertEqual(type(value)(args[args.index(flag) + 1]), value)
+
+    def test_optional_median_depth_is_forwarded(self):
+        name = "min_cohort_median_depth"
+        for node in (self.chromosome.workflow, self.genomewide.workflow, self.task):
+            declaration = next((value for value in node.inputs if value.name == name), None)
+            self.assertIsNotNone(declaration)
+            self.assertIsInstance(declaration.type, WDL.Type.Int)
+            self.assertTrue(declaration.type.optional)
+        scatter = next(node for node in self.genomewide.workflow.body if isinstance(node, WDL.Tree.Scatter))
+        for body in (self.chromosome.workflow.body, scatter.body):
+            call = next(node for node in body if isinstance(node, WDL.Tree.Call))
+            self.assertEqual(str(call.inputs[name]), name)
+        for node in (self.chromosome.workflow, self.task):
+            mask = next(decl for decl in node.outputs if decl.name == "cohort_cpg_mask")
+            self.assertIsInstance(mask.type, WDL.Type.File)
+            self.assertTrue(mask.type.optional)
+        masks = next(decl for decl in self.genomewide.workflow.outputs if decl.name == "cohort_cpg_masks")
+        self.assertIsInstance(masks.type, WDL.Type.Array)
+        self.assertIsInstance(masks.type.item_type, WDL.Type.File)
+
+    def test_median_depth_filter_applies_to_all_staged_tracks_before_segmentation(self):
+        with tempfile.TemporaryDirectory(prefix="methbat filter ") as directory:
+            root = Path(directory)
+            tools = root / "bin"
+            tools.mkdir()
+            if gawk := shutil.which("gawk"):
+                (tools / "awk").symlink_to(gawk)
+
+            def stub(name, script):
+                executable = tools / name
+                executable.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + script)
+                executable.chmod(0o700)
+
+            stub("curl", "exit 1\n")
+            stub("tabix", '[[ "$1" == "-h" && "$3" == "chr21" ]]\ngzip -dc "$2"\n')
+            stub("methbat", "exit 99\n")
+            stub("methbat-v0.17.0", r"""
+if [[ "$1" == --version ]]; then
+    echo 'methbat 0.17.0-7c5e249'
+    exit 0
+fi
+[[ "$1" == joint-segment ]]
+for path in input_cpg/*/*.bed.gz; do
+    gzip -dc "$path" | awk 'BEGIN {FS="\t"} !/^#/ { if ($2 != 20) exit 1; seen++ } END { if (seen != 1) exit 1 }'
+done
+echo 'verified filtered BED inputs'
+""")
+            stub("methbat_cpg_mask", r"""
+action="$1"
+shift
+case "$action" in
+    select)
+        [[ "$1" == --chromosome && "$2" == chr21 && "$3" == --min-median-depth && "$4" == 5 ]]
+        [[ "$5" == --combined-list && "$7" == --output && "$9" == --bitmap-output ]]
+        [[ "${11}" == --threads && "${12}" == 2 ]]
+        [[ "$(wc -l < "$6" | tr -d ' ')" == 2 ]]
+        while IFS= read -r bed; do
+            [[ "$bed" == *.combined.bed.gz && -r "$bed" ]]
+        done < "$6"
+        printf '#chromosome=chr21\n#chrom\tstart\tend\nchr21\t20\t21\n' > "$8"
+        cp "$8" "${10}"
+        ;;
+    filter)
+        [[ "$1" == --chromosome && "$2" == chr21 && "$3" == --bitmap-mask && "$5" == --bed ]]
+        grep -q '^chr21' "$4"
+        gzip -dc "$6" | awk 'BEGIN {FS="\t"} /^#/ || $2 == 20'
+        ;;
+    *) exit 1 ;;
+esac
+""")
+            bed = "#chrom\tbegin\tend\tmod_score\ttype\tcov\nchr21\t10\t11\t50\tTotal\t4\nchr21\t20\t21\t50\tTotal\t6\n"
+            manifest = "identifier\tfilename\n"
+            for donor in ("first donor", "second donor"):
+                prefix = root / donor
+                manifest += f"{donor}\t{prefix}\n"
+                for track in ("combined", "hap1", "hap2"):
+                    with gzip.open(f"{prefix}.{track}.bed.gz", "wt") as handle:
+                        handle.write(bed)
+            command = self.render_command(root, manifest_body=manifest, min_cohort_median_depth=5)
+            result = subprocess.run(["bash", "-c", command], cwd=root, text=True, capture_output=True,
+                                    env=os.environ | {"PATH": f"{tools}:{os.environ['PATH']}"}, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("verified filtered BED inputs", result.stdout)
+            with gzip.open(root / "output/result.cohort_cpg_mask.bed.gz", "rt") as handle:
+                self.assertEqual(handle.read(), "#chromosome=chr21\n#chrom\tstart\tend\nchr21\t20\t21\n")
 
 
 if __name__ == "__main__":

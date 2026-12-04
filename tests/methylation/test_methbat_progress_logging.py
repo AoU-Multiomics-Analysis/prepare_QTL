@@ -161,7 +161,7 @@ out.write_text("chrom\\tstart\\tend\\tsummary_label\\tmean_combined_methyl\\tmea
 ''')
     fake.chmod(0o700)
     return subprocess.run(
-        [sys.executable, "-", "cohort.tsv", "result", "chr2", "8", "8"], cwd=root,
+        [sys.executable, "-", "cohort.tsv", "result", "chr2", "8", "8", "methbat"], cwd=root,
         env=os.environ | {"PATH": f"{root}:{os.environ['PATH']}", "FAIL_PROFILE": "yes" if fail else "no"},
         input=embedded("PYTHON_PROFILE"), capture_output=True, text=True,
     )
