@@ -7,12 +7,14 @@ on:
       - tools/methbat/Dockerfile
       - tools/methbat/methbat_prepare_pileups.py
       - tools/methbat/methbat_compare_methods.py
+      - tools/methbat/methbat_weighted_profile.cpp
   push:
-    branches: [main]
+    branches: [main, codex/methbat-weighted-profile]
     paths:
       - tools/methbat/Dockerfile
       - tools/methbat/methbat_prepare_pileups.py
       - tools/methbat/methbat_compare_methods.py
+      - tools/methbat/methbat_weighted_profile.cpp
 
 permissions:
   contents: read
@@ -39,9 +41,13 @@ jobs:
           docker run --rm -e METHBAT_REAL=1 \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work methbat-pilot:test \
             bash -euc '
+              gcloud --version
+              gsutil version
+              command -v methbat_weighted_profile
               python3 -m venv /tmp/smoke
               /tmp/smoke/bin/pip install --disable-pip-version-check miniwdl==1.15.0
               /tmp/smoke/bin/python tests/methylation/test_methbat_chromosome_subsets.py
+              /tmp/smoke/bin/python tests/methylation/test_methbat_profile_segments.py
             '
       - name: Save the tested image for publishing
         if: github.event_name == 'push'
@@ -84,4 +90,5 @@ jobs:
           docker tag methbat-pilot:test "$tag"
           docker push "$tag"
           reference=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | grep -F "$repository@sha256:" | head -n 1)
-          printf 'MethBat WDL image input: %s\n' "$reference" >> "$GITHUB_STEP_SUMMARY"
+          printf 'MethBat WDL image input: %s\nWeighted profile image input: %s\n' \
+            "$reference" "$reference" >> "$GITHUB_STEP_SUMMARY"

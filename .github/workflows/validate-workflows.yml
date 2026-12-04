@@ -75,6 +75,7 @@ jobs:
           python3 scripts/check_wdl_logging.py \
             workflows/cell_type_specific_expression \
             workflows/expression/prepare_eQTL.wdl \
+            workflows/methylation/MethBat_profile_segments.wdl \
             workflows/common/calculate_phenotypePCs.wdl \
             workflows/common/MergeCovariates.wdl \
             workflows/common/ResidualizePhenotypes.wdl

@@ -66,12 +66,15 @@ class CiPathTests(unittest.TestCase):
 
     def test_methbat_image_builds_only_for_its_runtime_files(self):
         for event in ('push', 'pull_request'):
-            for name in ('Dockerfile', 'methbat_prepare_pileups.py', 'methbat_compare_methods.py'):
+            for name in ('Dockerfile', 'methbat_prepare_pileups.py', 'methbat_compare_methods.py',
+                         'methbat_weighted_profile.cpp'):
                 with self.subTest(event=event, name=name):
                     self.assertEqual(self.heavy_jobs('tools/methbat/' + name, event),
                                      {'smoke_methbat_image'})
             for path in ('workflows/methylation/MethBat_jointseg_chromosome_subsets.wdl',
-                         'tests/methylation/test_methbat_chromosome_subsets.py'):
+                         'tests/methylation/test_methbat_chromosome_subsets.py',
+                         'workflows/methylation/MethBat_profile_segments.wdl',
+                         'tests/methylation/test_methbat_profile_segments.py'):
                 self.assertEqual(self.heavy_jobs(path, event), set())
 
     def test_manual_dispatch_runs_all_builds(self):

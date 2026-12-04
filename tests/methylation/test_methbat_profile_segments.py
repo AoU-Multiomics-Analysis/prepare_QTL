@@ -2,8 +2,10 @@
 
 import csv
 import gzip
+from math import comb
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -206,6 +208,92 @@ with open(output, "w") as f:
             "output_name": "all chromosomes.region_summary.tsv", "table_type": "summary",
         })
         with gzip.open(merged / "all chromosomes.region_summary.tsv.gz", "rt") as f:
+            self.assertEqual(list(csv.DictReader(f, delimiter="\t")), summary)
+
+    def test_weighted_profiles_with_shared_haplotype_sites_and_coverage(self):
+        regions, batches = self.prepare_inputs()
+        kernel = self.bin / "methbat_weighted_profile"
+        installed = shutil.which(kernel.name)
+        if installed:
+            kernel.symlink_to(installed)
+        else:
+            subprocess.run([
+                os.environ.get("CXX", "c++"), "-std=c++17", "-O2",
+                str(ROOT / "tools/methbat/methbat_weighted_profile.cpp"),
+                "-lz", "-o", str(kernel),
+            ], check=True)
+        (self.bin / "tabix").write_text("""#!/usr/bin/env python3
+import sys
+_, flag, uri, chrom = sys.argv
+assert flag == "-h" and uri.startswith("gs://pileups/") and chrom == "chr21"
+print("#chrom\\tbegin\\tend\\tmod_score\\ttype\\tcov\\test_mod_count\\test_unmod_count\\tdiscretized_mod_score")
+if uri.startswith("gs://pileups/covered."):
+    kind = uri.split(".")[-3]
+    rows = {
+        "combined": [(11, 4, 0), (12, 0, 16), (22, 4, 0), (31, 1, 2)],
+        "hap1": [(11, 4, 0), (12, 2, 4), (13, 0, 16), (22, 4, 0)],
+        "hap2": [(11, 0, 8), (12, 1, 3), (13, 1, 2)],
+    }
+    for pos, methylated, unmethylated in rows[kind]:
+        print(chrom, pos, pos + 1, 0, kind, methylated + unmethylated,
+              methylated, unmethylated, 0, sep="\\t")
+""")
+        common = {"use_weighted_profile": True, "docker_image": "unused", "preemptible_tries": 0}
+        profiles = []
+        for i, batch in enumerate(batches):
+            run = self.root / f"weighted {i}"
+            self.run_task("ProfileSegmentBatch", run, {
+                **common, "regions": regions, "sample_batch": batch, "gcs_billing_project": "billing-project",
+                "allow_full_file_fallback": False, "threads": 2, "mem_gb": 16, "disk_gb": 50,
+                "min_combined_depth": 4, "min_haplotype_depth": 4, "min_profile_cpgs": 2,
+            })
+            profiles.append(self.cloud(run / "profile_batch.tsv.gz"))
+
+        with gzip.open(self.localized[profiles[0]], "rt") as f:
+            first, below_region_cutoff, below_coverage_cutoff = list(csv.DictReader(f, delimiter="\t"))
+        self.assertEqual(float(first["combined_weighted_raw_pp"]), 20)
+        self.assertEqual(float(first["combined_weighted_pp"]), 25)
+        self.assertEqual(float(first["combined_median_depth"]), 10)
+        self.assertEqual(first["n_asm_cpgs"], "2")
+        self.assertEqual(first["hap1_unmethylated_reads"], "4")
+        self.assertEqual(first["hap2_unmethylated_reads"], "11")
+        delta = 100 * (3 / 16 - 8 / 14)
+        self.assertAlmostEqual(float(first["asm_delta_pp"]), delta, places=6)
+        self.assertAlmostEqual(float(first["asm_abs_delta_pp"]), abs(delta), places=6)
+        observed_weight = comb(10, 6) * comb(12, 1)
+        fisher = sum(w for x in range(8) if (w := comb(10, x) * comb(12, 7 - x)) <= observed_weight)
+        self.assertAlmostEqual(float(first["asm_fishers_pvalue"]), fisher / comb(22, 7), places=7)
+        self.assertEqual(below_region_cutoff["combined_weighted_pp"], "NA")
+        self.assertEqual(below_region_cutoff["combined_methylated_reads"], "4")
+        self.assertEqual(below_region_cutoff["asm_fishers_pvalue"], "NA")
+        self.assertEqual(below_coverage_cutoff["n_combined_cpgs"], "0")
+
+        gathered = self.root / "weighted gathered"
+        self.run_task("GatherSegmentProfiles", gathered, {
+            **common, "regions": regions, "profiles": profiles, "sample_batches": batches,
+            "prefix": "weighted", "disk_gb": 50,
+        })
+        for suffix, expected in (("profile.bed.gz", 0.25), ("asm_profile.bed.gz", abs(delta) / 100)):
+            with gzip.open(gathered / f"weighted.{suffix}", "rt") as f:
+                rows = list(csv.reader(f, delimiter="\t"))
+            self.assertAlmostEqual(float(rows[1][-2]), expected)
+            self.assertEqual(rows[1][-1], "NA")
+            self.assertEqual(rows[2][-2:], ["NA", "NA"])
+        with gzip.open(gathered / "weighted.region_summary.tsv.gz", "rt") as f:
+            summary = list(csv.DictReader(f, delimiter="\t"))
+        self.assertAlmostEqual(float(summary[0]["mean_combined_methyl"]), 0.25)
+        self.assertEqual(summary[0]["n_haplotype_delta"], "1")
+        self.assertAlmostEqual(float(summary[0]["mean_abs_haplotype_delta"]), abs(delta) / 100)
+        self.assertEqual(float(summary[0]["median_matched_asm_cpgs"]), 2)
+        self.assertEqual(float(summary[0]["median_hap1_total_reads_per_donor"]), 10)
+        self.assertEqual(float(summary[0]["median_hap2_total_reads_per_donor"]), 12)
+        self.assertEqual(summary[1]["n_combined_na"], "2")
+        merged = self.root / "weighted merged"
+        self.run_task("MergeChromosomeTables", merged, {
+            "files": [self.cloud(gathered / "weighted.region_summary.tsv.gz")],
+            "output_name": "all regions.tsv", "table_type": "summary",
+        })
+        with gzip.open(merged / "all regions.tsv.gz", "rt") as f:
             self.assertEqual(list(csv.DictReader(f, delimiter="\t")), summary)
 
     def test_requested_chromosome_order_matches_glob_order(self):
