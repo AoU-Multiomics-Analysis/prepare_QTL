@@ -89,6 +89,7 @@ jobs:
           python tests/methylation/test_methbat_progress_logging.py
           python tests/methylation/test_methbat_second_staging_pass.py
           python tests/methylation/test_methbat_segmentation_options.py
+          python tests/methylation/test_methbat_profile_segments.py
 
       - name: Check CI path selection
         run: python tests/test_ci_path_filters.py
