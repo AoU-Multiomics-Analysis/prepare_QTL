@@ -2,13 +2,16 @@
 
 [Back to main README](../README.md)
 
-The Docker image used by most WDL tasks is defined in [`envs/PhenotypePCs/Dockerfile`](../envs/PhenotypePCs/Dockerfile) and published as:
+Most WDL tasks use a digest of the image built from
+[`envs/PhenotypePCs/Dockerfile`](../envs/PhenotypePCs/Dockerfile):
 
 ```text
-ghcr.io/aou-multiomics-analysis/prepare_qtl:main
+ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:<digest>
 ```
 
-The image is built automatically on every push or pull request to `main` through the GitHub Actions workflow in [`.github/workflows/docker-image.yml`](../.github/workflows/docker-image.yml).
+When automation is enabled, a ready PR with bundled source changes starts the
+[stage image release](image-release.md). The [compatibility builder](../.github/workflows/docker-image.yml)
+is available as a manual run.
 
 ## Included R Packages
 

@@ -6,13 +6,15 @@ to change a Terra image input by hand.
 
 ## Example: change the reference filter
 
-1. Open a PR that changes `scripts/cell_type_specific_expression/downstream/filter_cell_type_beds.R`.
-2. The release plan selects `cell_downstream`. The release workflow builds the
-   cell-type image, or reuses an image with the same source fingerprint.
-3. The commit job verifies the published digest and source fingerprint.
-   It keeps the estimation, fit, export, and QTL digests unchanged.
-4. The optional commit job adds only the registered image-default edits to the
-   same PR. Analysis tests are manual and do not gate digest updates.
+1. Open a PR from a branch in Prepare QTL that changes
+   `scripts/cell_type_specific_expression/downstream/filter_cell_type_beds.R`.
+2. With automatic releases enabled, GitHub starts the release for a PR that is
+   ready for review. Approve the publish job when GitHub requests approval.
+3. The release workflow builds the cell-type image or reuses an image with the
+   same source fingerprint.
+4. When automatic commits are enabled, approve the commit job when requested.
+   The job verifies the published digest and updates the affected WDL defaults
+   in the same PR. Analysis tests are manual.
 5. Review and merge the PR. Refresh the `main` workflow version in
    Dockstore/Terra as usual. New submissions use the new downstream default.
 
@@ -148,14 +150,14 @@ Use these repository variables:
 | Variable | Initial value | Effect when `true` |
 | --- | --- | --- |
 | `RELEASE_ENABLED` | `false` | Allows manual stage releases |
-| `RELEASE_AUTO_TRIGGER` | `false` | Dispatches releases for PRs labeled `release-ready` |
+| `RELEASE_AUTO_TRIGGER` | `false` | Dispatches releases for ready PRs that change bundled source |
 | `RELEASE_AUTO_COMMIT` | `false` | Allows verified digest commits when dispatch also requests them |
 
 The first trial needs only `RELEASE_ENABLED=true` and the publish environment.
 Keep the other two variables false. In Actions, select **Stage Image Release**,
 run it from `main`, enter a same-repository PR number, and leave `commit_pins`
 false. This trial can publish images after approval, but cannot write to the PR.
-Review the `release-test-results` artifact and its `candidate/pins.patch`.
+Check the published reference in the `build-*` artifact for each selected image.
 
 Before a publishing trial, **Pinned Image Smoke (Manual)** can test all current
 stage defaults. It pulls published images only. It does not build, publish, or
@@ -164,11 +166,11 @@ commit. Select the integration branch to test it before merge.
 After a successful trial, configure the App and enable `RELEASE_AUTO_COMMIT`.
 Run another manual trial with `commit_pins=true`. Confirm that the App commit
 starts the normal PR checks. Enable `RELEASE_AUTO_TRIGGER` only after that works.
-The automatic dispatcher reads PR metadata only; it does not check out PR code.
+The dispatcher reads PR metadata. The release runs from `main` and checks the
+PR again before it builds an image or updates any WDL.
 
-GitHub documents the [App token action](https://github.com/actions/create-github-app-token)
-and the security constraints for
-[`pull_request_target`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target).
+See the [GitHub App token action](https://github.com/actions/create-github-app-token)
+and the [GitHub pull request event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request).
 
 ## Trust and stale results
 
@@ -226,13 +228,15 @@ Source PRs run descriptor and release-integrity checks. All runtime tests and
 release-controller test suites are manual. See
 [fast image releases](lean-release-tests.md).
 
-The `release-ready` label starts the stage release: build or reuse the selected
-image, verify its identity, and commit the published pins. The dispatcher
-does not repeat a release for a single digest-only commit from
+The automatic dispatcher runs for ready pull requests into `main` from this
+repository that change bundled source. A label is optional. To retry, add the
+`release-ready` label or run **Stage Image Release** from `main`. Use the manual
+run for a Dockerfile or environment change that has no bundled source edit.
+The dispatcher skips a verified digest-only commit from
 `aou-prepare-qtl-release[bot]`. It checks the parent SHA, author, message, file
 statuses, and changed lines. Missing or uncertain metadata uses the normal
-release path. Other WDL edits and source edits still dispatch. Adding the label
-explicitly can request another trial.
+release path. A PR that changes only WDL, tests, or documentation does not
+start an automatic release.
 
 After the pin commit, descriptor and policy checks still run. Automatic release
 requests record their trigger SHA; queued requests skip if the head has changed.
@@ -249,9 +253,7 @@ integration runs. The trusted release path still rejects candidate changes to
 its own test policy: merge policy changes separately before releasing scripts.
 Full workflow tests use the existing pinned-image runner and all stage defaults.
 RNA-SeQC retains its separate container-test policy.
-An unlabelled source PR has not passed the stage release: do not merge runtime
-changes until their image release and final pin checks pass. This trigger change
-does not add branch protection or automatic merging.
+Check the image release and final pin checks before you merge a runtime change.
 
 `ci/image-stages.yml` maps build inputs and stage consumers.
 `ci/release-pins.yml` lists the exact WDL defaults that can change. See
