@@ -1,7 +1,8 @@
 # Fast image releases
 
 Use one PR for pipeline scripts, WDLs, documentation, and their existing tests.
-The `release-ready` label starts image release when automation is enabled.
+When automation is enabled, a ready PR that changes bundled source starts the release.
+Add the `release-ready` label to request a retry.
 Only affected images are built or reused, and only affected WDL digests change.
 Test-only changes do not rebuild images. Runtime tests do not run during release.
 

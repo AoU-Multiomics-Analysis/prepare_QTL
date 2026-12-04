@@ -1,9 +1,15 @@
 name: Dispatch Stage Release
 
-# Metadata-only: never check out, import, or execute candidate code here.
+# Read PR metadata and dispatch the trusted release workflow on main.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, labeled, ready_for_review]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, edited, ready_for_review]
+    paths:
+      - 'scripts/**'
+      - 'rust/methylation_filter/src/**'
+      - 'rust/methylation_merge/src/**'
+      - 'tools/trans_ld_regions/scripts/**'
 
 permissions:
   contents: read
@@ -15,7 +21,9 @@ jobs:
       vars.RELEASE_ENABLED == 'true' && vars.RELEASE_AUTO_TRIGGER == 'true' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.base.ref == 'main' &&
-      contains(github.event.pull_request.labels.*.name, 'release-ready')
+      !github.event.pull_request.draft &&
+      (github.event.action != 'labeled' || github.event.label.name == 'release-ready') &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@v7
