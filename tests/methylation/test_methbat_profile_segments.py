@@ -2,7 +2,7 @@
 
 import csv
 import gzip
-from math import comb
+from math import comb, log
 import os
 from pathlib import Path
 import shutil
@@ -92,6 +92,7 @@ class SegmentProfileTest(unittest.TestCase):
 
     def make_tools(self):
         programs = {
+            "methbat_filter_variability.R": "pass\n",
             "tabix": r"""
 import os, sys
 from pathlib import Path
@@ -143,6 +144,38 @@ with open(output, "w") as f:
             path = self.bin / name
             path.write_text("#!/usr/bin/env python3\n" + body)
             path.chmod(0o700)
+
+    def test_variability_fit_localizes_chromosome_statistics(self):
+        runner = self.bin / "Rscript"
+        runner.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+assert args[:2] == ["--vanilla", "/opt/conda/bin/methbat_filter_variability.R"], args
+options = dict(zip(args[2::2], args[3::2]))
+paths = Path(options["--stats-list"]).read_text().splitlines()
+assert [Path(path).read_text().strip() for path in paths] == ["chr21", "chr22"]
+Path(options["--output"]).touch()
+Path(options["--retained-bed"]).touch()
+""")
+        runner.chmod(0o700)
+        stats = [self.root / f"chr{n} moments.tsv" for n in (21, 22)]
+        for path, chromosome in zip(stats, ("chr21", "chr22")):
+            path.write_text(chromosome + "\n")
+        inputs = {
+            "chromosome_moments": [self.cloud(path) for path in stats],
+            "chromosome_count": 2,
+            "docker_image": "unused",
+            "preemptible_tries": 0,
+        }
+        output = self.root / "fitted"
+        self.run_task("FitMethBatVariability", output, inputs)
+        self.assertTrue((output / "variability.tsv.gz").is_file())
+        self.assertTrue((output / "variable_regions.bed.gz").is_file())
+        self.run_task("FitMethBatVariability", self.root / "incomplete",
+                      inputs | {"chromosome_count": 3},
+                      want_error="expected one variability statistics file per chromosome")
 
     def prepare_inputs(self):
         path = self.root / "merged bedGraph.gz"
@@ -295,6 +328,25 @@ if uri.startswith("gs://pileups/covered."):
         })
         with gzip.open(merged / "all regions.tsv.gz", "rt") as f:
             self.assertEqual(list(csv.DictReader(f, delimiter="\t")), summary)
+        self.assertFalse((gathered / "weighted.variability_moments.tsv").exists())
+
+        mask = self.root / "prepared chr21.bed.gz"
+        with gzip.open(mask, "wt") as handle:
+            handle.write("#chromosome=chr21\n#chrom\tstart\tend\nchr21\t11\t12\nchr21\t22\t23\n")
+        masked = self.root / "weighted masked"
+        self.run_task("ProfileSegmentBatch", masked, {
+            **common, "regions": regions, "sample_batch": batches[0], "gcs_billing_project": "billing-project",
+            "allow_full_file_fallback": False, "threads": 2, "mem_gb": 16, "disk_gb": 50,
+            "min_combined_depth": 4, "min_haplotype_depth": 4, "min_profile_cpgs": 1,
+            "cohort_cpg_mask": self.cloud(mask),
+        })
+        with gzip.open(masked / "profile_batch.tsv.gz", "rt") as f:
+            first = next(csv.DictReader(f, delimiter="\t"))
+        self.assertEqual(first["n_combined_cpgs"], "1")
+        self.assertEqual(first["n_asm_cpgs"], "1")
+        self.assertAlmostEqual(float(first["combined_weighted_pp"]), 100 * 5 / 6)
+        self.assertAlmostEqual(float(first["hap1_weighted_pp"]), 100 * 5 / 6)
+        self.assertAlmostEqual(float(first["hap2_weighted_pp"]), 10)
 
     def test_requested_chromosome_order_matches_glob_order(self):
         bedgraph = self.root / "segments.bedgraph"
@@ -310,6 +362,131 @@ if uri.startswith("gs://pileups/covered."):
         observed = [path.read_text().splitlines()[1].split("\t")[0]
                     for path in sorted(prepared.glob("regions-*.tsv"))]
         self.assertEqual(observed, ["chr1", "chr21"])
+
+    def test_localized_cpg_masks_follow_chromosome_order_and_allow_empty_chromosomes(self):
+        bedgraph = self.root / "segments.bedgraph"
+        bedgraph.write_text("chr21\t10\t20\t0.42\nchr1\t20\t30\t0.51\n")
+        manifest = self.root / "manifest.tsv"
+        manifest.write_text("s1\tgs://pileups/covered\n")
+        mask = self.root / "mask space'.bed"
+        mask.write_text("chr1\t20\t21\nchr1\t25\t26\n")
+        empty = self.root / "chr21.empty.bed.gz"
+        with gzip.open(empty, "wt") as handle:
+            handle.write("#chromosome=chr21\n#chrom\tstart\tend\n")
+        prepared = self.root / "prepared"
+        base = {"manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(bedgraph),
+                "chromosomes": ["chr1", "chr21"], "samples_per_batch": 1, "docker_image": "unused"}
+        self.run_task("PrepareProfileInputs", prepared, {
+            **base, "cohort_cpg_masks": [self.cloud(empty), self.cloud(mask)],
+            "use_weighted_profile": True, "filter_variable_regions": True,
+        })
+        first, second = sorted(prepared.glob("mask-*.bed.gz"))
+        with gzip.open(first, "rt") as handle:
+            self.assertEqual(handle.read().splitlines(), ["#chromosome=chr1", "#chrom\tstart\tend",
+                                                         "chr1\t20\t21", "chr1\t25\t26"])
+        with gzip.open(second, "rt") as handle:
+            self.assertEqual(handle.read().splitlines(), ["#chromosome=chr21", "#chrom\tstart\tend"])
+        self.run_task("PrepareProfileInputs", self.root / "missing chromosome mask", {
+            **base, "cohort_cpg_masks": [self.cloud(empty)],
+        }, want_error="missing a mask for chr1")
+        self.run_task("PrepareProfileInputs", self.root / "unresolved mask", {
+            **base, "cohort_cpg_masks": ["gs://unlocalized/chr21.bed.gz"],
+        }, want_error="localization error")
+        self.run_task("PrepareProfileInputs", self.root / "missing mask for variability", {
+            **base, "use_weighted_profile": True, "filter_variable_regions": True,
+        }, want_error="requires cohort_cpg_masks")
+        self.run_task("PrepareProfileInputs", self.root / "legacy mode with variability", {
+            **base, "cohort_cpg_masks": [self.cloud(empty), self.cloud(mask)], "filter_variable_regions": True,
+        }, want_error="requires weighted_profile_image")
+        if not shutil.which("methbat_filter_variability.R"):
+            (self.bin / "methbat_filter_variability.R").unlink()
+            self.run_task("PrepareProfileInputs", self.root / "old weighted image", {
+                **base, "cohort_cpg_masks": [self.cloud(empty), self.cloud(mask)],
+                "use_weighted_profile": True, "filter_variable_regions": True,
+            }, want_error="weighted_profile_image must include methbat_filter_variability.R")
+
+    def test_mask_filters_staged_tracks_before_index_and_during_full_fallback(self):
+        regions, _ = self.prepare_inputs()
+        mask = self.root / "chr21.keep.bed.gz"
+        with gzip.open(mask, "wt") as handle:
+            handle.write("#chromosome=chr21\n#chrom\tstart\tend\nchr21\t11\t12\n")
+        local_prefix = self.root / "local pileup"
+        for kind in ("combined", "hap1", "hap2"):
+            with gzip.open(f"{local_prefix}.{kind}.bed.gz", "wt") as handle:
+                handle.write("#synthetic CpG pileup\nchr11\t11\t12\t50\nchr21\t11\t12\t50\nchr21\t12\t13\t90\n")
+        manifest = self.root / "mask manifest.tsv"
+        manifest.write_text("identifier\tfilename\tlabels\n"
+                            "indexed\tgs://pileups/covered\t\n"
+                            f"fallback\t{local_prefix}\t\n")
+        tabix = self.bin / "tabix"
+        tabix.write_text(tabix.read_text().replace('    assert args[0] == "-h"',
+            '    if not args[1].startswith("gs://"):\n        sys.exit(4)\n    assert args[0] == "-h"')
+            + '        print("chr21\\t12\\t13\\t90")\n')
+        methbat = self.bin / "methbat"
+        needle = '    assert "chr21\\t11\\t12\\t50" in gzip.open(path, "rt").read()'
+        methbat.write_text(methbat.read_text().replace(needle,
+            needle + '\n    assert "chr21\\t12\\t13\\t90" not in gzip.open(path, "rt").read()'
+            '\n    assert "chr11\\t11\\t12\\t50" not in gzip.open(path, "rt").read()'))
+        inputs = {"regions": regions, "sample_batch": self.cloud(manifest), "gcs_billing_project": "billing-project",
+                  "allow_full_file_fallback": True, "threads": 2, "mem_gb": 16, "disk_gb": 50,
+                  "preemptible_tries": 0, "docker_image": "unused"}
+        run = self.root / "masked"
+        self.run_task("ProfileSegmentBatch", run, {**inputs, "cohort_cpg_mask": self.cloud(mask)})
+        with gzip.open(run / "profile_batch.tsv.gz", "rt") as handle:
+            output = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual([(row["sample_id"], row["mean_combined_methyl"]) for row in output[:2]],
+                         [("indexed", "0.9"), ("fallback", "0.9")])
+        empty_mask = self.root / "chr21.empty.bed.gz"
+        with gzip.open(empty_mask, "wt") as handle:
+            handle.write("#chromosome=chr21\n#chrom\tstart\tend\n")
+        empty_run = self.root / "empty mask"
+        self.run_task("ProfileSegmentBatch", empty_run, {**inputs, "cohort_cpg_mask": self.cloud(empty_mask)})
+        with gzip.open(empty_run / "profile_batch.tsv.gz", "rt") as handle:
+            self.assertEqual({row["summary_label"] for row in csv.DictReader(handle, delimiter="\t")}, {"NoData"})
+        self.run_task("ProfileSegmentBatch", self.root / "unlocalized batch mask", {
+            **inputs, "cohort_cpg_mask": "gs://unlocalized/chr21.bed.gz",
+        }, want_error="localization error")
+
+    def test_gather_calculates_variability_from_pseudocounted_profiles(self):
+        regions, batches = self.prepare_inputs()
+        mask = self.root / "chr21.keep.bed.gz"
+        with gzip.open(mask, "wt") as handle:
+            handle.write("#chromosome=chr21\n#chrom\tstart\tend\nchr21\t10\t11\nchr21\t19\t20\nchr21\t20\t21\n")
+        header = ("sample_id region_id combined_weighted_raw_pp combined_weighted_pp n_combined_cpgs "
+                  "combined_methylated_reads combined_unmethylated_reads combined_median_depth hap1_weighted_raw_pp "
+                  "hap1_weighted_pp hap2_weighted_raw_pp hap2_weighted_pp asm_delta_pp asm_abs_delta_pp n_asm_cpgs "
+                  "hap1_methylated_reads hap1_unmethylated_reads hap2_methylated_reads hap2_unmethylated_reads "
+                  "asm_fishers_pvalue").split()
+        profiles = []
+        for i, sample in enumerate(('"s1"', "s2")):
+            path = self.root / f"weighted batch {i}.tsv.gz"
+            with gzip.open(path, "wt", newline="") as handle:
+                rows = csv.writer(handle, delimiter="\t")
+                rows.writerow(header)
+                values = (("40", "42.857142857142854", 2, 4, 6, 5), ("50", "50", 1, 3, 3, 6)) if i == 0 else (
+                    ("0", "16.666666666666668", 1, 0, 4, 4), ("NA", "NA", 0, 0, 0, "NA"))
+                for interval, quantities in zip(("10-20", "20-30", "30-40"), (*values, ("NA", "NA", 0, 0, 0, "NA"))):
+                    rows.writerow((sample, f"chr21:{interval}", *quantities, *(["NA"] * 6), *([0] * 5), "NA"))
+            profiles.append(self.cloud(path))
+        gathered = self.root / "gathered variability"
+        base = {"regions": regions, "profiles": profiles, "sample_batches": batches, "prefix": "masked profile",
+                "disk_gb": 50, "preemptible_tries": 0, "docker_image": "unused", "use_weighted_profile": True}
+        self.run_task("GatherSegmentProfiles", gathered, {
+            **base, "cohort_cpg_mask": self.cloud(mask), "filter_variable_regions": True,
+        })
+        with (gathered / "masked profile.variability_moments.tsv").open() as handle:
+            first, second, third = csv.DictReader(handle, delimiter="\t")
+        self.assertEqual([row["retained_cpgs"] for row in (first, second, third)], ["2", "1", "0"])
+        self.assertEqual([row["n_observed"] for row in (first, second, third)], ["2", "1", "0"])
+        a, b = log(8 / 6), log(5)
+        self.assertAlmostEqual(float(first["transformed_mean"]), (a + b) / 2)
+        self.assertAlmostEqual(float(first["transformed_variance"]), (a - b) ** 2 / 2)
+        self.assertEqual(float(second["transformed_mean"]), 0)
+        self.assertEqual(second["transformed_variance"], "NA")
+        self.assertEqual(third["transformed_mean"], "NA")
+        self.run_task("GatherSegmentProfiles", self.root / "unlocalized gather mask", {
+            **base, "cohort_cpg_mask": "gs://unlocalized/chr21.bed.gz", "filter_variable_regions": True,
+        }, want_error="localization error")
 
     def test_explicit_blank_chromosome_is_rejected(self):
         bedgraph = self.root / "segments.bedgraph"

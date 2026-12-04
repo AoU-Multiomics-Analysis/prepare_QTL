@@ -8,6 +8,8 @@ on:
       - tools/methbat/methbat_prepare_pileups.py
       - tools/methbat/methbat_compare_methods.py
       - tools/methbat/methbat_weighted_profile.cpp
+      - tools/methbat/methbat_cpg_mask.cpp
+      - tools/methbat/methbat_filter_variability.R
   push:
     branches: [main]
     paths:
@@ -15,6 +17,8 @@ on:
       - tools/methbat/methbat_prepare_pileups.py
       - tools/methbat/methbat_compare_methods.py
       - tools/methbat/methbat_weighted_profile.cpp
+      - tools/methbat/methbat_cpg_mask.cpp
+      - tools/methbat/methbat_filter_variability.R
 
 permissions:
   contents: read
@@ -22,7 +26,7 @@ permissions:
 jobs:
   smoke_methbat_image:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,11 +47,19 @@ jobs:
             bash -euc '
               gcloud --version
               gsutil version
-              command -v methbat_weighted_profile
+              for tool in curl awk bgzip tabix methbat_weighted_profile methbat_cpg_mask; do
+                command -v "$tool"
+              done
+              awk --version
+              methbat-v0.17.0 --version
               python3 -m venv /tmp/smoke
               /tmp/smoke/bin/pip install --disable-pip-version-check miniwdl==1.15.0
               /tmp/smoke/bin/python tests/methylation/test_methbat_chromosome_subsets.py
               /tmp/smoke/bin/python tests/methylation/test_methbat_profile_segments.py
+              /tmp/smoke/bin/python tests/methylation/test_methbat_cpg_mask.py
+              /tmp/smoke/bin/python tests/methylation/test_methbat_segmentation_options.py
+              Rscript --vanilla tests/methylation/test_methbat_filter_variability.R \
+                tools/methbat/methbat_filter_variability.R --require-scran
             '
       - name: Save the tested image for publishing
         if: github.event_name == 'push'

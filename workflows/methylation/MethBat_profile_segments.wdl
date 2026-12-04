@@ -13,6 +13,8 @@ workflow MethBat_profile_segments {
         String prefix
         Array[String] chromosomes = []
         Int samples_per_batch = 250
+        Array[File] cohort_cpg_masks = []
+        Boolean filter_variable_regions = false
 
         String? gcs_billing_project
         Boolean allow_full_file_fallback = false
@@ -33,6 +35,8 @@ workflow MethBat_profile_segments {
         combined_methyl_bedgraph: "Fitted combined methylation bedGraph from a completed joint segmentation. A merged, gzip-compressed bedGraph is accepted."
         chromosomes: "An empty array profiles all chromosomes present in the bedGraph."
         samples_per_batch: "Number of donors in each profiling task for one chromosome."
+        cohort_cpg_masks: "Optional BED files of 0-based single-base CpG sites to keep. Supply the cohort masks from segmentation for all selected chromosomes."
+        filter_variable_regions: "Fit a MetaFORA variability trend across all selected chromosomes and report passing regions. Requires cohort_cpg_masks and weighted_profile_image."
         allow_full_file_fallback: "Stream and filter a complete sample BED if the indexed chromosome query fails."
         weighted_profile_image: "Supply a MethBat image with methbat_weighted_profile to enable read-weighted combined and haplotype estimates with one methylated and one unmethylated pseudocount per qualifying CpG."
         min_combined_depth: "Minimum reads at each CpG for weighted combined methylation."
@@ -46,17 +50,27 @@ workflow MethBat_profile_segments {
             combined_methyl_bedgraph = combined_methyl_bedgraph,
             chromosomes = chromosomes,
             samples_per_batch = samples_per_batch,
-            docker_image = docker_image
+            cohort_cpg_masks = cohort_cpg_masks,
+            filter_variable_regions = filter_variable_regions,
+            use_weighted_profile = defined(weighted_profile_image),
+            docker_image = if filter_variable_regions then select_first([weighted_profile_image, docker_image]) else docker_image
     }
 
     scatter (chromosome_index in range(length(PrepareProfileInputs.region_files))) {
         File regions = PrepareProfileInputs.region_files[chromosome_index]
         String chromosome = PrepareProfileInputs.selected_chromosomes[chromosome_index]
+        if (length(PrepareProfileInputs.mask_files) > 0) {
+            File cohort_cpg_mask = PrepareProfileInputs.mask_files[chromosome_index]
+        }
+        if (filter_variable_regions) {
+            File? variability_cpg_mask = cohort_cpg_mask
+        }
 
         scatter (sample_batch in PrepareProfileInputs.sample_batches) {
             call ProfileSegmentBatch {
                 input:
                     regions = regions,
+                    cohort_cpg_mask = cohort_cpg_mask,
                     sample_batch = sample_batch,
                     gcs_billing_project = gcs_billing_project,
                     allow_full_file_fallback = allow_full_file_fallback,
@@ -75,13 +89,25 @@ workflow MethBat_profile_segments {
         call GatherSegmentProfiles {
             input:
                 regions = regions,
+                cohort_cpg_mask = variability_cpg_mask,
                 sample_batches = PrepareProfileInputs.sample_batches,
                 profiles = ProfileSegmentBatch.profile_table,
                 prefix = prefix + "." + chromosome,
                 disk_gb = gather_disk_gb,
                 preemptible_tries = preemptible_tries,
                 use_weighted_profile = defined(weighted_profile_image),
+                filter_variable_regions = filter_variable_regions,
                 docker_image = docker_image
+        }
+    }
+
+    if (filter_variable_regions) {
+        call FitMethBatVariability {
+            input:
+                chromosome_moments = select_all(GatherSegmentProfiles.variability_moments),
+                chromosome_count = length(PrepareProfileInputs.selected_chromosomes),
+                docker_image = select_first([weighted_profile_image]),
+                preemptible_tries = preemptible_tries
         }
     }
 
@@ -106,6 +132,47 @@ workflow MethBat_profile_segments {
         Array[File] chromosome_asm_profile_beds = GatherSegmentProfiles.asm_profile_bed
         Array[File] chromosome_region_summaries = GatherSegmentProfiles.region_summary
         File region_summary = MergeRegionSummaries.merged_gz
+        File? variability_statistics = FitMethBatVariability.statistics
+        File? variable_regions_bed = FitMethBatVariability.retained_bed
+    }
+}
+
+task FitMethBatVariability {
+    input {
+        Array[File] chromosome_moments
+        Int chromosome_count
+        String docker_image
+        Int preemptible_tries
+    }
+
+    command <<<
+        set -euo pipefail
+        stage=fit_methbat_variability
+        printf 'stage=%s start_time=%s dimensions=chromosomes:%s outputs=variability.tsv.gz,variable_regions.bed.gz\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}"
+        if [[ ~{length(chromosome_moments)} -ne ~{chromosome_count} || ~{chromosome_count} -lt 1 ]]; then
+            printf 'ERROR: expected one variability statistics file per chromosome\n' >&2
+            exit 1
+        fi
+        Rscript --vanilla /opt/conda/bin/methbat_filter_variability.R \
+            --stats-list '~{write_lines(chromosome_moments)}' \
+            --output variability.tsv.gz \
+            --retained-bed variable_regions.bed.gz
+        printf 'stage=%s completion_time=%s dimensions=chromosomes:%s outputs=variability.tsv.gz,variable_regions.bed.gz\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}"
+    >>>
+
+    output {
+        File statistics = "variability.tsv.gz"
+        File retained_bed = "variable_regions.bed.gz"
+    }
+
+    runtime {
+        cpu: 1
+        memory: "16 GB"
+        disks: "local-disk 50 SSD"
+        preemptible: preemptible_tries
+        docker: docker_image
     }
 }
 
@@ -116,20 +183,31 @@ task PrepareProfileInputs {
         Array[String] chromosomes
         Int samples_per_batch
         String docker_image
+        Array[File] cohort_cpg_masks = []
+        Boolean use_weighted_profile = false
+        Boolean filter_variable_regions = false
     }
 
     command <<<
         set -euo pipefail
         stage=prepare_profile_inputs
-        printf 'stage=%s start_time=%s dimensions=samples_per_batch:%s outputs=chromosomes.list,regions-*.tsv,samples-*.tsv\n' \
+        printf 'stage=%s start_time=%s dimensions=samples_per_batch:%s outputs=chromosomes.list,regions-*.tsv,samples-*.tsv,optional_mask-*.bed.gz\n' \
             "$stage" "$(date -u +%FT%TZ)" "~{samples_per_batch}"
+        mask_args=()
+        if [[ ~{length(cohort_cpg_masks)} -gt 0 ]]; then
+            mask_args+=(--cpg-masks-list '~{write_lines(cohort_cpg_masks)}')
+        fi
         python3 - \
             --bedgraph-list '~{write_lines([combined_methyl_bedgraph])}' \
             --manifest-list '~{write_lines([manifest_file])}' \
             --chromosomes-list '~{write_lines(chromosomes)}' \
             --chromosome-count "~{length(chromosomes)}" \
-            --samples-per-batch "~{samples_per_batch}" <<'PYTHON_PREPARE'
+            --samples-per-batch "~{samples_per_batch}" \
+            "${mask_args[@]}" \
+            ~{true="--use-weighted-profile" false="" use_weighted_profile} \
+            ~{true="--filter-variable-regions" false="" filter_variable_regions} <<'PYTHON_PREPARE'
 import argparse
+from contextlib import ExitStack
 import gzip
 from pathlib import Path
 
@@ -229,6 +307,63 @@ def split_regions(path, chromosomes):
     return order
 
 
+def prepare_masks(paths, chromosomes):
+    indices = {chrom: index for index, chrom in enumerate(chromosomes)}
+    sources = {}
+    counts = dict.fromkeys(chromosomes, 0)
+    outputs = {}
+    with ExitStack() as stack:
+        def register(chrom, path):
+            if not chrom or any(char.isspace() for char in chrom):
+                raise ValueError(f"{path}: invalid mask chromosome {chrom!r}")
+            if chrom in sources and sources[chrom] != path:
+                raise ValueError(f"CpG masks specify {chrom} in both {sources[chrom]} and {path}")
+            sources[chrom] = path
+            if chrom in indices and chrom not in outputs:
+                name = f"mask-{indices[chrom]:05d}.bed.gz"
+                output = stack.enter_context(gzip.open(name, "wt", encoding="utf-8", compresslevel=1))
+                output.write(f"#chromosome={chrom}\n#chrom\tstart\tend\n")
+                outputs[chrom] = output
+
+        for path in paths:
+            marker = None
+            previous = {}
+            with open_local(path) as handle:
+                for line_number, line in enumerate(handle, 1):
+                    row = line.rstrip("\r\n")
+                    where = f"{path}:{line_number}"
+                    if row.startswith("#chromosome="):
+                        if marker is not None or previous:
+                            raise ValueError(f"{where}: expected one chromosome marker before the BED rows")
+                        marker = row[len("#chromosome="):]
+                        register(marker, path)
+                    if not row or row.startswith("#"):
+                        continue
+                    fields = row.split("\t", 3)
+                    try:
+                        chrom = fields[0]
+                        start, end = int(fields[1]), int(fields[2])
+                    except (IndexError, ValueError) as error:
+                        raise ValueError(f"{where}: expected BED chromosome, start and end") from error
+                    if marker is not None and marker != chrom:
+                        raise ValueError(f"{where}: BED chromosome {chrom} differs from mask marker {marker}")
+                    if start <= previous.get(chrom, -1) or end != start + 1:
+                        raise ValueError(f"{where}: CpG mask sites must be sorted, unique, and one base long")
+                    if chrom != marker and chrom not in previous:
+                        register(chrom, path)
+                    previous[chrom] = start
+                    if chrom in outputs:
+                        outputs[chrom].write(f"{chrom}\t{start}\t{end}\n")
+                        counts[chrom] += 1
+            if marker is None and not previous:
+                raise ValueError(f"{path}: an empty CpG mask requires a #chromosome= marker")
+        missing = indices.keys() - outputs.keys()
+        if missing:
+            raise ValueError(f"cohort_cpg_masks missing a mask for {', '.join(sorted(missing))}")
+    for chrom, count in counts.items():
+        print(f"Prepared {count:,} CpG sites to keep on {chrom}", flush=True)
+
+
 def read_samples(handle, path):
     seen = set()
     first = True
@@ -279,10 +414,18 @@ def main():
     parser.add_argument("--chromosomes-list", required=True)
     parser.add_argument("--chromosome-count", required=True, type=int)
     parser.add_argument("--samples-per-batch", required=True, type=int)
+    parser.add_argument("--cpg-masks-list")
+    parser.add_argument("--use-weighted-profile", action="store_true")
+    parser.add_argument("--filter-variable-regions", action="store_true")
     args = parser.parse_args()
     try:
         if args.samples_per_batch < 1:
             raise ValueError("--samples-per-batch must be positive")
+        if args.filter_variable_regions:
+            if not args.use_weighted_profile:
+                raise ValueError("filter_variable_regions requires weighted_profile_image")
+            if not args.cpg_masks_list:
+                raise ValueError("filter_variable_regions requires cohort_cpg_masks")
         # Cromwell writes a newline for write_lines([]). Use the typed count
         # to distinguish omitted chromosome selection from an explicit blank.
         chromosomes = read_list(args.chromosomes_list) if args.chromosome_count else []
@@ -294,6 +437,11 @@ def main():
         bedgraph = read_input_path(args.bedgraph_list)
         split_sample_batches(manifest, args.samples_per_batch)
         selected_chromosomes = split_regions(bedgraph, chromosomes)
+        if args.cpg_masks_list:
+            paths = read_list(args.cpg_masks_list)
+            if len(set(paths)) != len(paths):
+                raise ValueError("cohort_cpg_masks contains duplicate files")
+            prepare_masks(paths, selected_chromosomes)
         Path("chromosomes.list").write_text("\n".join(selected_chromosomes) + "\n", encoding="utf-8")
     except (OSError, ValueError) as error:
         parser.exit(1, f"ERROR {error}\n")
@@ -302,7 +450,11 @@ def main():
 if __name__ == "__main__":
     main()
 PYTHON_PREPARE
-        printf 'stage=%s completion_time=%s dimensions=complete outputs=chromosomes.list,regions-*.tsv,samples-*.tsv\n' \
+        if ~{true="true" false="false" filter_variable_regions} && ! command -v methbat_filter_variability.R >/dev/null; then
+            printf 'ERROR: weighted_profile_image must include methbat_filter_variability.R\n' >&2
+            exit 1
+        fi
+        printf 'stage=%s completion_time=%s dimensions=complete outputs=chromosomes.list,regions-*.tsv,samples-*.tsv,optional_mask-*.bed.gz\n' \
             "$stage" "$(date -u +%FT%TZ)"
     >>>
 
@@ -311,6 +463,7 @@ PYTHON_PREPARE
         Array[File] region_files = glob("regions-*.tsv")
         Array[File] sample_batches = glob("samples-*.tsv")
         Array[String] selected_chromosomes = read_lines("chromosomes.list")
+        Array[File] mask_files = glob("mask-*.bed.gz")
     }
 
     runtime {
@@ -325,6 +478,7 @@ task ProfileSegmentBatch {
     input {
         File regions
         File sample_batch
+        File? cohort_cpg_mask
         String? gcs_billing_project
         Boolean allow_full_file_fallback
         Int threads
@@ -343,6 +497,10 @@ task ProfileSegmentBatch {
         stage=profile_segment_batch
         printf 'stage=%s start_time=%s dimensions=workers:%s outputs=profile_batch.tsv.gz\n' \
             "$stage" "$(date -u +%FT%TZ)" "~{threads}"
+        mask_args=()
+        if ~{true="true" false="false" defined(cohort_cpg_mask)}; then
+            mask_args+=(--mask-list '~{write_lines(select_all([cohort_cpg_mask]))}')
+        fi
         python3 - \
             --regions-list '~{write_lines([regions])}' \
             --samples-list '~{write_lines([sample_batch])}' \
@@ -352,6 +510,7 @@ task ProfileSegmentBatch {
             --min-combined-depth "~{min_combined_depth}" \
             --min-haplotype-depth "~{min_haplotype_depth}" \
             --min-profile-cpgs "~{min_profile_cpgs}" \
+            "${mask_args[@]}" \
             ~{true="--use-weighted-profile" false="" use_weighted_profile} \
             ~{true="--allow-full-file-fallback" false="" allow_full_file_fallback} <<'PYTHON_BATCH'
 """Quantify one chromosome's fitted segments for a batch of samples."""
@@ -411,6 +570,13 @@ def localized_input_path(path_list):
     if path.startswith("gs://") or not Path(path).is_file() or not os.access(path, os.R_OK):
         raise ValueError(f"localization error: cannot read {path}")
     return path
+
+
+def read_mask(path, chrom):
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        if handle.readline().rstrip("\n") != f"#chromosome={chrom}":
+            raise ValueError(f"{path}: expected a prepared CpG mask for {chrom}")
+        return {int(row.split("\t")[1]) for row in handle if not row.startswith("#")}
 
 
 def read_regions(source, target):
@@ -497,17 +663,35 @@ class GcsToken:
             return self.token
 
 
-def index_slice(source, chrom, target, env, directory):
+def copy_chromosome_rows(rows, pipe, chrom, keep_positions):
+    chromosome = chrom.encode()
+    for row in rows:
+        if row.startswith(b"#"):
+            pipe.write(row)
+        else:
+            fields = row.split(b"\t", 2)
+            if fields[0] == chromosome and (keep_positions is None or int(fields[1]) in keep_positions):
+                pipe.write(row)
+
+
+def index_slice(source, chrom, target, env, directory, keep_positions):
     """Replace the slice only after both tabix and bgzip exit successfully."""
     with target.open("wb") as output, subprocess.Popen(
         ["tabix", "-h", source, chrom], stdout=subprocess.PIPE, env=env, cwd=directory,
     ) as reader:
         with reader.stdout as pipe:
-            compressed = subprocess.run(["bgzip", "-l", "1", "-c"], stdin=pipe, stdout=output)
-        return reader.wait() == 0 and compressed.returncode == 0
+            command = ["bgzip", "-l", "1", "-c"]
+            if keep_positions is None:
+                status = subprocess.run(command, stdin=pipe, stdout=output).returncode
+            else:
+                with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output) as writer:
+                    with writer.stdin as compressed:
+                        copy_chromosome_rows(pipe, compressed, chrom, keep_positions)
+                    status = writer.wait()
+        return reader.wait() == 0 and status == 0
 
 
-def stream_slice(source, chrom, target, billing):
+def stream_slice(source, chrom, target, billing, keep_positions):
     remote = source.startswith("gs://")
     command = ["gsutil", "-u", billing, "cat", source] if billing else ["gsutil", "cat", source]
     reader = subprocess.Popen(command, stdout=subprocess.PIPE) if remote else None
@@ -515,11 +699,8 @@ def stream_slice(source, chrom, target, billing):
         with (reader.stdout if reader is not None else open(source, "rb")) as raw:
             with gzip.GzipFile(fileobj=raw) as rows, target.open("wb") as output:
                 with subprocess.Popen(["bgzip", "-l", "1", "-c"], stdin=subprocess.PIPE, stdout=output) as writer:
-                    chromosome = chrom.encode()
                     with writer.stdin as pipe:
-                        for row in rows:
-                            if row.startswith(b"#") or row.split(b"\t", 1)[0] == chromosome:
-                                pipe.write(row)
+                        copy_chromosome_rows(rows, pipe, chrom, keep_positions)
                     if writer.wait():
                         raise RuntimeError(f"Could not compress the chromosome slice from {source}")
         if reader is not None and reader.wait():
@@ -530,7 +711,7 @@ def stream_slice(source, chrom, target, billing):
             reader.wait()
 
 
-def stage_track(source, chrom, target, billing, token_cache, allow_fallback, *, build_index):
+def stage_track(source, chrom, target, billing, token_cache, allow_fallback, keep_positions, *, build_index):
     remote = source.startswith("gs://")
     if not remote:
         source = str(Path(source).resolve(strict=True))
@@ -546,7 +727,7 @@ def stage_track(source, chrom, target, billing, token_cache, allow_fallback, *, 
                     env["GCS_OAUTH_TOKEN"] = token
                 else:
                     env.pop("GCS_OAUTH_TOKEN", None)
-            if index_slice(source, chrom, target, env, work):
+            if index_slice(source, chrom, target, env, work, keep_positions):
                 break
             if remote and attempt < 2:
                 time.sleep(2 * (attempt + 1))
@@ -554,7 +735,7 @@ def stage_track(source, chrom, target, billing, token_cache, allow_fallback, *, 
             if not allow_fallback:
                 raise RuntimeError(f"Indexed read failed for {source}. Check the BED, its index, and access.")
             log(f"WARN streaming the whole file {source} after indexed reads failed")
-            stream_slice(source, chrom, target, billing)
+            stream_slice(source, chrom, target, billing, keep_positions)
     if build_index:
         subprocess.run(["tabix", "-p", "bed", str(target)], check=True)
 
@@ -627,7 +808,7 @@ def weighted_measurements(kernel_args, source_regions, pileup, output, identifie
 
 
 def profile_sample(sample, native_regions, source_regions, region_ids, chrom, work, billing,
-                   token_cache, allow_fallback, kernel_args):
+                   token_cache, allow_fallback, kernel_args, keep_positions):
     identifier, source_prefix = sample
     with TemporaryDirectory(prefix="sample-", dir=work) as directory:
         directory = Path(directory)
@@ -635,7 +816,7 @@ def profile_sample(sample, native_regions, source_regions, region_ids, chrom, wo
         for kind in ("combined", "hap1", "hap2"):
             track = Path(f"{pileup}.{kind}.bed.gz")
             stage_track(f"{source_prefix}.{kind}.bed.gz", chrom, track, billing, token_cache,
-                        allow_fallback, build_index=kernel_args is None)
+                        allow_fallback, keep_positions, build_index=kernel_args is None)
             if kind == "combined" and kernel_args is None:
                 with gzip.open(track, "rb") as handle:
                     if not any(line.strip() and not line.startswith(b"#") for line in handle):
@@ -683,6 +864,7 @@ def main():
     parser.add_argument("--min-combined-depth", required=True, type=int)
     parser.add_argument("--min-haplotype-depth", required=True, type=int)
     parser.add_argument("--min-profile-cpgs", required=True, type=int)
+    parser.add_argument("--mask-list")
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads must be positive")
@@ -700,24 +882,28 @@ def main():
 
     samples = read_samples(localized_input_path(args.samples_list))
     regions_path = localized_input_path(args.regions_list)
+    mask = localized_input_path(args.mask_list) if args.mask_list else None
     billing = file_list_value(args.billing_project_list, allow_empty=True)
     with TemporaryDirectory(prefix="profile-batch-", dir=".") as directory:
         work = Path(directory).resolve()
         native_regions = work / "regions.tsv"
         chrom, region_order = read_regions(regions_path, native_regions)
+        keep_positions = read_mask(mask, chrom) if mask is not None else None
         region_ids = set(region_order)
         token_cache = GcsToken()
         workers = min(len(samples), args.threads)
         method = "read-weighted methylation and ASM" if args.use_weighted_profile else "MethBat"
         log(f"Profiling {len(samples)} samples at {len(region_order)} fitted intervals on {chrom} "
             f"with {workers} workers using {method}")
+        if keep_positions is not None:
+            log(f"Keeping {len(keep_positions):,} CpG sites on {chrom} in the combined and haplotype tracks")
         if args.use_weighted_profile:
             log(f"Depth cutoffs: combined={args.min_combined_depth}, each haplotype="
                 f"{args.min_haplotype_depth}, minimum qualifying CpGs={args.min_profile_cpgs}")
 
         def quantify(sample):
             return profile_sample(sample, native_regions, regions_path, region_ids, chrom, work,
-                                  billing, token_cache, args.allow_full_file_fallback, kernel_args)
+                                  billing, token_cache, args.allow_full_file_fallback, kernel_args, keep_positions)
 
         unsorted = work / "profile.unsorted.tsv"
         with unsorted.open("w", newline="") as handle, ThreadPoolExecutor(max_workers=workers) as pool:
@@ -759,11 +945,13 @@ task GatherSegmentProfiles {
         File regions
         Array[File] sample_batches
         Array[File] profiles
+        File? cohort_cpg_mask
         String prefix
         Int disk_gb
         Int preemptible_tries
         String docker_image
         Boolean use_weighted_profile = false
+        Boolean filter_variable_regions = false
     }
 
     command <<<
@@ -771,6 +959,13 @@ task GatherSegmentProfiles {
         IFS= read -r run_prefix < '~{write_lines([prefix])}'
         stage=gather_segment_profiles
         output_suffixes=profile.bed.gz,asm_profile.bed.gz,region_summary.tsv.gz
+        if ~{true="true" false="false" filter_variable_regions}; then
+            output_suffixes+=,variability_moments.tsv
+        fi
+        mask_args=()
+        if ~{true="true" false="false" defined(cohort_cpg_mask)}; then
+            mask_args+=(--mask-list '~{write_lines(select_all([cohort_cpg_mask]))}')
+        fi
         printf 'stage=%s start_time=%s dimensions=batches:%s outputs=%s prefix=%s\n' \
             "$stage" "$(date -u +%FT%TZ)" "~{length(profiles)}" "$output_suffixes" "$run_prefix"
         python3 - \
@@ -778,13 +973,16 @@ task GatherSegmentProfiles {
             --profiles-list '~{write_lines(profiles)}' \
             --samples-list '~{write_lines(sample_batches)}' \
             --prefix "${run_prefix}" \
+            "${mask_args[@]}" \
+            ~{true="--filter-variable-regions" false="" filter_variable_regions} \
             ~{true="--use-weighted-profile" false="" use_weighted_profile} <<'PYTHON_GATHER'
 import argparse
+from bisect import bisect_left
 import csv
 from contextlib import ExitStack
 from dataclasses import dataclass
 import gzip
-from math import isfinite
+from math import fsum, isfinite, log1p
 import os
 from pathlib import Path
 import resource
@@ -818,6 +1016,11 @@ WEIGHTED_SUMMARY_FIELDS = (
     "median_matched_asm_cpgs", "median_hap1_total_reads_per_donor",
     "median_hap2_total_reads_per_donor",
 )
+VARIABILITY_FIELDS = (
+    "region_id", "chrom", "start", "end", "retained_cpgs", "n_observed",
+    "transformed_mean", "transformed_variance",
+)
+VARIABILITY_SUFFIX = ".variability_moments.tsv"
 
 
 @dataclass(frozen=True)
@@ -949,7 +1152,7 @@ def metrics(row):
     return methyl, coverage, phased + partial + unphased, delta, row[2] == "NoData"
 
 
-def weighted_metrics(row):
+def weighted_metrics(row, include_variability):
     try:
         methyl = number(row[3], 0, 100)
         coverage = number(row[7], 0, float("inf"))
@@ -971,7 +1174,12 @@ def weighted_metrics(row):
     methyl = None if methyl is None else methyl / 100
     delta = None if delta is None else delta / 100
     summary_metrics = (methyl, coverage, cpgs, delta, methyl is None and delta is None)
-    return summary_metrics, asm_cpgs, hap1_reads, hap2_reads
+    transformed = None
+    if include_variability and methyl is not None:
+        # Logit of 0.5 + abs(0.5 - beta), using the same per-CpG pseudocounts.
+        minor_reads = min(combined_methyl, combined_unmethyl) + cpgs
+        transformed = log1p(abs(combined_methyl - combined_unmethyl) / minor_reads)
+    return summary_metrics, transformed, asm_cpgs, hap1_reads, hap2_reads
 
 
 def quantile(values, fraction):
@@ -1007,7 +1215,14 @@ def summarize(group):
     )
 
 
-def gather(regions, shards, prefix, use_weighted_profile=False):
+def read_mask_positions(path, chrom):
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        if handle.readline().rstrip("\n") != f"#chromosome={chrom}":
+            raise ValueError(f"{path}: expected a prepared CpG mask for {chrom}")
+        return [int(row.split("\t")[1]) for row in handle if not row.startswith("#")]
+
+
+def gather(regions, shards, prefix, use_weighted_profile=False, mask=None):
     header = WEIGHTED_PROFILE_HEADER if use_weighted_profile else PROFILE_HEADER
     suffixes = (".profile.bed.gz", ".asm_profile.bed.gz", ".region_summary.tsv.gz")
     samples = tuple(sample for shard in shards for sample in shard.samples)
@@ -1017,6 +1232,7 @@ def gather(regions, shards, prefix, use_weighted_profile=False):
         scratch = Path(directory)
         shards = consolidate(regions, shards, scratch, header)
         outputs = [scratch / f"gathered{suffix}" for suffix in suffixes]
+        variability_path = scratch / f"gathered{VARIABILITY_SUFFIX}"
         with ExitStack() as stack:
             bed, asm, summary = [
                 writer(stack.enter_context(gzip.open(path, "wt", encoding="utf-8",
@@ -1028,10 +1244,14 @@ def gather(regions, shards, prefix, use_weighted_profile=False):
             asm.writerow(bed_header)
             summary_fields = WEIGHTED_SUMMARY_FIELDS if use_weighted_profile else ()
             summary.writerow((*SUMMARY_HEADER, *summary_fields))
+            variability, positions = None, None
+            if mask is not None:
+                variability = writer(stack.enter_context(variability_path.open("w", encoding="utf-8", newline="")))
+                variability.writerow(VARIABILITY_FIELDS)
             for (chrom, start, end, region_id, fitted), rows in stream_regions(regions, shards, header):
                 extra = ()
                 if use_weighted_profile:
-                    group, *support = zip(*(weighted_metrics(row) for row in rows))
+                    group, transformed, *support = zip(*(weighted_metrics(row, variability is not None) for row in rows))
                     extra = tuple(quantile(sorted(value for value in values if value > 0), .50)
                                   for values in support)
                 else:
@@ -1042,11 +1262,21 @@ def gather(regions, shards, prefix, use_weighted_profile=False):
                 label = "Methylated" if fitted >= .8 else "Unmethylated" if fitted <= .2 else "Intermediate"
                 summary.writerow((region_id, chrom, start, end, end - start, label,
                                   *map(field, summarize(group)), fitted, *map(field, extra)))
+                if variability is not None:
+                    if positions is None:
+                        positions = read_mask_positions(mask, chrom)
+                    retained = bisect_left(positions, end) - bisect_left(positions, start)
+                    observed = [value for value in transformed if value is not None]
+                    mean = fmean(observed) if observed else None
+                    var = fsum((value - mean) ** 2 for value in observed) / (len(observed) - 1) if len(observed) > 1 else None
+                    variability.writerow((region_id, chrom, start, end, retained, len(observed), field(mean), field(var)))
                 count += 1
                 if count % 10000 == 0:
                     print(f"Gathered {count} fitted regions", flush=True)
         for path, suffix in zip(outputs, suffixes):
             path.replace(prefix + suffix)
+        if mask is not None:
+            variability_path.replace(prefix + VARIABILITY_SUFFIX)
     print(f"Wrote profiles and summaries for {count} fitted regions", flush=True)
 
 
@@ -1057,10 +1287,17 @@ def main():
     parser.add_argument("--samples-list", required=True)
     parser.add_argument("--prefix", required=True)
     parser.add_argument("--use-weighted-profile", action="store_true")
+    parser.add_argument("--filter-variable-regions", action="store_true")
+    parser.add_argument("--mask-list")
     args = parser.parse_args()
+    mask = None
+    if args.filter_variable_regions:
+        if not args.use_weighted_profile or not args.mask_list:
+            parser.error("Variability statistics require weighted profiles and a cohort CpG mask")
+        mask, = read_paths(args.mask_list)
     regions, = read_paths(args.regions_list)
     shards = read_shards(args.profiles_list, args.samples_list)
-    gather(regions, shards, args.prefix, args.use_weighted_profile)
+    gather(regions, shards, args.prefix, args.use_weighted_profile, mask)
 
 
 if __name__ == "__main__":
@@ -1074,6 +1311,7 @@ PYTHON_GATHER
         File profile_bed = prefix + ".profile.bed.gz"
         File asm_profile_bed = prefix + ".asm_profile.bed.gz"
         File region_summary = prefix + ".region_summary.tsv.gz"
+        File? variability_moments = prefix + ".variability_moments.tsv"
     }
 
     runtime {

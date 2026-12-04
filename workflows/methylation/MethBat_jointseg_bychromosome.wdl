@@ -38,6 +38,8 @@ workflow MethBat_jointseg {
         String? gcs_billing_project
 
         Int min_cpgs = 20
+        # Optional median over all sample depths at a CpG. Missing BED rows count as zero.
+        Int? min_cohort_median_depth
         Float target_confidence = 0.99
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
@@ -95,6 +97,7 @@ workflow MethBat_jointseg {
             allow_full_file_fallback = allow_full_file_fallback,
             gcs_billing_project = gcs_billing_project,
             min_cpgs = min_cpgs,
+            min_cohort_median_depth = min_cohort_median_depth,
             target_confidence = target_confidence,
             condense_bed_labels = condense_bed_labels,
             enable_nodata_segments = enable_nodata_segments,
@@ -108,6 +111,7 @@ workflow MethBat_jointseg {
         File combined_methyl_bedgraph = MethBat_joint_segmentation.combined_methyl_bedgraph
         File asm_bedgraph = MethBat_joint_segmentation.asm_bedgraph
         File jointseg_log = MethBat_joint_segmentation.jointseg_log
+        File? cohort_cpg_mask = MethBat_joint_segmentation.cohort_cpg_mask
         File? profile_bed = MethBat_joint_segmentation.profile_bed
         File? asm_profile_bed = MethBat_joint_segmentation.asm_profile_bed
         File? profile_table = MethBat_joint_segmentation.profile_table
@@ -134,6 +138,7 @@ task MethBat_joint_segmentation {
         Boolean allow_full_file_fallback = false
         String? gcs_billing_project
         Int min_cpgs = 20
+        Int? min_cohort_median_depth
         Float target_confidence = 0.99
         Boolean condense_bed_labels
         Boolean enable_nodata_segments
@@ -203,6 +208,22 @@ except (AttributeError, OSError):
         if (( ~{download_parallelism} < 0 || ~{threads} < 1 )); then
             log "ERROR threads must be positive and download_parallelism must be zero or positive"
             exit 1
+        fi
+        median_depth="~{default="0" min_cohort_median_depth}"
+        methbat_bin=methbat
+        if (( median_depth < 0 )); then
+            log "ERROR min_cohort_median_depth must be positive when enabled"
+            exit 1
+        elif (( median_depth > 0 )); then
+            methbat_bin=methbat-v0.17.0
+            if ! command -v methbat_cpg_mask >/dev/null || ! command -v "${methbat_bin}" >/dev/null; then
+                log "ERROR set runtime_attr_override.docker to a Prepare QTL MethBat image with the median-depth filter and MethBat v0.17.0"
+                exit 1
+            fi
+            if [[ "$("${methbat_bin}" --version)" != "methbat 0.17.0"* ]]; then
+                log "ERROR the median-depth filter requires MethBat v0.17.0 for these BEDs"
+                exit 1
+            fi
         fi
         export PROFILE_SAMPLES="~{profile_samples}"
         if [[ "${PROFILE_SAMPLES}" == true ]]; then
@@ -511,26 +532,72 @@ FETCH
         log "fetch_seconds=$((SECONDS - fetch_start)) staged_disk_kib=${staged_kib} streamed_beds=${n_stream}/${n_files}"
         rm -rf tmp_fetch
 
+        skip_segmentation=false
+        if (( median_depth > 0 )); then
+            log "screening CpGs in ${chromo}: cohort median depth >= ${median_depth}, missing depths counted as zero"
+            filter_start=${SECONDS}
+            tally_workers=$((download_workers < 8 ? download_workers : 8))
+            LC_ALL=C awk -F '\t' '$3 ~ /\.combined\.bed\.gz$/ { print $3 }' fetch_jobs.tsv > combined_slices.list
+            methbat_cpg_mask select --chromosome "${chromo}" --min-median-depth "${median_depth}" \
+                --combined-list combined_slices.list --output cohort_cpg_mask.bed \
+                --bitmap-output cohort_cpg_mask.bin --threads "${tally_workers}"
+            retained_cpgs=$(awk '!/^#/ && NF { ++n } END { print n + 0 }' cohort_cpg_mask.bed)
+            gzip -c cohort_cpg_mask.bed > "output/${run_prefix}.cohort_cpg_mask.bed.gz"
+            if (( retained_cpgs == 0 )); then
+                log "no CpGs passed the cohort median depth cutoff on ${chromo}; writing empty segmentation outputs"
+                skip_segmentation=true
+                printf '#chrom\tstart\tend\tsummary_label\n' > "output/${run_prefix}.meth_regions.bed"
+                for track in combined_methyl asm; do
+                    printf '#chrom\tstart\tend\tscore\n' > "output/${run_prefix}.${track}.bedgraph"
+                done
+            else
+                cat > filter_staged_bed.sh <<'FILTER'
+#!/usr/bin/env bash
+set -euo pipefail
+bed="$1"
+temp=$(mktemp "${bed}.filtered.XXXXXX")
+trap 'rm -f "$temp" "$temp.tbi"' EXIT
+if [[ "${PROFILE_SAMPLES}" == true ]]; then
+    methbat_cpg_mask filter --chromosome "${CHROMO}" --bitmap-mask cohort_cpg_mask.bin --bed "${bed}" \
+        | bgzip -l 1 -c > "${temp}"
+    tabix -p bed "${temp}"
+    mv -f "${temp}.tbi" "${bed}.tbi"
+else
+    methbat_cpg_mask filter --chromosome "${CHROMO}" --bitmap-mask cohort_cpg_mask.bin --bed "${bed}" \
+        | gzip -1 -c > "${temp}"
+fi
+mv -f "${temp}" "${bed}"
+FILTER
+                if ! cut -f3 fetch_jobs.tsv | tr '\n' '\000' \
+                    | xargs -0 -n 1 -P "${download_workers}" bash filter_staged_bed.sh; then
+                    log "ERROR one or more staged BEDs could not be filtered"
+                    exit 1
+                fi
+            fi
+            log "retained_cpgs=${retained_cpgs} cohort_median_depth_filter_seconds=$((SECONDS - filter_start))"
+        fi
+
         # ------------------------------------------------------------------
         # Joint segmentation
         # ------------------------------------------------------------------
-        log "starting methbat joint-segment min_cpgs=~{min_cpgs} target_confidence=~{target_confidence}"
+        if [[ "${skip_segmentation}" == false ]]; then
+            log "starting methbat joint-segment min_cpgs=~{min_cpgs} target_confidence=~{target_confidence}"
 
-        extra_args=()
-        if [[ "~{condense_bed_labels}" == "true" ]]; then
-            extra_args+=(--condense-bed-labels)
-        fi
-        if [[ "~{enable_nodata_segments}" == "true" ]]; then
-            extra_args+=(--enable-nodata-segments)
-        fi
+            extra_args=()
+            if [[ "~{condense_bed_labels}" == "true" ]]; then
+                extra_args+=(--condense-bed-labels)
+            fi
+            if [[ "~{enable_nodata_segments}" == "true" ]]; then
+                extra_args+=(--enable-nodata-segments)
+            fi
 
-        python3 - "${chromo}" "$((n_files / 3))" methbat joint-segment \
-            -t ~{threads} \
-            --min-cpgs "~{min_cpgs}" \
-            --target-confidence "~{target_confidence}" \
-            --input-collection "${cohort_tsv}" \
-            --output-prefix "output/${run_prefix}" \
-            ${extra_args[@]+"${extra_args[@]}"} <<'PYTHON'
+            python3 - "${chromo}" "$((n_files / 3))" "${methbat_bin}" joint-segment \
+                -t ~{threads} \
+                --min-cpgs "~{min_cpgs}" \
+                --target-confidence "~{target_confidence}" \
+                --input-collection "${cohort_tsv}" \
+                --output-prefix "output/${run_prefix}" \
+                ${extra_args[@]+"${extra_args[@]}"} <<'PYTHON'
 import gzip
 from pathlib import Path
 import re
@@ -572,11 +639,12 @@ print(f"segment_seconds={time.monotonic() - start:.1f} methbat_peak_rss_kib={pea
 sys.exit(result.returncode if result.returncode >= 0 else 128 - result.returncode)
 PYTHON
 
-        log "methbat joint-segment finished"
+            log "methbat joint-segment finished"
+        fi
         if [[ "${PROFILE_SAMPLES}" == true ]]; then
             log "starting methbat profile"
             python3 - "${cohort_tsv}" "output/${run_prefix}" "${chromo}" \
-                "~{profile_parallelism}" "~{threads}" <<'PYTHON_PROFILE'
+                "~{profile_parallelism}" "~{threads}" "${methbat_bin}" <<'PYTHON_PROFILE'
 import csv
 from datetime import datetime, timezone
 import gzip
@@ -634,7 +702,7 @@ def has_coverage(prefix):
         return any(line.strip() and not line.startswith(b"#") for line in handle)
 
 
-def profile_sample(sample, regions_path, region_ids, scratch):
+def profile_sample(sample, regions_path, region_ids, scratch, methbat_bin):
     identifier, prefix = sample["identifier"], sample["filename"]
     if not region_ids or not has_coverage(prefix):
         return {}
@@ -642,7 +710,7 @@ def profile_sample(sample, regions_path, region_ids, scratch):
         output = Path(work) / "profile.tsv"
         try:
             profile = subprocess.run(
-                ["methbat", "profile", "--input-prefix", prefix, "--input-regions",
+                [methbat_bin, "profile", "--input-prefix", prefix, "--input-regions",
                  str(regions_path), "--output-region-profile", str(output)],
                 check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 text=True, errors="replace",
@@ -738,7 +806,7 @@ def gzip_writer(path):
 
 
 def main():
-    cohort, prefix, chromosome, parallelism, threads = sys.argv[1:]
+    cohort, prefix, chromosome, parallelism, threads, methbat_bin = sys.argv[1:]
     with open(cohort, newline="") as handle:
         samples = list(csv.DictReader(handle, delimiter="\t", quoting=csv.QUOTE_NONE))
     workers = min(int(parallelism), int(threads), len(samples))
@@ -760,7 +828,8 @@ def main():
             ))
             for start in range(0, len(samples), workers):
                 batch = samples[start:start + workers]
-                jobs = pool.map(lambda sample: profile_sample(sample, regions_path, region_ids, scratch), batch)
+                jobs = pool.map(lambda sample: profile_sample(sample, regions_path, region_ids, scratch, methbat_bin),
+                                batch)
                 for sample_index, (sample, measurements) in enumerate(zip(batch, jobs), start):
                     for region_index, (region_id, _, _, _, _) in enumerate(regions):
                         metrics = measurements.get(region_id, NO_DATA)
@@ -828,6 +897,7 @@ PYTHON_PROFILE
         File combined_methyl_bedgraph = "output/~{prefix}.combined_methyl.bedgraph"
         File asm_bedgraph = "output/~{prefix}.asm.bedgraph"
         File jointseg_log = "output/~{prefix}.jointseg.log"
+        File? cohort_cpg_mask = "output/~{prefix}.cohort_cpg_mask.bed.gz"
         File? profile_bed = "output/~{prefix}.profile.bed.gz"
         File? asm_profile_bed = "output/~{prefix}.asm_profile.bed.gz"
         File? profile_table = "output/~{prefix}.sample_profiles.tsv.gz"

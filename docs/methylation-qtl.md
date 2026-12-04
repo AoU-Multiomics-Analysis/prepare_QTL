@@ -84,6 +84,20 @@ The batch table includes `asm_fishers_pvalue` from the two-sided Fisher test on 
 
 The per-chromosome `.profile.bed.gz` and `.asm_profile.bed.gz` contain the smoothed combined estimate and the absolute ASM difference, respectively. Both use a 0–1 scale. The region summaries also report the median number of matched ASM CpGs and the median read count for each haplotype across donors with matches.
 
+### Reuse the cohort CpG depth filter in profiling
+
+Set `min_cohort_median_depth` to `5` in the chromosome or genome-wide joint segmentation workflow. Set `runtime_attr_override.docker` for the chromosome workflow or `segmentation_runtime_attr_override.docker` for the genome-wide workflow to the published MethBat image with the depth filter.
+
+For each CpG, the workflow takes the median combined read depth across the sample manifest. It counts a donor with no row for that CpG as zero. For an even number of donors, it averages the two middle depths. The chromosome output `cohort_cpg_mask` is a separate compressed BED of the 0-based, single-base CpG coordinates that pass. The genome-wide workflow returns these BEDs in `cohort_cpg_masks`.
+
+Pass the BEDs for the selected chromosomes to `MethBat_profile_segments.cohort_cpg_masks`. For independent chromosome jobs, collect the `cohort_cpg_mask` files into an array. The profiler drops CpGs outside the mask from the combined, hap1, and hap2 tracks before it estimates methylation or ASM.
+
+### Filter regions by donor variability
+
+Set `filter_variable_regions` to `true` and supply the cohort CpG masks. Set `weighted_profile_image` to a published MethBat image that includes `methbat_filter_variability.R`. The filter uses observed donor estimates of pseudocount-smoothed, read-weighted combined methylation. It requires more than five retained CpGs per kb. It fits one trend across the selected chromosomes using the public MetaFORA variability method. The cutoff uses each region's observed donor count. [MetaFORA variability script](https://github.com/tjense25/METAFORA/blob/main/scripts/find_variable_segments.R)
+
+`variability_statistics` reports the input moments, fitted trend, cutoff, and result for each region. `variable_regions_bed` lists the passing regions and their profile IDs. The profiles retain all fitted regions.
+
 ## Local CpG-correlation clustering and sample connectivity
 
 [`scripts/methylation/AnalyzeMethylationCpGCorrelation.R`](../scripts/methylation/AnalyzeMethylationCpGCorrelation.R) runs independently on each chromosome INT BED after preliminary phenotype PCs and optional additional covariates have been assembled. It residualizes CpGs against that full covariate set, calls local correlation clusters, and selects the CpG with the greatest sum of absolute local correlations in each cluster. Unclustered CpGs are retained as singleton representatives.

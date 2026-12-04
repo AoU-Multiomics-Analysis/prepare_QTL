@@ -34,6 +34,7 @@ workflow MethBat_jointseg_genomewide {
         Boolean allow_full_file_fallback = false
         String? gcs_billing_project
         Int min_cpgs = 20
+        Int? min_cohort_median_depth
         Float target_confidence = 0.99
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
@@ -60,6 +61,7 @@ workflow MethBat_jointseg_genomewide {
                 allow_full_file_fallback = allow_full_file_fallback,
                 gcs_billing_project = gcs_billing_project,
                 min_cpgs = min_cpgs,
+                min_cohort_median_depth = min_cohort_median_depth,
                 target_confidence = target_confidence,
                 condense_bed_labels = condense_bed_labels,
                 enable_nodata_segments = enable_nodata_segments,
@@ -114,6 +116,7 @@ workflow MethBat_jointseg_genomewide {
         File? asm_profile_bed_tbi = merge_chromosomes.asm_profile_bed_tbi
 
         Array[File] jointseg_logs = segment_chromosome.jointseg_log
+        Array[File] cohort_cpg_masks = select_all(segment_chromosome.cohort_cpg_mask)
         Array[File] chromosome_profile_beds = select_all(segment_chromosome.profile_bed)
         Array[File] chromosome_asm_profile_beds = select_all(selected_asm_profile_bed)
         Array[File] chromosome_profile_tables = select_all(segment_chromosome.profile_table)
