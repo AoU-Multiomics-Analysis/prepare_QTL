@@ -9,7 +9,7 @@ on:
       - tools/methbat/methbat_compare_methods.py
       - tools/methbat/methbat_weighted_profile.cpp
   push:
-    branches: [main, codex/methbat-weighted-profile]
+    branches: [main]
     paths:
       - tools/methbat/Dockerfile
       - tools/methbat/methbat_prepare_pileups.py
