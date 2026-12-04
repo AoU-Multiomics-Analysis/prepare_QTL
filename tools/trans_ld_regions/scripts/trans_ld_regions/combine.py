@@ -21,6 +21,7 @@ def main():
     starts = seeds(args.associations)
     evidence = defaultdict(list)
     all_records = []
+    # Read the interval tables from the upstream ancestry tasks.
     for file in local_file_list(args.interval_list):
         for row in rows(file):
             key = row['variant_id']
