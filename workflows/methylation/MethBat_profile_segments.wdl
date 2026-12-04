@@ -112,6 +112,7 @@ task PrepareProfileInputs {
             --bedgraph-list '~{write_lines([combined_methyl_bedgraph])}' \
             --manifest-list '~{write_lines([manifest_file])}' \
             --chromosomes-list '~{write_lines(chromosomes)}' \
+            --chromosome-count "~{length(chromosomes)}" \
             --samples-per-batch "~{samples_per_batch}" <<'PYTHON_PREPARE'
 import argparse
 import gzip
@@ -261,13 +262,17 @@ def main():
     parser.add_argument("--bedgraph-list", required=True)
     parser.add_argument("--manifest-list", required=True)
     parser.add_argument("--chromosomes-list", required=True)
+    parser.add_argument("--chromosome-count", required=True, type=int)
     parser.add_argument("--samples-per-batch", required=True, type=int)
     args = parser.parse_args()
     try:
         if args.samples_per_batch < 1:
             raise ValueError("--samples-per-batch must be positive")
-        chromosomes = read_list(args.chromosomes_list)
-        if (any(not chrom or any(char.isspace() for char in chrom) for chrom in chromosomes)
+        # Cromwell writes a newline for write_lines([]). Use the typed count
+        # to distinguish omitted chromosome selection from an explicit blank.
+        chromosomes = read_list(args.chromosomes_list) if args.chromosome_count else []
+        if (len(chromosomes) != args.chromosome_count
+                or any(not chrom or any(char.isspace() for char in chrom) for chrom in chromosomes)
                 or len(set(chromosomes)) != len(chromosomes)):
             raise ValueError("--chromosomes-list must contain unique, nonempty chromosome names")
         manifest = read_input_path(args.manifest_list)

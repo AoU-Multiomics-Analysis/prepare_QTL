@@ -22,6 +22,10 @@ class CloudGeneratedFiles(WDL.StdLib.Base):
         self.paths = {}
 
     def _virtualize_filename(self, filename):
+        # Cromwell writes a trailing newline even when write_lines gets no entries.
+        path = Path(filename)
+        if path.stat().st_size == 0:
+            path.write_text("\n")
         uri = f"gs://execution-outputs/generated/{Path(filename).name}"
         self.paths[uri] = filename
         return uri
@@ -218,6 +222,16 @@ with open(output, "w") as f:
         observed = [path.read_text().splitlines()[1].split("\t")[0]
                     for path in sorted(prepared.glob("regions-*.tsv"))]
         self.assertEqual(observed, ["chr1", "chr21"])
+
+    def test_explicit_blank_chromosome_is_rejected(self):
+        bedgraph = self.root / "segments.bedgraph"
+        bedgraph.write_text("chr21\t10\t20\t0.42\n")
+        manifest = self.root / "manifest.tsv"
+        manifest.write_text("s1\tgs://pileups/covered\n")
+        self.run_task("PrepareProfileInputs", self.root / "blank chromosome", {
+            "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(bedgraph),
+            "chromosomes": [""], "samples_per_batch": 1, "docker_image": "unused",
+        }, want_error="unique, nonempty chromosome names")
 
     def test_unlocalized_bedgraph_fails_before_profiling(self):
         path = self.root / "manifest.tsv"
