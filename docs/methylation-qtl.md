@@ -72,6 +72,18 @@ and never depends on parallel task boundaries. The threshold is evaluated separa
 
 This chromosome-specific reduction also avoids the `data.table` limit of 2,147,483,647 rows that can be reached when all sample/site calls across the genome are combined into one long table. Each chromosome task localizes one call file per shard plus one consolidated cohort sample-QC table; the original shard sample-QC files are localized only once to build that consolidated table.
 
+## Read-weighted profiles for MethBat segments
+
+Use [`MethBat_profile_segments`](../workflows/methylation/MethBat_profile_segments.wdl) to quantify fitted segments from a completed joint segmentation. Supply its combined methylation bedGraph and the sample manifest used for joint segmentation. The workflow uses tabix to fetch the selected chromosome from each donor's combined, hap1, and hap2 BEDs. It uses the same segment coordinates for combined methylation and ASM.
+
+To enable weighted profiling, set `weighted_profile_image` to the image reference from the MethBat Image GitHub Actions summary. The default cutoffs are four reads per combined CpG, four reads per haplotype at a shared CpG, and one qualifying CpG per segment and donor. Set `min_combined_depth`, `min_haplotype_depth`, and `min_profile_cpgs` to change these cutoffs.
+
+The per-donor batch tables report raw and smoothed read-weighted methylation. If `M` is the methylated count, `D` is the total count, and `k` is the number of qualifying CpGs, the raw estimate is `M / D` and the smoothed estimate is `(M + k) / (D + 2k)`. The ASM estimates use the same CpGs for both haplotypes. The table reports the signed difference (hap2 minus hap1) and its magnitude in percentage points. It also reports qualifying CpG counts, raw methylated and unmethylated read counts, and the median combined depth. Estimates with too few qualifying CpGs are `NA`.
+
+The batch table includes `asm_fishers_pvalue` from the two-sided Fisher test on raw methylated and unmethylated read counts on the two haplotypes. Treat this p-value as exploratory because the same read can contribute observations at several CpGs. Haplotype labels give the sign within a donor. Align haplotypes to a common allele before comparing signed differences across donors.
+
+The per-chromosome `.profile.bed.gz` and `.asm_profile.bed.gz` contain the smoothed combined estimate and the absolute ASM difference, respectively. Both use a 0–1 scale. The region summaries also report the median number of matched ASM CpGs and the median read count for each haplotype across donors with matches.
+
 ## Local CpG-correlation clustering and sample connectivity
 
 [`scripts/methylation/AnalyzeMethylationCpGCorrelation.R`](../scripts/methylation/AnalyzeMethylationCpGCorrelation.R) runs independently on each chromosome INT BED after preliminary phenotype PCs and optional additional covariates have been assembled. It residualizes CpGs against that full covariate set, calls local correlation clusters, and selects the CpG with the greatest sum of absolute local correlations in each cluster. Unclustered CpGs are retained as singleton representatives.

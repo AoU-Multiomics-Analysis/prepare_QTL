@@ -22,6 +22,10 @@ workflow MethBat_profile_segments {
         Int gather_disk_gb = 150
         Int preemptible_tries = 3
         String docker_image = "us.gcr.io/broad-dsp-lrma/hangsuunc/methylationanalysis:v2"
+        String? weighted_profile_image
+        Int min_combined_depth = 4
+        Int min_haplotype_depth = 4
+        Int min_profile_cpgs = 1
     }
 
     parameter_meta {
@@ -30,6 +34,10 @@ workflow MethBat_profile_segments {
         chromosomes: "An empty array profiles all chromosomes present in the bedGraph."
         samples_per_batch: "Number of donors in each profiling task for one chromosome."
         allow_full_file_fallback: "Stream and filter a complete sample BED if the indexed chromosome query fails."
+        weighted_profile_image: "Supply a MethBat image with methbat_weighted_profile to enable read-weighted combined and haplotype estimates with one methylated and one unmethylated pseudocount per qualifying CpG."
+        min_combined_depth: "Minimum reads at each CpG for weighted combined methylation."
+        min_haplotype_depth: "Minimum reads on each haplotype at the same CpG for weighted ASM."
+        min_profile_cpgs: "Minimum qualifying CpGs per donor and segment for each weighted estimate. ASM uses CpGs that pass the depth cutoff on both haplotypes."
     }
 
     call PrepareProfileInputs {
@@ -56,7 +64,11 @@ workflow MethBat_profile_segments {
                     mem_gb = profile_mem_gb,
                     disk_gb = profile_disk_gb,
                     preemptible_tries = preemptible_tries,
-                    docker_image = docker_image
+                    use_weighted_profile = defined(weighted_profile_image),
+                    min_combined_depth = min_combined_depth,
+                    min_haplotype_depth = min_haplotype_depth,
+                    min_profile_cpgs = min_profile_cpgs,
+                    docker_image = select_first([weighted_profile_image, docker_image])
             }
         }
 
@@ -68,6 +80,7 @@ workflow MethBat_profile_segments {
                 prefix = prefix + "." + chromosome,
                 disk_gb = gather_disk_gb,
                 preemptible_tries = preemptible_tries,
+                use_weighted_profile = defined(weighted_profile_image),
                 docker_image = docker_image
         }
     }
@@ -107,7 +120,9 @@ task PrepareProfileInputs {
 
     command <<<
         set -euo pipefail
-        echo "[$(date -u +%FT%TZ)] preparing fitted segments and sample batches"
+        stage=prepare_profile_inputs
+        printf 'stage=%s start_time=%s dimensions=samples_per_batch:%s outputs=chromosomes.list,regions-*.tsv,samples-*.tsv\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{samples_per_batch}"
         python3 - \
             --bedgraph-list '~{write_lines([combined_methyl_bedgraph])}' \
             --manifest-list '~{write_lines([manifest_file])}' \
@@ -287,6 +302,8 @@ def main():
 if __name__ == "__main__":
     main()
 PYTHON_PREPARE
+        printf 'stage=%s completion_time=%s dimensions=complete outputs=chromosomes.list,regions-*.tsv,samples-*.tsv\n' \
+            "$stage" "$(date -u +%FT%TZ)"
     >>>
 
     output {
@@ -315,17 +332,27 @@ task ProfileSegmentBatch {
         Int disk_gb
         Int preemptible_tries
         String docker_image
+        Boolean use_weighted_profile = false
+        Int min_combined_depth = 4
+        Int min_haplotype_depth = 4
+        Int min_profile_cpgs = 1
     }
 
     command <<<
         set -euo pipefail
-        echo "[$(date -u +%FT%TZ)] starting MethBat segment profiles with ~{threads} workers"
+        stage=profile_segment_batch
+        printf 'stage=%s start_time=%s dimensions=workers:%s outputs=profile_batch.tsv.gz\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{threads}"
         python3 - \
             --regions-list '~{write_lines([regions])}' \
             --samples-list '~{write_lines([sample_batch])}' \
             --billing-project-list '~{write_lines([select_first([gcs_billing_project, ""])])}' \
             --output profile_batch.tsv.gz \
             --threads "~{threads}" \
+            --min-combined-depth "~{min_combined_depth}" \
+            --min-haplotype-depth "~{min_haplotype_depth}" \
+            --min-profile-cpgs "~{min_profile_cpgs}" \
+            ~{true="--use-weighted-profile" false="" use_weighted_profile} \
             ~{true="--allow-full-file-fallback" false="" allow_full_file_fallback} <<'PYTHON_BATCH'
 """Quantify one chromosome's fitted segments for a batch of samples."""
 
@@ -338,6 +365,7 @@ from math import isfinite
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -351,6 +379,14 @@ FIELDS = (
     "mean_hap1_methyl", "mean_hap2_methyl", "mean_meth_delta",
     "median_total_coverage", "num_phased_cpgs", "num_partial_cpgs",
     "num_unphased_cpgs", "asm_fishers_pvalue",
+)
+WEIGHTED_FIELDS = (
+    "sample_id", "region_id", "combined_weighted_raw_pp", "combined_weighted_pp",
+    "n_combined_cpgs", "combined_methylated_reads", "combined_unmethylated_reads",
+    "combined_median_depth", "hap1_weighted_raw_pp", "hap1_weighted_pp",
+    "hap2_weighted_raw_pp", "hap2_weighted_pp", "asm_delta_pp", "asm_abs_delta_pp",
+    "n_asm_cpgs", "hap1_methylated_reads", "hap1_unmethylated_reads",
+    "hap2_methylated_reads", "hap2_unmethylated_reads", "asm_fishers_pvalue",
 )
 REGION_FIELDS = ("chrom", "start", "end", "region_id", "fitted_combined_methyl")
 NO_DATA = ("NoData", "NA", "NA", "NA", "NA", "NA", 0, 0, 0, "NA")
@@ -494,7 +530,7 @@ def stream_slice(source, chrom, target, billing):
             reader.wait()
 
 
-def stage_track(source, chrom, target, billing, token_cache, allow_fallback):
+def stage_track(source, chrom, target, billing, token_cache, allow_fallback, *, build_index):
     remote = source.startswith("gs://")
     if not remote:
         source = str(Path(source).resolve(strict=True))
@@ -519,7 +555,8 @@ def stage_track(source, chrom, target, billing, token_cache, allow_fallback):
                 raise RuntimeError(f"Indexed read failed for {source}. Check the BED, its index, and access.")
             log(f"WARN streaming the whole file {source} after indexed reads failed")
             stream_slice(source, chrom, target, billing)
-    subprocess.run(["tabix", "-p", "bed", str(target)], check=True)
+    if build_index:
+        subprocess.run(["tabix", "-p", "bed", str(target)], check=True)
 
 
 def number(row, key):
@@ -567,19 +604,45 @@ def read_measurements(path, identifier, region_ids):
     return result
 
 
-def profile_sample(sample, native_regions, region_ids, chrom, work, billing, token_cache, allow_fallback):
+def weighted_measurements(kernel_args, source_regions, pileup, output, identifier, region_ids):
+    with output.open("w") as handle:
+        subprocess.run(
+            ["methbat_weighted_profile", "--regions", source_regions,
+             "--combined", f"{pileup}.combined.bed.gz", "--hap1", f"{pileup}.hap1.bed.gz",
+             "--hap2", f"{pileup}.hap2.bed.gz", *kernel_args],
+            stdout=handle, check=True,
+        )
+    result = {}
+    with output.open(newline="") as handle:
+        rows = csv.reader(handle, delimiter="\t")
+        if tuple(next(rows, [])) != WEIGHTED_FIELDS[1:]:
+            raise ValueError(f"Unexpected weighted profile columns for sample {identifier}")
+        for row in rows:
+            if len(row) != len(WEIGHTED_FIELDS) - 1 or row[0] not in region_ids or row[0] in result:
+                raise ValueError(f"Unexpected weighted profile row for sample {identifier}")
+            result[row[0]] = row[1:]
+    if len(result) != len(region_ids):
+        raise ValueError(f"Missing weighted profile rows for sample {identifier}")
+    return result
+
+
+def profile_sample(sample, native_regions, source_regions, region_ids, chrom, work, billing,
+                   token_cache, allow_fallback, kernel_args):
     identifier, source_prefix = sample
     with TemporaryDirectory(prefix="sample-", dir=work) as directory:
         directory = Path(directory)
         pileup = directory / "pileup"
         for kind in ("combined", "hap1", "hap2"):
             track = Path(f"{pileup}.{kind}.bed.gz")
-            stage_track(f"{source_prefix}.{kind}.bed.gz", chrom, track, billing, token_cache, allow_fallback)
-            if kind == "combined":
+            stage_track(f"{source_prefix}.{kind}.bed.gz", chrom, track, billing, token_cache,
+                        allow_fallback, build_index=kernel_args is None)
+            if kind == "combined" and kernel_args is None:
                 with gzip.open(track, "rb") as handle:
                     if not any(line.strip() and not line.startswith(b"#") for line in handle):
                         return {}
         output = directory / "profile.tsv"
+        if kernel_args is not None:
+            return weighted_measurements(kernel_args, source_regions, pileup, output, identifier, region_ids)
         profile = subprocess.run(
             ["methbat", "profile", "--input-prefix", str(pileup), "--input-regions",
              str(native_regions), "--output-region-profile", str(output)],
@@ -593,10 +656,10 @@ def profile_sample(sample, native_regions, region_ids, chrom, work, billing, tok
         return read_measurements(output, identifier, region_ids)
 
 
-def write_sorted(unsorted, output, scratch):
+def write_sorted(unsorted, output, scratch, fields):
     env = dict(os.environ, LC_ALL="C")
     with gzip.open(output, "wt", encoding="utf-8", newline="", compresslevel=1) as handle:
-        handle.write("\t".join(FIELDS) + "\n")
+        handle.write("\t".join(fields) + "\n")
         with subprocess.Popen(
             ["sort", "-s", "-t", "\t", "-k1,1n", "-S", "64M", "-T", str(scratch), str(unsorted)],
             env=env, text=True, stdout=subprocess.PIPE,
@@ -616,9 +679,24 @@ def main():
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--billing-project-list", required=True)
     parser.add_argument("--allow-full-file-fallback", action="store_true")
+    parser.add_argument("--use-weighted-profile", action="store_true")
+    parser.add_argument("--min-combined-depth", required=True, type=int)
+    parser.add_argument("--min-haplotype-depth", required=True, type=int)
+    parser.add_argument("--min-profile-cpgs", required=True, type=int)
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads must be positive")
+    kernel_args = None
+    if args.use_weighted_profile:
+        if min(args.min_combined_depth, args.min_haplotype_depth, args.min_profile_cpgs) < 1:
+            parser.error("Weighted depth and CpG cutoffs must be positive")
+        if shutil.which("methbat_weighted_profile") is None:
+            parser.error("weighted_profile_image must contain methbat_weighted_profile")
+        kernel_args = [
+            "--min-combined-depth", str(args.min_combined_depth),
+            "--min-haplotype-depth", str(args.min_haplotype_depth),
+            "--min-cpgs", str(args.min_profile_cpgs),
+        ]
 
     samples = read_samples(localized_input_path(args.samples_list))
     regions_path = localized_input_path(args.regions_list)
@@ -630,12 +708,16 @@ def main():
         region_ids = set(region_order)
         token_cache = GcsToken()
         workers = min(len(samples), args.threads)
+        method = "read-weighted methylation and ASM" if args.use_weighted_profile else "MethBat"
         log(f"Profiling {len(samples)} samples at {len(region_order)} fitted intervals on {chrom} "
-            f"with {workers} workers")
+            f"with {workers} workers using {method}")
+        if args.use_weighted_profile:
+            log(f"Depth cutoffs: combined={args.min_combined_depth}, each haplotype="
+                f"{args.min_haplotype_depth}, minimum qualifying CpGs={args.min_profile_cpgs}")
 
         def quantify(sample):
-            return profile_sample(sample, native_regions, region_ids, chrom, work, billing,
-                                  token_cache, args.allow_full_file_fallback)
+            return profile_sample(sample, native_regions, regions_path, region_ids, chrom, work,
+                                  billing, token_cache, args.allow_full_file_fallback, kernel_args)
 
         unsorted = work / "profile.unsorted.tsv"
         with unsorted.open("w", newline="") as handle, ThreadPoolExecutor(max_workers=workers) as pool:
@@ -647,14 +729,16 @@ def main():
                         writer.writerow((index, identifier, region_id, *results.get(region_id, NO_DATA)))
                 processed = min(start + workers, len(samples))
                 if processed == len(samples) or processed // 50 > start // 50:
-                    log(f"MethBat samples profiled on {chrom}: {processed}/{len(samples)}")
-        write_sorted(unsorted, args.output, work)
+                    log(f"Samples profiled on {chrom}: {processed}/{len(samples)}")
+        write_sorted(unsorted, args.output, work, WEIGHTED_FIELDS if args.use_weighted_profile else FIELDS)
     log(f"Wrote fitted-region profiles to {args.output}")
 
 
 if __name__ == "__main__":
     main()
 PYTHON_BATCH
+        printf 'stage=%s completion_time=%s dimensions=complete outputs=profile_batch.tsv.gz\n' \
+            "$stage" "$(date -u +%FT%TZ)"
     >>>
 
     output {
@@ -679,17 +763,22 @@ task GatherSegmentProfiles {
         Int disk_gb
         Int preemptible_tries
         String docker_image
+        Boolean use_weighted_profile = false
     }
 
     command <<<
         set -euo pipefail
         IFS= read -r run_prefix < '~{write_lines([prefix])}'
-        echo "[$(date -u +%FT%TZ)] combining sample batches for ${run_prefix}"
+        stage=gather_segment_profiles
+        output_suffixes=profile.bed.gz,asm_profile.bed.gz,region_summary.tsv.gz
+        printf 'stage=%s start_time=%s dimensions=batches:%s outputs=%s prefix=%s\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{length(profiles)}" "$output_suffixes" "$run_prefix"
         python3 - \
             --regions-list '~{write_lines([regions])}' \
             --profiles-list '~{write_lines(profiles)}' \
             --samples-list '~{write_lines(sample_batches)}' \
-            --prefix "${run_prefix}" <<'PYTHON_GATHER'
+            --prefix "${run_prefix}" \
+            ~{true="--use-weighted-profile" false="" use_weighted_profile} <<'PYTHON_GATHER'
 import argparse
 import csv
 from contextlib import ExitStack
@@ -708,6 +797,14 @@ PROFILE_HEADER = (
     "mean_hap1_methyl", "mean_hap2_methyl", "mean_meth_delta", "median_total_coverage",
     "num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs", "asm_fishers_pvalue",
 )
+WEIGHTED_PROFILE_HEADER = (
+    "sample_id", "region_id", "combined_weighted_raw_pp", "combined_weighted_pp",
+    "n_combined_cpgs", "combined_methylated_reads", "combined_unmethylated_reads",
+    "combined_median_depth", "hap1_weighted_raw_pp", "hap1_weighted_pp", "hap2_weighted_raw_pp",
+    "hap2_weighted_pp", "asm_delta_pp", "asm_abs_delta_pp", "n_asm_cpgs",
+    "hap1_methylated_reads", "hap1_unmethylated_reads", "hap2_methylated_reads",
+    "hap2_unmethylated_reads", "asm_fishers_pvalue",
+)
 REGION_HEADER = ("chrom", "start", "end", "region_id", "fitted_combined_methyl")
 SUMMARY_HEADER = (
     "region_id", "chrom", "start", "end", "length_bp", "fitted_methylation_label", "n_samples_expected",
@@ -716,6 +813,10 @@ SUMMARY_HEADER = (
     "median_observed_cpgs", "mean_combined_methyl", "median_combined_methyl", "sd_combined_methyl",
     "iqr_combined_methyl", "cv_combined_methyl", "n_haplotype_delta", "mean_abs_haplotype_delta",
     "fitted_combined_methyl",
+)
+WEIGHTED_SUMMARY_FIELDS = (
+    "median_matched_asm_cpgs", "median_hap1_total_reads_per_donor",
+    "median_hap2_total_reads_per_donor",
 )
 
 
@@ -775,25 +876,25 @@ def read_regions(path):
             yield chrom, start, end, region_id, fitted
 
 
-def region_rows(shards, region_id):
+def region_rows(shards, region_id, header):
     for shard, reader in shards:
         for sample in shard.samples:
             row = next(reader, [])
-            if len(row) != len(PROFILE_HEADER) or row[0] != sample or row[1] != region_id:
+            if len(row) != len(header) or row[0] != sample or row[1] != region_id:
                 raise ValueError(
                     f"Expected sample {sample!r} and region {region_id!r} in {shard.path}"
                 )
             yield row
 
 
-def stream_regions(regions, shards):
+def stream_regions(regions, shards, header):
     with ExitStack() as stack:
         readers = []
         for shard in shards:
             handle = stack.enter_context(gzip.open(shard.path, "rt", encoding="utf-8", newline=""))
-            readers.append((shard, table(handle, PROFILE_HEADER)))
+            readers.append((shard, table(handle, header)))
         for region in read_regions(regions):
-            yield region, region_rows(readers, region[3])
+            yield region, region_rows(readers, region[3], header)
         for shard, reader in readers:
             if next(reader, None) is not None:
                 raise ValueError(f"Unexpected trailing profile rows in {shard.path}")
@@ -803,7 +904,7 @@ def writer(handle):
     return csv.writer(handle, delimiter="\t", lineterminator="\n")
 
 
-def consolidate(regions, shards, scratch):
+def consolidate(regions, shards, scratch, header):
     soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
     fan_in = 256 if soft_limit == resource.RLIM_INFINITY else max(2, min(256, soft_limit - 16))
     level = 0
@@ -817,8 +918,8 @@ def consolidate(regions, shards, scratch):
             target = scratch / f"group-{level}-{start}.tsv.gz"
             with gzip.open(target, "wt", encoding="utf-8", newline="", compresslevel=1) as handle:
                 output = writer(handle)
-                output.writerow(PROFILE_HEADER)
-                for _, rows in stream_regions(regions, group):
+                output.writerow(header)
+                for _, rows in stream_regions(regions, group, header):
                     output.writerows(rows)
             merged.append(Shard(target, tuple(sample for shard in group for sample in shard.samples), True))
             for shard in group:
@@ -846,6 +947,31 @@ def metrics(row):
     if min(phased, partial, unphased) < 0:
         raise ValueError(f"Negative CpG count for {row[0]} at {row[1]}")
     return methyl, coverage, phased + partial + unphased, delta, row[2] == "NoData"
+
+
+def weighted_metrics(row):
+    try:
+        methyl = number(row[3], 0, 100)
+        coverage = number(row[7], 0, float("inf"))
+        delta = number(row[13], 0, 100)
+        cpgs, combined_methyl, combined_unmethyl = map(int, row[4:7])
+        asm_cpgs, hap1_methyl, hap1_unmethyl, hap2_methyl, hap2_unmethyl = map(int, row[14:19])
+        if min(cpgs, combined_methyl, combined_unmethyl, asm_cpgs,
+               hap1_methyl, hap1_unmethyl, hap2_methyl, hap2_unmethyl) < 0:
+            raise ValueError("Negative CpG or read count")
+        combined_reads = combined_methyl + combined_unmethyl
+        hap1_reads = hap1_methyl + hap1_unmethyl
+        hap2_reads = hap2_methyl + hap2_unmethyl
+        if methyl is not None and not (cpgs and combined_reads):
+            raise ValueError("Combined estimate lacks CpG or read support")
+        if delta is not None and not (asm_cpgs and hap1_reads and hap2_reads):
+            raise ValueError("ASM estimate lacks matched CpG or haplotype read support")
+    except ValueError as error:
+        raise ValueError(f"Invalid weighted values for {row[0]} at {row[1]}: {error}") from error
+    methyl = None if methyl is None else methyl / 100
+    delta = None if delta is None else delta / 100
+    summary_metrics = (methyl, coverage, cpgs, delta, methyl is None and delta is None)
+    return summary_metrics, asm_cpgs, hap1_reads, hap2_reads
 
 
 def quantile(values, fraction):
@@ -881,14 +1007,15 @@ def summarize(group):
     )
 
 
-def gather(regions, shards, prefix):
+def gather(regions, shards, prefix, use_weighted_profile=False):
+    header = WEIGHTED_PROFILE_HEADER if use_weighted_profile else PROFILE_HEADER
     suffixes = (".profile.bed.gz", ".asm_profile.bed.gz", ".region_summary.tsv.gz")
     samples = tuple(sample for shard in shards for sample in shard.samples)
     print(f"Gathering {len(shards)} batches for {len(samples)} samples", flush=True)
     count = 0
     with TemporaryDirectory(prefix="profile-gather-", dir=Path(prefix).parent) as directory:
         scratch = Path(directory)
-        shards = consolidate(regions, shards, scratch)
+        shards = consolidate(regions, shards, scratch, header)
         outputs = [scratch / f"gathered{suffix}" for suffix in suffixes]
         with ExitStack() as stack:
             bed, asm, summary = [
@@ -899,15 +1026,22 @@ def gather(regions, shards, prefix):
             bed_header = ("#chr", "start", "end", "phenotype_id", *samples)
             bed.writerow(bed_header)
             asm.writerow(bed_header)
-            summary.writerow(SUMMARY_HEADER)
-            for (chrom, start, end, region_id, fitted), rows in stream_regions(regions, shards):
-                group = [metrics(row) for row in rows]
+            summary_fields = WEIGHTED_SUMMARY_FIELDS if use_weighted_profile else ()
+            summary.writerow((*SUMMARY_HEADER, *summary_fields))
+            for (chrom, start, end, region_id, fitted), rows in stream_regions(regions, shards, header):
+                extra = ()
+                if use_weighted_profile:
+                    group, *support = zip(*(weighted_metrics(row) for row in rows))
+                    extra = tuple(quantile(sorted(value for value in values if value > 0), .50)
+                                  for values in support)
+                else:
+                    group = [metrics(row) for row in rows]
                 region = (chrom, start, end, region_id)
                 bed.writerow((*region, *(field(row[0]) for row in group)))
                 asm.writerow((*region, *(abs(row[3]) if row[3] is not None else "NA" for row in group)))
                 label = "Methylated" if fitted >= .8 else "Unmethylated" if fitted <= .2 else "Intermediate"
                 summary.writerow((region_id, chrom, start, end, end - start, label,
-                                  *map(field, summarize(group)), fitted))
+                                  *map(field, summarize(group)), fitted, *map(field, extra)))
                 count += 1
                 if count % 10000 == 0:
                     print(f"Gathered {count} fitted regions", flush=True)
@@ -922,15 +1056,18 @@ def main():
     parser.add_argument("--profiles-list", required=True)
     parser.add_argument("--samples-list", required=True)
     parser.add_argument("--prefix", required=True)
+    parser.add_argument("--use-weighted-profile", action="store_true")
     args = parser.parse_args()
     regions, = read_paths(args.regions_list)
     shards = read_shards(args.profiles_list, args.samples_list)
-    gather(regions, shards, args.prefix)
+    gather(regions, shards, args.prefix, args.use_weighted_profile)
 
 
 if __name__ == "__main__":
     main()
 PYTHON_GATHER
+        printf 'stage=%s completion_time=%s dimensions=complete outputs=%s prefix=%s\n' \
+            "$stage" "$(date -u +%FT%TZ)" "$output_suffixes" "$run_prefix"
     >>>
 
     output {
