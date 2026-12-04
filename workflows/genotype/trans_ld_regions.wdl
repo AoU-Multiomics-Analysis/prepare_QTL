@@ -18,7 +18,7 @@ workflow TransLDRegions {
         Float pvalue_threshold
         String trans_ld_prepare_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl-trans-ld-regions@sha256:523c975d2b616b2b2f894e9ee04313174708c8dce84c82cd671c1f8a2064d280"
         String trans_ld_ancestry_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl-trans-ld-regions@sha256:523c975d2b616b2b2f894e9ee04313174708c8dce84c82cd671c1f8a2064d280"
-        String trans_ld_combine_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl-trans-ld-regions@sha256:523c975d2b616b2b2f894e9ee04313174708c8dce84c82cd671c1f8a2064d280"
+        String trans_ld_combine_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl-trans-ld-regions@sha256:1b8209dcc5a5db96c05fa9e5ba9c8fdc7ce2a269a4548b18f1dd1707d8491f24"
         String variant_column = "variant_id"
         String phenotype_column = "phenotype_id"
         String pvalue_column = "pval"
@@ -262,7 +262,7 @@ task CombineRegions {
         Array[File] interval_files
         File chrom_sizes
         String genome_build
-        String docker_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl-trans-ld-regions@sha256:523c975d2b616b2b2f894e9ee04313174708c8dce84c82cd671c1f8a2064d280"
+        String docker_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl-trans-ld-regions@sha256:1b8209dcc5a5db96c05fa9e5ba9c8fdc7ce2a269a4548b18f1dd1707d8491f24"
         Int padding_bp = 100000
         Int fallback_bp = 1000000
         Int min_region_bp = 2000000
