@@ -15,7 +15,13 @@ import WDL
 
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / "workflows/methylation"
-OPTIONS = {"min_cpgs": (WDL.Type.Int, 20), "target_confidence": (WDL.Type.Float, 0.99)}
+OPTIONS = {
+    "min_cpgs": (WDL.Type.Int, 20),
+    "target_confidence": (WDL.Type.Float, 0.99),
+    "emit_shared_cpg_mask": (WDL.Type.Boolean, False),
+    "shared_cpg_min_depth": (WDL.Type.Int, 4),
+    "shared_cpg_min_donor_percent": (WDL.Type.Int, 95),
+}
 
 
 class CloudGeneratedFiles(WDL.StdLib.Base):
@@ -46,13 +52,16 @@ class SegmentationOptionsTest(unittest.TestCase):
                     self.assertFalse(inputs[name].type.optional)
                     self.assertIsNotNone(inputs[name].expr)
                     self.assertEqual(inputs[name].expr.literal.value, default)
+            presence = inputs["emit_segmentation_presence_mask"]
+            self.assertIsInstance(presence.type, WDL.Type.Boolean)
+            self.assertEqual(str(presence.expr), "emit_shared_cpg_mask")
 
-    def test_calls_forward_both_options(self):
+    def test_calls_forward_options(self):
         scatter = next(node for node in self.genomewide.workflow.body if isinstance(node, WDL.Tree.Scatter))
         direct_call = next(node for node in self.chromosome.workflow.body if isinstance(node, WDL.Tree.Call))
         scatter_call = next(node for node in scatter.body if isinstance(node, WDL.Tree.Call))
         for call in (scatter_call, direct_call):
-            for name in OPTIONS:
+            for name in (*OPTIONS, "emit_segmentation_presence_mask"):
                 with self.subTest(call=call.name, option=name):
                     self.assertIn(name, call.inputs)
                     self.assertEqual(str(call.inputs[name]), name)
@@ -118,13 +127,15 @@ class SegmentationOptionsTest(unittest.TestCase):
         for body in (self.chromosome.workflow.body, scatter.body):
             call = next(node for node in body if isinstance(node, WDL.Tree.Call))
             self.assertEqual(str(call.inputs[name]), name)
-        for node in (self.chromosome.workflow, self.task):
-            mask = next(decl for decl in node.outputs if decl.name == "cohort_cpg_mask")
-            self.assertIsInstance(mask.type, WDL.Type.File)
-            self.assertTrue(mask.type.optional)
-        masks = next(decl for decl in self.genomewide.workflow.outputs if decl.name == "cohort_cpg_masks")
-        self.assertIsInstance(masks.type, WDL.Type.Array)
-        self.assertIsInstance(masks.type.item_type, WDL.Type.File)
+    def test_mask_outputs_keep_file_types(self):
+        for output in ("cohort_cpg_mask", "shared_cpg_mask", "segmentation_presence_cpg_mask"):
+            for node in (self.chromosome.workflow, self.task):
+                mask = next(decl for decl in node.outputs if decl.name == output)
+                self.assertIsInstance(mask.type, WDL.Type.File)
+                self.assertTrue(mask.type.optional)
+            masks = next(decl for decl in self.genomewide.workflow.outputs if decl.name == output + "s")
+            self.assertIsInstance(masks.type, WDL.Type.Array)
+            self.assertIsInstance(masks.type.item_type, WDL.Type.File)
 
     def test_median_depth_filter_applies_to_all_staged_tracks_before_segmentation(self):
         with tempfile.TemporaryDirectory(prefix="methbat filter ") as directory:
@@ -158,15 +169,15 @@ action="$1"
 shift
 case "$action" in
     select)
-        [[ "$1" == --chromosome && "$2" == chr21 && "$3" == --min-median-depth && "$4" == 5 ]]
-        [[ "$5" == --combined-list && "$7" == --output && "$9" == --bitmap-output ]]
-        [[ "${11}" == --threads && "${12}" == 2 ]]
-        [[ "$(wc -l < "$6" | tr -d ' ')" == 2 ]]
+        [[ "$1" == --chromosome && "$2" == chr21 && "$3" == --combined-list ]]
+        [[ "$5" == --threads && "$6" == 2 && "$7" == --min-median-depth && "$8" == 5 ]]
+        [[ "$9" == --output && "${11}" == --bitmap-output ]]
+        [[ "$(wc -l < "$4" | tr -d ' ')" == 2 ]]
         while IFS= read -r bed; do
             [[ "$bed" == *.combined.bed.gz && -r "$bed" ]]
-        done < "$6"
-        printf '#chromosome=chr21\n#chrom\tstart\tend\nchr21\t20\t21\n' > "$8"
-        cp "$8" "${10}"
+        done < "$4"
+        printf '#chromosome=chr21\n#chrom\tstart\tend\nchr21\t20\t21\n' > "${10}"
+        cp "${10}" "${12}"
         ;;
     filter)
         [[ "$1" == --chromosome && "$2" == chr21 && "$3" == --bitmap-mask && "$5" == --bed ]]
@@ -191,6 +202,69 @@ esac
             self.assertIn("verified filtered BED inputs", result.stdout)
             with gzip.open(root / "output/result.cohort_cpg_mask.bed.gz", "rt") as handle:
                 self.assertEqual(handle.read(), "#chromosome=chr21\n#chrom\tstart\tend\nchr21\t20\t21\n")
+
+    def test_shared_and_segmentation_presence_masks_leave_inputs_intact(self):
+        with tempfile.TemporaryDirectory(prefix="methbat shared mask ") as directory:
+            root = Path(directory)
+            tools = root / "bin"
+            tools.mkdir()
+            if gawk := shutil.which("gawk"):
+                (tools / "awk").symlink_to(gawk)
+
+            def stub(name, script):
+                executable = tools / name
+                executable.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + script)
+                executable.chmod(0o700)
+
+            stub("curl", "exit 1\n")
+            stub("tabix", '[[ "$1" == "-h" && "$3" == "chr21" ]]\ngzip -dc "$2"\n')
+            stub("methbat", "exit 99\n")
+            stub("methbat-v0.17.0", r"""
+if [[ "$1" == --version ]]; then
+    echo 'methbat 0.17.0-7c5e249'
+    exit 0
+fi
+[[ "$1" == joint-segment ]]
+for path in input_cpg/*/*.bed.gz; do
+    [[ "$(gzip -dc "$path" | grep -c '^chr21')" == 2 ]]
+done
+echo 'verified unfiltered BED inputs'
+""")
+            stub("methbat_cpg_mask", r"""
+if [[ "$1" == --version ]]; then
+    echo 'methbat_cpg_mask 3'
+    exit 0
+fi
+[[ "$#" == 15 && "$1" == select ]]
+shift
+[[ "$1" == --chromosome && "$2" == chr21 && "$3" == --combined-list ]]
+[[ "$5" == --threads && "$7" == --shared-output && "$9" == --shared-min-depth && "${10}" == 4 ]]
+[[ "${11}" == --shared-min-donor-percent && "${12}" == 80 ]]
+[[ "${13}" == --segmentation-presence-output ]]
+[[ "$(wc -l < "$4" | tr -d ' ')" == 1 ]]
+grep -qE '^input_cpg/.*/pileup.combined.bed.gz$' "$4"
+printf '#chromosome=chr21\n#chrom\tstart\tend\nchr21\t20\t21\n' > "$8"
+printf '#chromosome=chr21\n#min_sample_percent=90\n#donor_count=1\n#chrom\tstart\tend\nchr21\t10\t11\nchr21\t20\t21\n' > "${14}"
+""")
+            bed = "#chrom\tbegin\tend\tmod_score\ttype\tcov\nchr21\t10\t11\t50\tTotal\t3\nchr21\t20\t21\t50\tTotal\t6\n"
+            prefix = root / "first donor"
+            for track in ("combined", "hap1", "hap2"):
+                with gzip.open(f"{prefix}.{track}.bed.gz", "wt") as handle:
+                    handle.write(bed)
+            command = self.render_command(
+                root, manifest_body=f"identifier\tfilename\nfirst donor\t{prefix}\n",
+                emit_shared_cpg_mask=True, shared_cpg_min_donor_percent=80,
+            )
+            result = subprocess.run(["bash", "-c", command], cwd=root, text=True, capture_output=True,
+                                    env=os.environ | {"PATH": f"{tools}:{os.environ['PATH']}"}, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("verified unfiltered BED inputs", result.stdout)
+            self.assertFalse((root / "output/result.cohort_cpg_mask.bed.gz").exists())
+            with gzip.open(root / "output/result.shared_cpg_mask.bed.gz", "rt") as handle:
+                self.assertEqual(handle.read(), "#chromosome=chr21\n#chrom\tstart\tend\nchr21\t20\t21\n")
+            with gzip.open(root / "output/result.segmentation_presence_cpg_mask.bed.gz", "rt") as handle:
+                self.assertEqual(handle.read(), "#chromosome=chr21\n#min_sample_percent=90\n#donor_count=1\n"
+                                 "#chrom\tstart\tend\nchr21\t10\t11\nchr21\t20\t21\n")
 
 
 if __name__ == "__main__":

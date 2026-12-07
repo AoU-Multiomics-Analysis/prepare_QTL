@@ -230,13 +230,24 @@ std::vector<std::string> combined_paths(const std::string& list_path) {
     return paths;
 }
 
-struct MedianSite {
+struct SiteSummary {
     std::size_t at_or_above = 0;
+    std::size_t shared_donors = 0;
+    std::size_t present_donors = 0;
     Depth maximum_below = 0;
     Depth minimum_at_or_above = std::numeric_limits<Depth>::max();
 
-    void observe(Depth depth, Depth threshold) {
-        if (depth >= threshold) {
+    void observe(Depth depth, Depth median_threshold, Depth shared_threshold, bool count_presence) {
+        if (count_presence && depth > 0) {
+            ++present_donors;
+        }
+        if (shared_threshold > 0 && depth >= shared_threshold) {
+            ++shared_donors;
+        }
+        if (median_threshold == 0) {
+            return;
+        }
+        if (depth >= median_threshold) {
             ++at_or_above;
             minimum_at_or_above = std::min(minimum_at_or_above, depth);
         } else {
@@ -244,8 +255,10 @@ struct MedianSite {
         }
     }
 
-    void merge(const MedianSite& other) {
+    void merge(const SiteSummary& other) {
         at_or_above += other.at_or_above;
+        shared_donors += other.shared_donors;
+        present_donors += other.present_donors;
         maximum_below = std::max(maximum_below, other.maximum_below);
         minimum_at_or_above = std::min(minimum_at_or_above, other.minimum_at_or_above);
     }
@@ -262,17 +275,19 @@ struct MedianSite {
     }
 };
 
-using SiteMap = std::unordered_map<Position, MedianSite>;
+using SiteMap = std::unordered_map<Position, SiteSummary>;
 
 SiteMap select_sites(const std::vector<std::string>& paths, const std::string& chromosome,
-                     Depth threshold, std::size_t workers) {
+                     Depth median_threshold, Depth shared_threshold, bool count_presence,
+                     std::size_t workers) {
+    const Depth minimum_observed_depth = median_threshold > 0 || count_presence ? 1 : shared_threshold;
     const auto accumulate = [&](std::size_t first) {
         SiteMap partial;
         for (std::size_t donor = first; donor < paths.size(); donor += workers) {
             scan_bed(paths[donor], chromosome, true, nullptr,
                      [&](Position start, Depth depth, const std::string&) {
-                if (depth > 0) {
-                    partial[start].observe(depth, threshold);
+                if (depth >= minimum_observed_depth) {
+                    partial[start].observe(depth, median_threshold, shared_threshold, count_presence);
                 }
             });
         }
@@ -389,36 +404,102 @@ public:
     std::size_t size;
 };
 
-void select(const std::string& chromosome, Depth threshold, const std::string& list,
-            const std::string& output_path, const std::optional<std::string>& bitmap_path,
-            std::size_t threads) {
-    const auto paths = combined_paths(list);
-    const auto workers = std::min(threads, paths.size());
-    const auto sites = select_sites(paths, chromosome, threshold, workers);
-    std::vector<Position> retained;
-    for (const auto& [start, summary] : sites) {
-        if (summary.passes(paths.size(), threshold)) {
-            retained.push_back(start);
-        }
-    }
+struct MedianMask {
+    std::string path;
+    Depth min_depth;
+    std::optional<std::string> bitmap_path;
+};
+
+struct SharedMask {
+    std::string path;
+    Depth min_depth;
+    std::size_t min_donor_percent;
+};
+
+// Match MethBat v0.17 joint-segment's default --min-sample-frac.
+constexpr std::size_t segmentation_min_sample_percent = 90;
+
+std::size_t minimum_donors(std::size_t donors, std::size_t percent) {
+    // Compute ceil(donors * percent / 100) without multiplying the full cohort size.
+    return donors / 100 * percent + (donors % 100 * percent + 99) / 100;
+}
+
+void write_mask(const std::string& path, const std::string& chromosome,
+                std::vector<Position>& retained, std::string_view metadata = {}) {
     std::sort(retained.begin(), retained.end());
 
-    std::ofstream output(output_path);
+    std::ofstream output(path);
     output << "#chromosome=" << chromosome << '\n';
+    output << metadata;
     output << "#chrom\tstart\tend\n";
     for (const auto start : retained) {
         output << chromosome << '\t' << start << '\t' << start + 1 << '\n';
     }
     output.close();
     if (!output) {
-        throw std::runtime_error("Could not write " + output_path + ".");
+        throw std::runtime_error("Could not write " + path + ".");
     }
-    if (bitmap_path) {
-        write_bitmap(*bitmap_path, chromosome, retained);
+}
+
+void select(const std::string& chromosome, const std::string& list, std::size_t threads,
+            const std::optional<MedianMask>& median, const std::optional<SharedMask>& shared,
+            const std::optional<std::string>& presence_output) {
+    const auto paths = combined_paths(list);
+    const auto donors = paths.size();
+    const auto workers = std::min(threads, donors);
+    const auto sites = select_sites(paths, chromosome, median ? median->min_depth : 0,
+                                    shared ? shared->min_depth : 0, presence_output.has_value(), workers);
+    const auto percent = shared ? shared->min_donor_percent : 0;
+    const auto min_shared_donors = minimum_donors(donors, percent);
+    const auto min_present_donors = minimum_donors(donors, segmentation_min_sample_percent);
+    std::vector<Position> median_sites;
+    std::vector<Position> shared_sites;
+    std::vector<Position> presence_sites;
+    for (const auto& [start, summary] : sites) {
+        if (median && !summary.passes(donors, median->min_depth)) {
+            continue;
+        }
+        if (median) {
+            median_sites.push_back(start);
+        }
+        if (shared && summary.shared_donors >= min_shared_donors) {
+            shared_sites.push_back(start);
+        }
+        if (presence_output && summary.present_donors >= min_present_donors) {
+            presence_sites.push_back(start);
+        }
     }
-    std::cerr << "Retained " << retained.size() << " CpGs on " << chromosome << " across "
-              << paths.size() << " donors at median depth >= " << threshold
-              << " with " << workers << " selector thread(s).\n";
+
+    std::string median_metadata;
+    if (median) {
+        median_metadata = "#cohort_min_median_depth=" + std::to_string(median->min_depth) + '\n';
+        write_mask(median->path, chromosome, median_sites);
+        if (median->bitmap_path) {
+            write_bitmap(*median->bitmap_path, chromosome, median_sites);
+        }
+        std::cerr << "Retained " << median_sites.size() << " CpGs on " << chromosome << " across "
+                  << donors << " donors at median depth >= " << median->min_depth
+                  << " with " << workers << " selector thread(s).\n";
+    }
+    if (shared) {
+        std::string metadata = "#shared_min_depth=" + std::to_string(shared->min_depth) +
+            "\n#shared_min_donor_percent=" + std::to_string(percent) +
+            "\n#shared_donor_count=" + std::to_string(donors) + '\n';
+        write_mask(shared->path, chromosome, shared_sites, metadata + median_metadata);
+        std::cerr << "Retained " << shared_sites.size() << " shared CpGs on " << chromosome
+                  << " with depth >= " << shared->min_depth << " in at least "
+                  << min_shared_donors << "/" << donors << " donors (cutoff " << percent
+                  << "%) with " << workers << " selector thread(s).\n";
+    }
+    if (presence_output) {
+        const auto metadata = "#min_sample_percent=" + std::to_string(segmentation_min_sample_percent) +
+            "\n#donor_count=" + std::to_string(donors) + '\n' + median_metadata;
+        write_mask(*presence_output, chromosome, presence_sites, metadata);
+        std::cerr << "Recorded " << presence_sites.size() << " CpGs on " << chromosome
+                  << " with positive combined depth in at least " << min_present_donors << "/"
+                  << donors << " donors (cutoff " << segmentation_min_sample_percent
+                  << "%) with " << workers << " selector thread(s).\n";
+    }
 }
 
 template <typename Keep>
@@ -472,6 +553,10 @@ void run(int argc, char** argv) {
         throw std::runtime_error("Expected select or filter.");
     }
     const std::string mode = argv[1];
+    if (mode == "--version" && argc == 2) {
+        std::cout << "methbat_cpg_mask 3\n";
+        return;
+    }
     std::unordered_map<std::string, std::string> arguments;
     for (int i = 2; i < argc; i += 2) {
         if (i + 1 == argc || !arguments.emplace(argv[i], argv[i + 1]).second) {
@@ -502,19 +587,52 @@ void run(int argc, char** argv) {
         throw std::runtime_error("Invalid chromosome name.");
     }
     if (mode == "select") {
-        const auto threshold = parse_unsigned<Depth>(option("--min-median-depth"));
+        const auto median_depth = optional("--min-median-depth");
         const auto list = option("--combined-list");
-        const auto output = option("--output");
+        const auto output = optional("--output");
         const auto bitmap = optional("--bitmap-output");
+        const auto shared_output = optional("--shared-output");
+        const auto presence_output = optional("--segmentation-presence-output");
+        const auto shared_depth = optional("--shared-min-depth");
+        const auto shared_percent = optional("--shared-min-donor-percent");
         const auto requested_threads = optional("--threads");
         const auto threads = requested_threads ? parse_unsigned<std::size_t>(*requested_threads) : 1;
-        if (!arguments.empty() || threshold == 0 || threads == 0) {
-            throw std::runtime_error("Select requires a positive median depth, positive thread count and known options.");
+        if (!arguments.empty() || threads == 0) {
+            throw std::runtime_error("Select requires a positive thread count and known options.");
         }
-        if (bitmap && *bitmap == output) {
-            throw std::runtime_error("The text and bitmap mask outputs must be distinct.");
+        if (median_depth.has_value() != output.has_value() || (bitmap && !output)) {
+            throw std::runtime_error("Median selection requires both --min-median-depth and --output.");
         }
-        select(chromosome, threshold, list, output, bitmap, threads);
+        if (!shared_output && (shared_depth || shared_percent)) {
+            throw std::runtime_error("Shared selection settings require --shared-output.");
+        }
+        if (!output && !shared_output && !presence_output) {
+            throw std::runtime_error("Select requires --output, --shared-output, or --segmentation-presence-output.");
+        }
+        std::unordered_set<std::string> output_paths;
+        for (const auto& path : {output, bitmap, shared_output, presence_output}) {
+            if (path && !output_paths.insert(*path).second) {
+                throw std::runtime_error("Mask output paths must be distinct.");
+            }
+        }
+        std::optional<MedianMask> median;
+        if (median_depth) {
+            const auto depth = parse_unsigned<Depth>(*median_depth);
+            if (depth == 0) {
+                throw std::runtime_error("Median depth must be positive.");
+            }
+            median = MedianMask{*output, depth, bitmap};
+        }
+        std::optional<SharedMask> shared;
+        if (shared_output) {
+            const auto depth = parse_unsigned<Depth>(shared_depth.value_or("4"));
+            const auto percent = parse_unsigned<std::size_t>(shared_percent.value_or("95"));
+            if (depth == 0 || percent < 1 || percent > 100) {
+                throw std::runtime_error("Shared selection requires positive depth and a donor percentage from 1 to 100.");
+            }
+            shared = SharedMask{*shared_output, depth, percent};
+        }
+        select(chromosome, list, threads, median, shared, presence_output);
     } else if (mode == "filter") {
         const auto mask = optional("--mask");
         const auto bitmap = optional("--bitmap-mask");

@@ -40,6 +40,10 @@ workflow MethBat_jointseg {
         Int min_cpgs = 20
         # Optional median over all sample depths at a CpG. Missing BED rows count as zero.
         Int? min_cohort_median_depth
+        Boolean emit_shared_cpg_mask = false
+        Boolean emit_segmentation_presence_mask = emit_shared_cpg_mask
+        Int shared_cpg_min_depth = 4
+        Int shared_cpg_min_donor_percent = 95
         Float target_confidence = 0.99
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
@@ -47,6 +51,13 @@ workflow MethBat_jointseg {
         Int profile_parallelism = 4
 
         RuntimeAttr? runtime_attr_override
+    }
+
+    parameter_meta {
+        emit_shared_cpg_mask: "Write the shared CpG BED for the separate profile workflow. Requires a Prepare QTL MethBat image with shared mask support. When a median-depth cutoff is set, the shared mask also meets that cutoff."
+        emit_segmentation_presence_mask: "Write a BED of combined CpGs that pass the MethBat v0.17 sample presence filter. Defaults to the value of emit_shared_cpg_mask. Requires an updated Prepare QTL MethBat image."
+        shared_cpg_min_depth: "Minimum reads at a CpG for a donor to count toward the shared mask. Use the same depth for the profile workflow."
+        shared_cpg_min_donor_percent: "Minimum percentage of all donors that must meet the read cutoff at a CpG to include it in the shared mask."
     }
 
     # CpG dinucleotides per primary contig in GCA_000001405.15_GRCh38_no_alt_analysis_set.
@@ -98,6 +109,10 @@ workflow MethBat_jointseg {
             gcs_billing_project = gcs_billing_project,
             min_cpgs = min_cpgs,
             min_cohort_median_depth = min_cohort_median_depth,
+            emit_shared_cpg_mask = emit_shared_cpg_mask,
+            emit_segmentation_presence_mask = emit_segmentation_presence_mask,
+            shared_cpg_min_depth = shared_cpg_min_depth,
+            shared_cpg_min_donor_percent = shared_cpg_min_donor_percent,
             target_confidence = target_confidence,
             condense_bed_labels = condense_bed_labels,
             enable_nodata_segments = enable_nodata_segments,
@@ -112,6 +127,8 @@ workflow MethBat_jointseg {
         File asm_bedgraph = MethBat_joint_segmentation.asm_bedgraph
         File jointseg_log = MethBat_joint_segmentation.jointseg_log
         File? cohort_cpg_mask = MethBat_joint_segmentation.cohort_cpg_mask
+        File? shared_cpg_mask = MethBat_joint_segmentation.shared_cpg_mask
+        File? segmentation_presence_cpg_mask = MethBat_joint_segmentation.segmentation_presence_cpg_mask
         File? profile_bed = MethBat_joint_segmentation.profile_bed
         File? asm_profile_bed = MethBat_joint_segmentation.asm_profile_bed
         File? profile_table = MethBat_joint_segmentation.profile_table
@@ -139,6 +156,10 @@ task MethBat_joint_segmentation {
         String? gcs_billing_project
         Int min_cpgs = 20
         Int? min_cohort_median_depth
+        Boolean emit_shared_cpg_mask = false
+        Boolean emit_segmentation_presence_mask = emit_shared_cpg_mask
+        Int shared_cpg_min_depth = 4
+        Int shared_cpg_min_donor_percent = 95
         Float target_confidence = 0.99
         Boolean condense_bed_labels
         Boolean enable_nodata_segments
@@ -210,18 +231,41 @@ except (AttributeError, OSError):
             exit 1
         fi
         median_depth="~{default="0" min_cohort_median_depth}"
+        emit_shared_mask="~{emit_shared_cpg_mask}"
+        emit_presence_mask="~{emit_segmentation_presence_mask}"
+        shared_depth="~{shared_cpg_min_depth}"
+        shared_donor_percent="~{shared_cpg_min_donor_percent}"
         methbat_bin=methbat
         if (( median_depth < 0 )); then
             log "ERROR min_cohort_median_depth must be positive when enabled"
             exit 1
-        elif (( median_depth > 0 )); then
+        fi
+        if (( median_depth > 0 )) || [[ "${emit_shared_mask}" == true || "${emit_presence_mask}" == true ]]; then
             methbat_bin=methbat-v0.17.0
             if ! command -v methbat_cpg_mask >/dev/null || ! command -v "${methbat_bin}" >/dev/null; then
-                log "ERROR set runtime_attr_override.docker to a Prepare QTL MethBat image with the median-depth filter and MethBat v0.17.0"
+                log "ERROR set runtime_attr_override.docker to a Prepare QTL MethBat image with the CpG mask selector and MethBat v0.17.0"
                 exit 1
             fi
             if [[ "$("${methbat_bin}" --version)" != "methbat 0.17.0"* ]]; then
-                log "ERROR the median-depth filter requires MethBat v0.17.0 for these BEDs"
+                log "ERROR joint segmentation requires MethBat v0.17.0 for these BEDs"
+                exit 1
+            fi
+        fi
+        minimum_selector_version=0
+        if [[ "${emit_shared_mask}" == true ]]; then
+            if (( shared_depth < 1 || shared_depth > 4294967295 || shared_donor_percent < 1 || shared_donor_percent > 100 )); then
+                log "ERROR shared_cpg_min_depth must be a positive read count and shared_cpg_min_donor_percent must be from 1 to 100"
+                exit 1
+            fi
+            minimum_selector_version=2
+        fi
+        if [[ "${emit_presence_mask}" == true ]]; then
+            minimum_selector_version=3
+        fi
+        if (( minimum_selector_version > 0 )); then
+            selector_version="$(methbat_cpg_mask --version 2>/dev/null)" || selector_version=
+            if [[ ! "${selector_version}" =~ ^methbat_cpg_mask\ ([0-9]+)$ ]] || (( BASH_REMATCH[1] < minimum_selector_version )); then
+                log "ERROR set runtime_attr_override.docker to a Prepare QTL MethBat image with CpG mask selector version ${minimum_selector_version} or later"
                 exit 1
             fi
         fi
@@ -533,14 +577,34 @@ FETCH
         rm -rf tmp_fetch
 
         skip_segmentation=false
-        if (( median_depth > 0 )); then
-            log "screening CpGs in ${chromo}: cohort median depth >= ${median_depth}, missing depths counted as zero"
-            filter_start=${SECONDS}
+        if (( median_depth > 0 )) || [[ "${emit_shared_mask}" == true || "${emit_presence_mask}" == true ]]; then
+            mask_start=${SECONDS}
             tally_workers=$((download_workers < 8 ? download_workers : 8))
             LC_ALL=C awk -F '\t' '$3 ~ /\.combined\.bed\.gz$/ { print $3 }' fetch_jobs.tsv > combined_slices.list
-            methbat_cpg_mask select --chromosome "${chromo}" --min-median-depth "${median_depth}" \
-                --combined-list combined_slices.list --output cohort_cpg_mask.bed \
-                --bitmap-output cohort_cpg_mask.bin --threads "${tally_workers}"
+            mask_args=()
+            if (( median_depth > 0 )); then
+                log "screening CpGs in ${chromo}: cohort median depth >= ${median_depth}, missing depths counted as zero"
+                mask_args+=(--min-median-depth "${median_depth}" --output cohort_cpg_mask.bed --bitmap-output cohort_cpg_mask.bin)
+            fi
+            if [[ "${emit_shared_mask}" == true ]]; then
+                log "selecting shared CpGs in ${chromo}: depth >= ${shared_depth} reads in at least ${shared_donor_percent}% of donors"
+                mask_args+=(--shared-output shared_cpg_mask.bed --shared-min-depth "${shared_depth}" --shared-min-donor-percent "${shared_donor_percent}")
+            fi
+            if [[ "${emit_presence_mask}" == true ]]; then
+                log "recording CpGs in ${chromo} that pass the MethBat joint-segment sample fraction cutoff of 0.9"
+                mask_args+=(--segmentation-presence-output segmentation_presence_cpg_mask.bed)
+            fi
+            methbat_cpg_mask select --chromosome "${chromo}" --combined-list combined_slices.list \
+                --threads "${tally_workers}" "${mask_args[@]}"
+            log "cohort_cpg_mask_selection_seconds=$((SECONDS - mask_start))"
+        fi
+        if [[ "${emit_shared_mask}" == true ]]; then
+            gzip -c shared_cpg_mask.bed > "output/${run_prefix}.shared_cpg_mask.bed.gz"
+        fi
+        if [[ "${emit_presence_mask}" == true ]]; then
+            gzip -c segmentation_presence_cpg_mask.bed > "output/${run_prefix}.segmentation_presence_cpg_mask.bed.gz"
+        fi
+        if (( median_depth > 0 )); then
             retained_cpgs=$(awk '!/^#/ && NF { ++n } END { print n + 0 }' cohort_cpg_mask.bed)
             gzip -c cohort_cpg_mask.bed > "output/${run_prefix}.cohort_cpg_mask.bed.gz"
             if (( retained_cpgs == 0 )); then
@@ -574,7 +638,7 @@ FILTER
                     exit 1
                 fi
             fi
-            log "retained_cpgs=${retained_cpgs} cohort_median_depth_filter_seconds=$((SECONDS - filter_start))"
+            log "retained_cpgs=${retained_cpgs} cohort_median_depth_filter_seconds=$((SECONDS - mask_start))"
         fi
 
         # ------------------------------------------------------------------
@@ -898,6 +962,8 @@ PYTHON_PROFILE
         File asm_bedgraph = "output/~{prefix}.asm.bedgraph"
         File jointseg_log = "output/~{prefix}.jointseg.log"
         File? cohort_cpg_mask = "output/~{prefix}.cohort_cpg_mask.bed.gz"
+        File? shared_cpg_mask = "output/~{prefix}.shared_cpg_mask.bed.gz"
+        File? segmentation_presence_cpg_mask = "output/~{prefix}.segmentation_presence_cpg_mask.bed.gz"
         File? profile_bed = "output/~{prefix}.profile.bed.gz"
         File? asm_profile_bed = "output/~{prefix}.asm_profile.bed.gz"
         File? profile_table = "output/~{prefix}.sample_profiles.tsv.gz"

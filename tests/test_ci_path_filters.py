@@ -76,6 +76,7 @@ class CiPathTests(unittest.TestCase):
                          'tests/methylation/test_methbat_chromosome_subsets.py',
                          'workflows/methylation/MethBat_profile_segments.wdl',
                          'tests/methylation/test_methbat_profile_segments.py',
+                         'tests/methylation/test_methbat_shared_cpg_profile.py',
                          'tests/methylation/test_methbat_cpg_mask.py',
                          'tests/methylation/test_methbat_filter_variability.R'):
                 self.assertEqual(self.heavy_jobs(path, event), set())

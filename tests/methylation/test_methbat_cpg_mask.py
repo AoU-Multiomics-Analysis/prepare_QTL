@@ -1,4 +1,4 @@
-"""Numeric checks for the cohort median-depth CpG mask."""
+"""Numeric checks for the MethBat cohort CpG masks."""
 
 import gzip
 import os
@@ -57,18 +57,28 @@ class CohortCpgMaskTest(unittest.TestCase):
             path.write_text(HEADER + "".join(entries), encoding="utf-8")
         return path, entries
 
-    def select(self, donors, threshold, *, check=True, threads=None, bitmap=None):
+    def select(self, donors, threshold=None, *, check=True, threads=None, bitmap=None,
+               shared=None, shared_depth=None, shared_percent=None, presence=None):
         listing = self.scratch / "combined inputs.txt"
         listing.write_text("".join(f"{path}\n" for path in donors), encoding="utf-8")
         command = [
             self.helper, "select", "--chromosome", CHROMOSOME,
-            "--min-median-depth", str(threshold), "--combined-list", str(listing),
-            "--output", str(self.mask),
+            "--combined-list", str(listing),
         ]
+        if threshold is not None:
+            command.extend(["--min-median-depth", str(threshold), "--output", str(self.mask)])
         if threads is not None:
             command.extend(["--threads", str(threads)])
         if bitmap is not None:
             command.extend(["--bitmap-output", str(bitmap)])
+        if shared is not None:
+            command.extend(["--shared-output", str(shared)])
+        if shared_depth is not None:
+            command.extend(["--shared-min-depth", str(shared_depth)])
+        if shared_percent is not None:
+            command.extend(["--shared-min-donor-percent", str(shared_percent)])
+        if presence is not None:
+            command.extend(["--segmentation-presence-output", str(presence)])
         return subprocess.run(command, check=check, text=True, capture_output=True)
 
     def filter(self, path, *, check=True, bitmap=None, text=True):
@@ -114,6 +124,90 @@ class CohortCpgMaskTest(unittest.TestCase):
         self.select([calls, empty], 5)
         self.assert_sites([20])
         self.assertEqual(self.filter(empty).stdout, HEADER)
+
+    def test_shared_counts_round_up_and_respect_optional_median_depth(self):
+        donors = []
+        shared = self.scratch / "shared mask.bed"
+        for donor in range(21):
+            sites = [(10, 8)] if donor < 20 else []
+            if donor < 19:
+                sites.append((20, 7))
+            sites.append((30, 4))
+            path, _ = self.bed(f"donor {donor}", sites, compressed=donor % 2 == 0)
+            donors.append(path)
+        metadata = [
+            f"#chromosome={CHROMOSOME}",
+            "#shared_min_depth=4",
+            "#shared_min_donor_percent=95",
+            "#shared_donor_count=21",
+        ]
+        header = "#chrom\tstart\tend"
+        def site(pos):
+            return f"{CHROMOSOME}\t{pos}\t{pos + 1}"
+
+        self.select(donors, shared=shared, threads=3)
+        self.assertFalse(self.mask.exists())
+        self.assertEqual(shared.read_text().splitlines(), [*metadata, header, site(10), site(30)])
+
+        self.select(donors, 5, shared=shared, threads=2)
+        self.assert_sites([10, 20])
+        self.assertEqual(shared.read_text().splitlines(), [
+            *metadata, "#cohort_min_median_depth=5", header, site(10),
+        ])
+
+        self.select(donors, shared=shared, shared_depth=5, shared_percent=90)
+        self.assertEqual(
+            [line for line in shared.read_text().splitlines() if not line.startswith("#")],
+            [site(10), site(20)],
+        )
+        self.assertNotEqual(self.select(donors, shared=shared, shared_percent=101, check=False).returncode, 0)
+
+    def test_segmentation_presence_uses_cohort_size_and_optional_median_mask(self):
+        presence = self.scratch / "segmentation presence.bed"
+        shared = self.scratch / "shared mask.bed"
+        donors = []
+        for donor in range(11):
+            sites = []
+            if donor < 10:
+                sites.append((10, 5))
+            if donor < 9:
+                sites.append((20, 8))
+            sites.extend([(30, 1), (40, 8), (50, 8 if donor < 9 else 0)])
+            path, _ = self.bed(f"donor {donor}", sites, compressed=donor % 2 == 0)
+            donors.append(path)
+        metadata = [
+            f"#chromosome={CHROMOSOME}", "#min_sample_percent=90", "#donor_count=11",
+        ]
+        header = "#chrom\tstart\tend"
+        def site(pos):
+            return f"{CHROMOSOME}\t{pos}\t{pos + 1}"
+
+        self.select(donors, presence=presence, threads=3)
+        self.assertEqual(presence.read_text().splitlines(), [
+            *metadata, header, site(10), site(30), site(40),
+        ])
+        self.assertFalse(self.mask.exists())
+        self.assertFalse(shared.exists())
+
+        self.select(donors, 5, presence=presence, shared=shared, threads=2)
+        self.assert_sites([10, 20, 40, 50])
+        self.assertEqual(presence.read_text().splitlines(), [
+            *metadata, "#cohort_min_median_depth=5", header, site(10), site(40),
+        ])
+        self.assertEqual(
+            [line for line in shared.read_text().splitlines() if not line.startswith("#")],
+            [site(40)],
+        )
+        self.assertNotEqual(
+            self.select(donors, shared=presence, presence=presence, check=False).returncode,
+            0,
+        )
+
+        empty, _ = self.bed("header only", [], compressed=True)
+        self.select([*donors, empty], presence=presence)
+        self.assertEqual(presence.read_text().splitlines(), [
+            *metadata[:2], "#donor_count=12", header, site(30), site(40),
+        ])
 
     def test_one_coordinate_mask_filters_combined_and_both_haplotypes(self):
         donor_a, _ = self.bed("mask donor A", [(10, 9), (20, 2), (30, 10)])

@@ -35,6 +35,10 @@ workflow MethBat_jointseg_genomewide {
         String? gcs_billing_project
         Int min_cpgs = 20
         Int? min_cohort_median_depth
+        Boolean emit_shared_cpg_mask = false
+        Boolean emit_segmentation_presence_mask = emit_shared_cpg_mask
+        Int shared_cpg_min_depth = 4
+        Int shared_cpg_min_donor_percent = 95
         Float target_confidence = 0.99
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
@@ -44,6 +48,13 @@ workflow MethBat_jointseg_genomewide {
         Int profile_parallelism = 4
         # Restrict ASM bedGraph and sample ASM BED outputs to autosomes.
         Boolean autosomal_asm_only = false
+    }
+
+    parameter_meta {
+        emit_shared_cpg_mask: "Write one shared CpG BED per chromosome for the separate profile workflow. Requires a Prepare QTL MethBat image with shared mask support. When a median-depth cutoff is set, the shared masks also meet that cutoff."
+        emit_segmentation_presence_mask: "Write a BED per chromosome of combined CpGs that pass the MethBat v0.17 sample presence filter. Defaults to the value of emit_shared_cpg_mask. Requires an updated Prepare QTL MethBat image."
+        shared_cpg_min_depth: "Minimum reads at a CpG for a donor to count toward the shared masks. Use the same depth for the profile workflow."
+        shared_cpg_min_donor_percent: "Minimum percentage of all donors that must meet the read cutoff at a CpG to include it in the shared masks."
     }
 
     scatter (chromosome in chromosomes) {
@@ -62,6 +73,10 @@ workflow MethBat_jointseg_genomewide {
                 gcs_billing_project = gcs_billing_project,
                 min_cpgs = min_cpgs,
                 min_cohort_median_depth = min_cohort_median_depth,
+                emit_shared_cpg_mask = emit_shared_cpg_mask,
+                emit_segmentation_presence_mask = emit_segmentation_presence_mask,
+                shared_cpg_min_depth = shared_cpg_min_depth,
+                shared_cpg_min_donor_percent = shared_cpg_min_donor_percent,
                 target_confidence = target_confidence,
                 condense_bed_labels = condense_bed_labels,
                 enable_nodata_segments = enable_nodata_segments,
@@ -117,6 +132,8 @@ workflow MethBat_jointseg_genomewide {
 
         Array[File] jointseg_logs = segment_chromosome.jointseg_log
         Array[File] cohort_cpg_masks = select_all(segment_chromosome.cohort_cpg_mask)
+        Array[File] shared_cpg_masks = select_all(segment_chromosome.shared_cpg_mask)
+        Array[File] segmentation_presence_cpg_masks = select_all(segment_chromosome.segmentation_presence_cpg_mask)
         Array[File] chromosome_profile_beds = select_all(segment_chromosome.profile_bed)
         Array[File] chromosome_asm_profile_beds = select_all(selected_asm_profile_bed)
         Array[File] chromosome_profile_tables = select_all(segment_chromosome.profile_table)
