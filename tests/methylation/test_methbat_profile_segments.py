@@ -184,7 +184,7 @@ Path(options["--retained-bed"]).touch()
                       inputs | {"chromosome_count": 3},
                       want_error="expected one variability statistics file per chromosome")
 
-    def prepare_inputs(self):
+    def prepare_inputs(self, **options):
         path = self.root / "merged bedGraph.gz"
         with gzip.open(path, "wt") as out:
             out.write("#chrom\tstart\tend\tscore\n"
@@ -197,6 +197,7 @@ Path(options["--retained-bed"]).touch()
         self.run_task("PrepareProfileInputs", prepared, {
             "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(path),
             "chromosomes": [], "samples_per_batch": 1, "docker_image": "unused",
+            **options,
         })
         self.assertEqual((prepared / "chromosomes.list").read_text().splitlines(), ["chr21"])
         self.assertEqual((prepared / "donor-count.txt").read_text().strip(), "2")
@@ -251,8 +252,7 @@ Path(options["--retained-bed"]).touch()
         with gzip.open(merged / "all chromosomes.region_summary.tsv.gz", "rt") as f:
             self.assertEqual(list(csv.DictReader(f, delimiter="\t")), summary)
 
-    def test_weighted_profiles_with_shared_haplotype_sites_and_coverage(self):
-        regions, batches = self.prepare_inputs()
+    def install_profile_kernel(self):
         kernel = self.bin / "methbat_weighted_profile"
         installed = shutil.which(kernel.name)
         if installed:
@@ -263,6 +263,10 @@ Path(options["--retained-bed"]).touch()
                 str(ROOT / "tools/methbat/methbat_weighted_profile.cpp"),
                 "-lz", "-o", str(kernel),
             ], check=True)
+
+    def test_weighted_profiles_with_shared_haplotype_sites_and_coverage(self):
+        regions, batches = self.prepare_inputs()
+        self.install_profile_kernel()
         (self.bin / "tabix").write_text("""#!/usr/bin/env python3
 import sys
 _, flag, uri, chrom = sys.argv
@@ -355,6 +359,119 @@ if uri.startswith("gs://pileups/covered."):
         self.assertAlmostEqual(float(first["combined_weighted_pp"]), 100 * 5 / 6)
         self.assertAlmostEqual(float(first["hap1_weighted_pp"]), 100 * 5 / 6)
         self.assertAlmostEqual(float(first["hap2_weighted_pp"]), 10)
+
+    def test_shared_cpg_profile_applies_gate_and_equal_weights_through_gather(self):
+        mask = self.root / "shared CpGs.bed"
+        mask.write_text("#chromosome=chr21\n#shared_min_depth=4\n#shared_donor_count=2\n"
+                        + "".join(f"chr21\t{pos}\t{pos + 1}\n"
+                                  for pos in (*range(10, 15), *range(20, 25))))
+        regions, batches = self.prepare_inputs(
+            shared_cpg_masks=[self.cloud(mask)], use_weighted_profile=True,
+        )
+        prepared = self.root / "prepared"
+        counts, = prepared.glob("shared-counts-*.tsv")
+        self.assertEqual(counts.read_text().splitlines(), [
+            "region_id\tn_shared_cpgs", "chr21:10-20\t5", "chr21:20-30\t5", "chr21:30-40\t0",
+        ])
+        mask, = prepared.glob("shared-mask-*.bed.gz")
+        self.install_profile_kernel()
+        (self.bin / "tabix").write_text("""#!/usr/bin/env python3
+import sys
+_, flag, uri, chrom = sys.argv
+assert flag == "-h" and chrom == "chr21"
+print("#chrom\\tbegin\\tend\\tmod_score\\ttype\\tcov\\test_mod_count\\test_unmod_count\\tdiscretized_mod_score")
+kind = uri.split(".")[-3]
+if "covered" in uri:
+    rows = {"combined": [(10, 4, 0), (11, 0, 20), (12, 4, 0), (13, 4, 0),
+                         (14, 3, 0), (19, 0, 90), (20, 4, 0), (21, 4, 0), (22, 4, 0)],
+            "hap1": [(25, 4, 0)], "hap2": [(25, 0, 4)]}[kind]
+else:
+    rows = {"combined": [(10, 4, 0), (11, 0, 20), (12, 4, 0), (13, 0, 20), (14, 0, 20)],
+            "hap1": [], "hap2": []}[kind]
+for pos, methylated, unmethylated in rows:
+    print(chrom, pos, pos + 1, 0, kind, methylated + unmethylated,
+          methylated, unmethylated, 0, sep="\\t")
+""")
+        batch_inputs = {
+            "regions": regions, "shared_cpg_mask": self.cloud(mask), "shared_cpg_counts": self.cloud(counts),
+            "allow_full_file_fallback": False, "threads": 2, "mem_gb": 16, "disk_gb": 50,
+            "preemptible_tries": 0, "docker_image": "unused", "use_weighted_profile": True,
+        }
+        profiles = []
+        for index, batch in enumerate(batches):
+            out = self.root / f"shared batch {index}"
+            self.run_task("ProfileSegmentBatch", out, {**batch_inputs, "sample_batch": batch})
+            profiles.append(self.cloud(out / "profile_batch.tsv.gz"))
+        equal_betas = [(3 * 5 / 6 + 1 / 22) / 4, (2 * 5 / 6 + 3 / 22) / 5]
+        with gzip.open(self.localized[profiles[0]], "rt") as handle:
+            first, second, empty = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual(first["n_combined_cpgs"], "4")
+        self.assertEqual(first["n_shared_cpgs"], "5")
+        self.assertAlmostEqual(float(first["combined_equal_raw_pp"]), 75)
+        self.assertAlmostEqual(float(first["combined_equal_pp"]), equal_betas[0] * 100)
+        self.assertEqual(second["n_combined_cpgs"], "3")
+        self.assertEqual(second["combined_equal_pp"], "NA")
+        self.assertEqual(second["combined_weighted_pp"], "NA")
+        self.assertAlmostEqual(float(second["asm_abs_delta_pp"]), 100 * 4 / 6)
+        self.assertEqual(empty["n_shared_cpgs"], "0")
+        self.assertEqual(empty["combined_equal_pp"], "NA")
+
+        out = self.root / "shared stricter"
+        self.run_task("ProfileSegmentBatch", out, {
+            **batch_inputs, "sample_batch": batches[0], "min_shared_cpg_coverage_percent": 81,
+        })
+        with gzip.open(out / "profile_batch.tsv.gz", "rt") as handle:
+            self.assertEqual(next(csv.DictReader(handle, delimiter="\t"))["combined_equal_pp"], "NA")
+        self.run_task("ProfileSegmentBatch", self.root / "unlocalized shared counts", {
+            **batch_inputs, "sample_batch": batches[0], "shared_cpg_counts": "gs://missing/counts.tsv",
+        }, want_error="localization error")
+        self.run_task("ProfileSegmentBatch", self.root / "unlocalized shared mask", {
+            **batch_inputs, "sample_batch": batches[0], "shared_cpg_mask": "gs://missing/mask.bed.gz",
+        }, want_error="localization error")
+
+        out = self.root / "gather shared"
+        self.run_task("GatherSegmentProfiles", out, {
+            "regions": regions, "sample_batches": batches, "profiles": profiles, "prefix": "shared",
+            "disk_gb": 50, "preemptible_tries": 0, "docker_image": "unused", "use_weighted_profile": True,
+            "shared_cpg_counts": self.cloud(counts), "filter_variable_regions": True,
+        })
+        with gzip.open(out / "shared.profile.bed.gz", "rt") as handle:
+            _, kept, below, empty = list(csv.reader(handle, delimiter="\t"))
+        for actual, expected in zip(kept[4:], equal_betas):
+            self.assertAlmostEqual(float(actual), expected)
+        self.assertEqual(below[4:], ["NA", "NA"])
+        self.assertEqual(empty[4:], ["NA", "NA"])
+        with gzip.open(out / "shared.region_summary.tsv.gz", "rt") as handle:
+            first, second, _ = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual(first["n_shared_cpgs"], "5")
+        self.assertEqual(second["n_combined_na"], "2")
+        with (out / "shared.variability_moments.tsv").open() as handle:
+            first, second, _ = list(csv.DictReader(handle, delimiter="\t"))
+        self.assertEqual(first["retained_cpgs"], "5")
+        self.assertAlmostEqual(float(first["transformed_mean"]),
+                               sum(abs(log(beta / (1 - beta))) for beta in equal_betas) / 2)
+        self.assertEqual(second["n_observed"], "0")
+
+    def test_shared_mask_checks_cohort_size_and_depth(self):
+        regions = self.root / "fitted.bedgraph"
+        regions.write_text("chr21\t10\t20\t0.5\n")
+        manifest = self.root / "manifest.tsv"
+        manifest.write_text("donor\tgs://pileups/covered\n")
+        mask = self.root / "chr21.bed"
+        mask.write_text("#chromosome=chr21\n#shared_min_depth=6\n#shared_donor_count=2\nchr21\t10\t11\n")
+        inputs = {
+            "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(regions),
+            "chromosomes": [], "samples_per_batch": 1, "docker_image": "unused",
+            "shared_cpg_masks": [self.cloud(mask)],
+        }
+        self.run_task("PrepareProfileInputs", self.root / "no image", inputs,
+                      want_error="requires weighted_profile_image")
+        inputs["use_weighted_profile"] = True
+        self.run_task("PrepareProfileInputs", self.root / "different depth", inputs,
+                      want_error="shared_min_depth is 6, expected 4")
+        self.run_task("PrepareProfileInputs", self.root / "different cohort", {
+            **inputs, "min_combined_depth": 6,
+        }, want_error="shared_donor_count is 2, expected 1")
 
     def test_requested_chromosome_order_matches_glob_order(self):
         bedgraph = self.root / "segments.bedgraph"

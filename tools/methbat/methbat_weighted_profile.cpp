@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -217,6 +218,43 @@ private:
     bool valid_ = false;
 };
 
+class SharedCpgCounts {
+public:
+    explicit SharedCpgCounts(const std::string& path) : source_(path) {
+        if (!source_.next(line_) || line_ != "region_id\tn_shared_cpgs") {
+            throw std::runtime_error(source_.location() + ": Expected region_id and n_shared_cpgs columns.");
+        }
+    }
+
+    Count read(std::string_view region, Count region_length) {
+        if (!source_.next(line_)) {
+            throw std::runtime_error(source_.location() + ": Shared CpG file is missing a count for region "
+                                     + std::string(region) + ".");
+        }
+        const std::string_view row(line_);
+        const auto separator = row.find('\t');
+        if (separator == std::string_view::npos || row.substr(0, separator) != region) {
+            throw std::runtime_error(source_.location() + ": Shared CpG file expected region "
+                                     + std::string(region) + ".");
+        }
+        const auto count = unsigned_integer(row.substr(separator + 1));
+        if (count > region_length) {
+            throw std::runtime_error(source_.location() + ": The shared CpG count exceeds the region length.");
+        }
+        return count;
+    }
+
+    void check_end() {
+        if (source_.next(line_)) {
+            throw std::runtime_error(source_.location() + ": Shared CpG file has extra rows.");
+        }
+    }
+
+private:
+    LineReader source_;
+    std::string line_;
+};
+
 struct Counts {
     Count methylated = 0;
     Count unmethylated = 0;
@@ -329,6 +367,8 @@ struct Options {
     Count combined_depth;
     Count haplotype_depth;
     Count min_cpgs;
+    std::optional<std::string> shared_cpg_counts;
+    Count coverage_percent;
 };
 
 Options parse_options(int argc, char** argv) {
@@ -338,26 +378,46 @@ Options parse_options(int argc, char** argv) {
             throw std::runtime_error("Expected a value for each distinct option.");
         }
     }
-    const auto option = [&](const char* name) -> std::string {
+    const auto optional = [&](const char* name) -> std::optional<std::string> {
         const auto found = arguments.find(name);
         if (found == arguments.end()) {
-            throw std::runtime_error("Missing required option " + std::string(name) + ".");
+            return std::nullopt;
         }
         auto value = std::move(found->second);
         arguments.erase(found);
         return value;
     };
+    const auto option = [&](const char* name) -> std::string {
+        auto value = optional(name);
+        if (!value) {
+            throw std::runtime_error("Missing required option " + std::string(name) + ".");
+        }
+        return std::move(*value);
+    };
+    auto shared_cpg_counts = optional("--shared-cpg-counts");
+    const auto coverage_percent = optional("--min-covered-cpg-percent");
+    if (coverage_percent && !shared_cpg_counts) {
+        throw std::runtime_error("--min-covered-cpg-percent requires --shared-cpg-counts.");
+    }
+    if (shared_cpg_counts && shared_cpg_counts->compare(0, 5, "gs://") == 0) {
+        throw std::runtime_error("Localization error: cannot read " + *shared_cpg_counts + ".");
+    }
     const Options options = {
         option("--regions"), option("--combined"), option("--hap1"), option("--hap2"),
         unsigned_integer(option("--min-combined-depth")),
         unsigned_integer(option("--min-haplotype-depth")),
         unsigned_integer(option("--min-cpgs")),
+        std::move(shared_cpg_counts),
+        coverage_percent ? unsigned_integer(*coverage_percent) : 80,
     };
     if (!arguments.empty()) {
         throw std::runtime_error("Unknown option " + arguments.begin()->first + ".");
     }
     if (options.combined_depth == 0 || options.haplotype_depth == 0 || options.min_cpgs == 0) {
         throw std::runtime_error("Minimum depths and CpG count must be positive.");
+    }
+    if (options.coverage_percent < 1 || options.coverage_percent > 100) {
+        throw std::runtime_error("Minimum covered CpG percent must be between 1 and 100.");
     }
     return options;
 }
@@ -381,6 +441,10 @@ void run(const Options& options) {
     BedReader combined(options.combined);
     BedReader hap1(options.hap1);
     BedReader hap2(options.hap2);
+    std::optional<SharedCpgCounts> shared_counts;
+    if (options.shared_cpg_counts) {
+        shared_counts.emplace(*options.shared_cpg_counts);
+    }
     std::string line;
     std::vector<std::string_view> fields;
     if (!regions.next(line)) {
@@ -398,7 +462,11 @@ void run(const Options& options) {
               << "hap1_weighted_raw_pp\thap1_weighted_pp\thap2_weighted_raw_pp\thap2_weighted_pp\t"
               << "asm_delta_pp\tasm_abs_delta_pp\tn_asm_cpgs\t"
               << "hap1_methylated_reads\thap1_unmethylated_reads\thap2_methylated_reads\thap2_unmethylated_reads\t"
-              << "asm_fishers_pvalue\n";
+              << "asm_fishers_pvalue";
+    if (shared_counts) {
+        std::cout << "\tcombined_equal_raw_pp\tcombined_equal_pp\tn_shared_cpgs";
+    }
+    std::cout << '\n';
     std::string chromosome;
     Count previous_end = 0;
     std::vector<Count> depths;
@@ -423,6 +491,9 @@ void run(const Options& options) {
         Counts total;
         Counts first;
         Counts second;
+        const Count shared_cpgs = shared_counts ? shared_counts->read(id, end - start) : 0;
+        long double sum_beta = 0;
+        long double sum_smoothed_beta = 0;
         depths.clear();
         combined.advance_to(start);
         while (combined.before(end)) {
@@ -430,8 +501,16 @@ void run(const Options& options) {
             if (site.depth() >= options.combined_depth) {
                 total.observe(site);
                 depths.push_back(site.depth());
+                if (shared_counts) {
+                    const auto depth = static_cast<long double>(site.depth());
+                    sum_beta += site.methylated / depth;
+                    sum_smoothed_beta += (site.methylated + 1.0L) / (depth + 2);
+                }
             }
             combined.advance();
+        }
+        if (shared_counts && total.cpgs > shared_cpgs) {
+            throw std::runtime_error(regions.location() + ": The qualifying CpG count exceeds the shared CpG count.");
         }
 
         hap1.advance_to(start);
@@ -453,7 +532,11 @@ void run(const Options& options) {
             }
         }
 
-        const bool combined_supported = total.cpgs >= options.min_cpgs;
+        // Compute ceil(shared_cpgs * coverage_percent / 100) without overflow.
+        const Count required_cpgs = shared_cpgs / 100 * options.coverage_percent
+            + (shared_cpgs % 100 * options.coverage_percent + 99) / 100;
+        const bool combined_supported = total.cpgs >= options.min_cpgs &&
+            (!shared_counts || (shared_cpgs > 0 && total.cpgs >= required_cpgs));
         const bool asm_supported = first.cpgs >= options.min_cpgs;
         std::cout << id;
         print_estimates(total, combined_supported);
@@ -467,16 +550,28 @@ void run(const Options& options) {
         std::cout << '\t' << first.cpgs << '\t' << first.methylated << '\t' << first.unmethylated
                   << '\t' << second.methylated << '\t' << second.unmethylated;
         print_value(asm_supported ? fisher_two_sided(first, second) : 0, asm_supported);
+        if (shared_counts) {
+            print_value(combined_supported ? 100 * sum_beta / total.cpgs : 0, combined_supported);
+            print_value(combined_supported ? 100 * sum_smoothed_beta / total.cpgs : 0, combined_supported);
+            std::cout << '\t' << shared_cpgs;
+        }
         std::cout << '\n';
     }
     if (chromosome.empty()) {
         throw std::runtime_error("Region file has no fitted intervals.");
+    }
+    if (shared_counts) {
+        shared_counts->check_end();
     }
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+        std::cout << "methbat_weighted_profile 2\n";
+        return 0;
+    }
     try {
         std::ios::sync_with_stdio(false);
         run(parse_options(argc, argv));

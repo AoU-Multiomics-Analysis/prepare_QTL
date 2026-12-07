@@ -72,7 +72,7 @@ and never depends on parallel task boundaries. The threshold is evaluated separa
 
 This chromosome-specific reduction also avoids the `data.table` limit of 2,147,483,647 rows that can be reached when all sample/site calls across the genome are combined into one long table. Each chromosome task localizes one call file per shard plus one consolidated cohort sample-QC table; the original shard sample-QC files are localized only once to build that consolidated table.
 
-## Read-weighted profiles for MethBat segments
+## Donor profiles for MethBat segments
 
 Use [`MethBat_profile_segments`](../workflows/methylation/MethBat_profile_segments.wdl) to quantify fitted segments from a completed joint segmentation. Supply its combined methylation bedGraph and the sample manifest used for joint segmentation. The workflow uses tabix to fetch the selected chromosome from each donor's combined, hap1, and hap2 BEDs. It uses the same segment coordinates for combined methylation and ASM.
 
@@ -92,9 +92,25 @@ For each CpG, the workflow takes the median combined read depth across the sampl
 
 Pass the BEDs for the selected chromosomes to `MethBat_profile_segments.cohort_cpg_masks`. For independent chromosome jobs, collect the `cohort_cpg_mask` files into an array. The profiler drops CpGs outside the mask from the combined, hap1, and hap2 tracks before it estimates methylation or ASM.
 
+### Record the CpGs that pass the segmentation presence filter
+
+Set `emit_segmentation_presence_mask = true` to record the combined CpGs that pass the MethBat v0.17 sample presence filter. This input takes the value of `emit_shared_cpg_mask` by default. Use an updated Prepare QTL MethBat image.
+
+The filter requires at least one combined read in at least 90% of donors in the manifest. If you set a cohort median-depth cutoff, the presence BED contains only sites that also pass that cutoff. The WDL returns the compressed BED as `segmentation_presence_cpg_mask` for one chromosome or as `segmentation_presence_cpg_masks` for a genome-wide run. Each BED records the cutoff and donor count in its header. It records the eligible CpGs before MethBat fits segment boundaries.
+
+### Profile combined methylation with equal CpG weights
+
+Set `emit_shared_cpg_mask = true` in joint segmentation and use a MethBat image with shared CpG support. By default, the shared mask retains CpGs with at least 4 reads in at least 95% of donors. If `min_cohort_median_depth` is set, each site must also meet that cutoff. The site list uses the entire sample manifest.
+
+Pass the resulting `shared_cpg_masks` to the profile workflow. For separate chromosome jobs, collect the corresponding `shared_cpg_mask` BED files. Use the same sample manifest in both workflows. Set `weighted_profile_image` to an image with shared CpG support. The default profile depth is 4 reads per CpG. If you change `shared_cpg_min_depth` in joint segmentation, set `min_combined_depth` to the same value in profiling.
+
+For each donor and region, the workflow requires coverage at `min_shared_cpg_coverage_percent` of the region's shared CpGs or more. The default is 80%. A donor must cover at least 4 out of 5 shared CpGs at this default. The workflow reports `NA` when the donor falls below the cutoff or the region has no shared CpGs. The `min_profile_cpgs` cutoff still applies.
+
+The profile and region summary use the arithmetic mean of `(M + 1) / (D + 2)` across covered shared CpGs. The batch table also reports the raw equal-weight mean, the count of covered shared CpGs and the total number of shared CpGs in the region. The shared mask applies to combined methylation. ASM retains the read-weighted estimator and uses `cohort_cpg_masks` on the haplotype tracks if supplied.
+
 ### Filter regions by donor variability
 
-Set `filter_variable_regions` to `true` and supply `cohort_cpg_masks`. Use a published MethBat image with scrapper 1.8.0 as `weighted_profile_image`. The filter uses the pseudocount-smoothed combined methylation estimates from the read-weighted profile. It requires more than five retained CpGs per kb and at least two donor values.
+Set `filter_variable_regions` to `true` and supply CpG masks. Use a published MethBat image with scrapper 1.8.0 as `weighted_profile_image`. The filter uses the pseudocount-smoothed combined methylation estimates from the selected profile mode. It requires more than five retained CpGs per kb and at least two donor values.
 
 The workflow fits one `scrapper::fitVarianceTrend()` LOWESS curve across the selected chromosomes. It fits the variance of the folded-logit methylation estimates against their mean. The region score is the observed variance divided by the mean. The workflow divides the fitted variance by the mean to put the trend on the same scale as the score.
 
