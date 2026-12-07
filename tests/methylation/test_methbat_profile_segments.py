@@ -92,7 +92,7 @@ class SegmentProfileTest(unittest.TestCase):
 
     def make_tools(self):
         programs = {
-            "methbat_filter_variability.R": "pass\n",
+            "methbat_filter_variability.R": "import sys\nassert sys.argv[1:] == ['--check-runtime']\n",
             "tabix": r"""
 import os, sys
 from pathlib import Path
@@ -154,9 +154,11 @@ import sys
 args = sys.argv[1:]
 assert args[:2] == ["--vanilla", "/opt/conda/bin/methbat_filter_variability.R"], args
 options = dict(zip(args[2::2], args[3::2]))
+assert options["--donor-count"] == "3200", options
+assert options["--min-donor-call-percent"] in ("95", "90"), options
 paths = Path(options["--stats-list"]).read_text().splitlines()
 assert [Path(path).read_text().strip() for path in paths] == ["chr21", "chr22"]
-Path(options["--output"]).touch()
+Path(options["--output"]).write_text(options["--min-donor-call-percent"])
 Path(options["--retained-bed"]).touch()
 """)
         runner.chmod(0o700)
@@ -166,13 +168,18 @@ Path(options["--retained-bed"]).touch()
         inputs = {
             "chromosome_moments": [self.cloud(path) for path in stats],
             "chromosome_count": 2,
+            "donor_count": 3200,
             "docker_image": "unused",
             "preemptible_tries": 0,
         }
         output = self.root / "fitted"
         self.run_task("FitMethBatVariability", output, inputs)
-        self.assertTrue((output / "variability.tsv.gz").is_file())
+        self.assertEqual((output / "variability.tsv.gz").read_text(), "95")
         self.assertTrue((output / "variable_regions.bed.gz").is_file())
+        custom = self.root / "custom call rate"
+        self.run_task("FitMethBatVariability", custom,
+                      inputs | {"min_variability_donor_call_percent": 90})
+        self.assertEqual((custom / "variability.tsv.gz").read_text(), "90")
         self.run_task("FitMethBatVariability", self.root / "incomplete",
                       inputs | {"chromosome_count": 3},
                       want_error="expected one variability statistics file per chromosome")
@@ -192,6 +199,7 @@ Path(options["--retained-bed"]).touch()
             "chromosomes": [], "samples_per_batch": 1, "docker_image": "unused",
         })
         self.assertEqual((prepared / "chromosomes.list").read_text().splitlines(), ["chr21"])
+        self.assertEqual((prepared / "donor-count.txt").read_text().strip(), "2")
         region_file, = prepared.glob("regions-*.tsv")
         regions = self.cloud(region_file)
         batches = [self.cloud(path) for path in sorted(prepared.glob("samples-*.tsv"))]
@@ -398,12 +406,17 @@ if uri.startswith("gs://pileups/covered."):
         self.run_task("PrepareProfileInputs", self.root / "legacy mode with variability", {
             **base, "cohort_cpg_masks": [self.cloud(empty), self.cloud(mask)], "filter_variable_regions": True,
         }, want_error="requires weighted_profile_image")
-        if not shutil.which("methbat_filter_variability.R"):
-            (self.bin / "methbat_filter_variability.R").unlink()
-            self.run_task("PrepareProfileInputs", self.root / "old weighted image", {
-                **base, "cohort_cpg_masks": [self.cloud(empty), self.cloud(mask)],
-                "use_weighted_profile": True, "filter_variable_regions": True,
-            }, want_error="weighted_profile_image must include methbat_filter_variability.R")
+        self.run_task("PrepareProfileInputs", self.root / "invalid donor call rate", {
+            **base, "cohort_cpg_masks": [self.cloud(empty), self.cloud(mask)],
+            "use_weighted_profile": True, "filter_variable_regions": True,
+            "min_variability_donor_call_percent": 101,
+        }, want_error="min_variability_donor_call_percent must be between 0 and 100")
+        (self.bin / "methbat_filter_variability.R").write_text(
+            "#!/usr/bin/env python3\nraise SystemExit(1)\n")
+        self.run_task("PrepareProfileInputs", self.root / "old weighted image", {
+            **base, "cohort_cpg_masks": [self.cloud(empty), self.cloud(mask)],
+            "use_weighted_profile": True, "filter_variable_regions": True,
+        }, want_error="weighted_profile_image must support scrapper variability fitting")
 
     def test_mask_filters_staged_tracks_before_index_and_during_full_fallback(self):
         regions, _ = self.prepare_inputs()

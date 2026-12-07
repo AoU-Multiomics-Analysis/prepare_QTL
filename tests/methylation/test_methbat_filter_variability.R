@@ -2,8 +2,8 @@
 
 args <- commandArgs(trailingOnly = TRUE)
 if (!length(args) || length(args) > 2L ||
-    (length(args) == 2L && args[[2L]] != "--require-scran")) {
-    stop("Usage: test_methbat_filter_variability.R SCRIPT [--require-scran]", call. = FALSE)
+    (length(args) == 2L && args[[2L]] != "--require-scrapper")) {
+    stop("Usage: test_methbat_filter_variability.R SCRIPT [--require-scrapper]", call. = FALSE)
 }
 script <- normalizePath(args[[1L]], mustWork = TRUE)
 work <- tempfile("methbat-variability-test-")
@@ -29,10 +29,11 @@ read_output_lines <- function(path) {
     on.exit(close(input))
     readLines(input)
 }
-run_filter <- function(list_file, metrics, bed) {
+run_filter <- function(list_file, metrics, bed, donor_count = 12L, min_call_percent = 95L) {
     system2(file.path(R.home("bin"), "Rscript"),
             shQuote(c("--vanilla", script, "--stats-list", list_file, "--output", metrics,
-                      "--retained-bed", bed)), stdout = TRUE, stderr = TRUE)
+                      "--retained-bed", bed, "--donor-count", donor_count,
+                      "--min-donor-call-percent", min_call_percent)), stdout = TRUE, stderr = TRUE)
 }
 
 # A strict five-CpG-per-kilobase comparison, a missing donor group, an
@@ -66,13 +67,16 @@ result <- run_filter(list_file, metrics, bed)
 if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
 output <- read_output(metrics)
 stopifnot(
-    identical(names(output), c(columns, "cpgs_per_kb", "variability_score", "trend",
-                               "cutoff", "passed", "status")),
+    setequal(names(output), c(columns, "cpgs_per_kb", "variability_score", "trend",
+                              "cutoff", "variability_passed", "donor_call_rate_passed",
+                              "passed", "status")),
     identical(output$status, c("below_density", "insufficient_observations",
                                "insufficient_observations", "undefined_score", "insufficient_trend_data")),
     identical(output$cpgs_per_kb, c(5L, 6L, 40L, 40L, 40L)),
     identical(output$variability_score, c(2L, NA_integer_, NA_integer_, NA_integer_, 2L)),
     all(is.na(output$trend)),
+    identical(output$donor_call_rate_passed, c(0L, 0L, 0L, 1L, 1L)),
+    all(output$variability_passed == 0),
     all(output$passed == 0),
     identical(read_output_lines(bed), "#chr\tstart\tend\tphenotype_id"),
     any(grepl("100000000\t100001000", read_output_lines(metrics), fixed = TRUE))
@@ -85,25 +89,35 @@ writeLines(c(inputs[[1]], inputs[[1]]), list_file)
 result <- suppressWarnings(run_filter(list_file, metrics, bed))
 stopifnot(!is.null(attr(result, "status")), any(grepl("duplicate", result, ignore.case = TRUE)))
 
+writeLines(inputs, list_file)
+result <- suppressWarnings(run_filter(list_file, metrics, bed, donor_count = 11L))
+stopifnot(!is.null(attr(result, "status")), any(grepl("donor.count|n_observed", result, ignore.case = TRUE)))
+result <- suppressWarnings(run_filter(list_file, metrics, bed, min_call_percent = 101L))
+stopifnot(!is.null(attr(result, "status")), any(grepl("call.percent", result, ignore.case = TRUE)))
+
 if (length(args) != 2L) {
     cat("Passed variability CLI tests for density, missing values, compression, and localization.\n")
     quit(save = "no")
 }
-suppressPackageStartupMessages(library(scran))
+runtime_check <- system2(file.path(R.home("bin"), "Rscript"),
+                         shQuote(c("--vanilla", script, "--check-runtime")),
+                         stdout = TRUE, stderr = TRUE)
+if (!is.null(attr(runtime_check, "status"))) stop(paste(runtime_check, collapse = "\n"))
 
-# Many smooth-trend rows and two clear outliers. The outliers have identical
-# transformed moments with different observed donor counts.
+# The three outliers have identical moments and different donor counts.
+# The low-mean region has a prediction but does not enter the residual scale.
 n <- 400L
 means <- seq(0.2, 4, length.out = n)
 scores <- (0.25 + 0.7 / means) * (1 + 0.12 * sin(seq_len(n)))
-base <- seq.int(100000000L, by = 1000L, length.out = n + 2L)
-chromosome <- c(rep(c("chr2", "chr1"), each = n / 2L), "chr2", "chr1")
+base <- seq.int(100000000L, by = 1000L, length.out = n + 4L)
+chromosome <- c(rep(c("chr2", "chr1"), each = n / 2L), "chr2", "chr2", "chr1", "chr1")
 input <- data.frame(
     region_id = paste0(chromosome, ":", base, "-", base + 1000L), chrom = chromosome,
     start = base, end = base + 1000L, retained_cpgs = 6L,
-    n_observed = c(rep(200L, n), 20L, 200L), transformed_mean = c(means, 1.1, 1.1)
+    n_observed = c(rep(200L, n), 20L, 189L, 190L, 200L),
+    transformed_mean = c(means, 1.1, 1.1, 1.1, 0.05)
 )
-input$transformed_variance <- c(scores * means, 7.7, 7.7)
+input$transformed_variance <- c(scores * means, 7.7, 7.7, 7.7, 0.001)
 input <- input[order(input$chrom, decreasing = TRUE), ]
 input_paths <- file.path(work, c("large_chr2.tsv.gz", "large_chr1.tsv"))
 write_shard(input_paths[[1L]], input[input$chrom == "chr2", ])
@@ -111,26 +125,81 @@ write_shard(input_paths[[2L]], input[input$chrom == "chr1", ])
 writeLines(input_paths, list_file)
 # Fit the reference trend to the same serialized precision as the CLI.
 input <- do.call(rbind, lapply(input_paths, read_output))
-result <- run_filter(list_file, metrics, bed)
+result <- run_filter(list_file, metrics, bed, donor_count = 200L)
 if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
 output <- read_output(metrics)
-fit <- scran::fitTrendCV2(input$transformed_mean,
-                         input$transformed_variance / input$transformed_mean,
-                         min.mean = 0.1, ncells = 10000)
-expected_trend <- fit$trend(input$transformed_mean)
-expected_cutoff <- expected_trend * (1 + 3 * fit$std.dev / sqrt(input$n_observed))
-outliers <- output$n_observed == 20L | output$transformed_variance == 7.7
-outlier_cutoffs <- output$cutoff[outliers]
+fit <- scrapper::fitVarianceTrend(input$transformed_mean, input$transformed_variance,
+                                 mean.filter = TRUE, min.mean = 0.1, num.threads = 1L)
+expected_trend <- fit$fitted / input$transformed_mean
+training <- input$transformed_mean > 0.1
+training_means <- log(input$transformed_mean[training])
+density <- stats::density(training_means, from = min(training_means), to = max(training_means))
+weights <- 1 / stats::approx(density$x, density$y, xout = training_means)$y
+weights <- weights / mean(weights)
+relative_residuals <- abs(input$transformed_variance[training] / fit$fitted[training] - 1)
+spread <- 1.4826 * limma::weighted.median(relative_residuals, weights)
+expected_cutoff <- expected_trend * (1 + 3 * spread / sqrt(input$n_observed))
+expected_variable <- output$variability_score > expected_cutoff
+expected_call <- input$n_observed >= 190L
+outliers <- output[output$transformed_variance == 7.7, ]
+outliers <- outliers[order(outliers$n_observed), ]
 stopifnot(
     isTRUE(all.equal(output$trend, expected_trend, tolerance = 1e-10)),
     isTRUE(all.equal(output$cutoff, expected_cutoff, tolerance = 1e-10)),
-    all(output$passed == as.integer(output$variability_score > expected_cutoff)),
-    sum(outliers) == 2L,
-    all(output$passed[outliers] == 1L),
-    outlier_cutoffs[[1L]] > outlier_cutoffs[[2L]]
+    all(output$variability_passed == as.integer(expected_variable)),
+    all(output$donor_call_rate_passed == as.integer(expected_call)),
+    all(output$passed == as.integer(expected_variable & expected_call)),
+    identical(outliers$n_observed, c(20L, 189L, 190L)),
+    all(outliers$variability_passed == 1L),
+    identical(outliers$passed, c(0L, 0L, 1L)),
+    identical(outliers$status, c("below_donor_call_rate", "below_donor_call_rate", "passed")),
+    all(diff(outliers$cutoff) < 0)
 )
 expected_bed <- input[output$passed == 1L, c("chrom", "start", "end", "region_id")]
 expected_bed <- expected_bed[order(expected_bed$chrom, expected_bed$start), ]
 names(expected_bed) <- c("#chr", "start", "end", "phenotype_id")
 stopifnot(isTRUE(all.equal(read_output(bed), expected_bed, check.attributes = FALSE)))
-cat("Passed the real scran trend and retained BED tests.\n")
+
+# Round the required number of donors up when 95% is fractional. Changing
+# cohort size alone does not change the variability fit or its cutoff.
+result <- run_filter(list_file, metrics, bed, donor_count = 201L)
+if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
+recounted <- read_output(metrics)
+stopifnot(
+    identical(recounted$region_id, output$region_id),
+    identical(recounted$cutoff, output$cutoff),
+    identical(recounted$variability_passed, output$variability_passed),
+    all(recounted$donor_call_rate_passed == as.integer(input$n_observed >= 191L)),
+    all(recounted$passed[recounted$transformed_variance == 7.7] == 0L)
+)
+
+result <- run_filter(list_file, metrics, bed, donor_count = 200L, min_call_percent = 0L)
+if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
+ungated <- read_output(metrics)
+stopifnot(
+    identical(ungated$cutoff, output$cutoff),
+    all(ungated$donor_call_rate_passed == 1L),
+    identical(ungated$passed, output$variability_passed)
+)
+# A flat part of the curve can have zero fitted variance even if a single
+# region varies. The positive part of the curve still calibrates the spread.
+flat <- input[seq_len(700L) %% nrow(input) + 1L, ]
+flat$start <- seq.int(0L, by = 1000L, length.out = nrow(flat))
+flat$end <- flat$start + 1000L
+flat$region_id <- paste0(flat$chrom, ":", flat$start, "-", flat$end)
+flat$n_observed <- 200L
+flat$transformed_mean <- c(seq(0.2, 0.9, length.out = 350L),
+                           seq(2, 4, length.out = 350L))
+flat$transformed_variance <- rep(c(0, 1), each = 350L)
+flat$transformed_variance[100L] <- 5
+write_shard(input_paths[[1L]], flat)
+writeLines(input_paths[[1L]], list_file)
+result <- run_filter(list_file, metrics, bed, donor_count = 200L)
+if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
+flat_output <- read_output(metrics)
+stopifnot(
+    all(flat_output$cutoff[c(99L, 100L)] == 0),
+    identical(flat_output$variability_passed[c(99L, 100L)], c(0L, 1L))
+)
+
+cat("Passed the scrapper trend, donor call rate, and retained BED tests.\n")

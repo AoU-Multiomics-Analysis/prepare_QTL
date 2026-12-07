@@ -59,7 +59,7 @@ jobs:
               /tmp/smoke/bin/python tests/methylation/test_methbat_cpg_mask.py
               /tmp/smoke/bin/python tests/methylation/test_methbat_segmentation_options.py
               Rscript --vanilla tests/methylation/test_methbat_filter_variability.R \
-                tools/methbat/methbat_filter_variability.R --require-scran
+                tools/methbat/methbat_filter_variability.R --require-scrapper
             '
       - name: Save the tested image for publishing
         if: github.event_name == 'push'

@@ -15,15 +15,35 @@ RUN micromamba run --name base bash -euc '\
           "/tmp/${tool}.cpp" -o "/tmp/${tool}" -lz; \
       done'
 
-FROM mambaorg/micromamba:1.5.3
+FROM mambaorg/micromamba:1.5.3 AS methbat-runtime
 
 ENV PATH=/opt/conda/bin:/usr/local/bin:/usr/bin:/bin
+ENV R_LIBS_SITE=/opt/conda/lib/R/site-library
 RUN micromamba install --yes --name base --strict-channel-priority \
       --channel conda-forge --channel bioconda \
-      python=3.11.13 htslib=1.22.1 zlib=1.3.2 google-cloud-sdk=583.0.0 \
-      curl=8.22.0 gawk=5.4.1 \
-      r-base=4.4.3 r-dplyr=1.1.4 bioconductor-scran=1.34.0 \
+      python=3.11.15 htslib=1.22.1 zlib=1.3.2 google-cloud-sdk=583.0.0 \
+      curl=8.23.0 gawk=5.4.1 \
+      r-base=4.5.3=hd9d65d3_7 r-dplyr=1.1.4 bioconductor-limma=3.68.5 \
+      bioconductor-beachmat=2.28.0 bioconductor-biocneighbors=2.6.0 \
+      bioconductor-rigraphlib=1.4.0 \
     && micromamba clean --all --yes
+
+# Bioconda does not have scrapper 1.8.0. Build the same Bioconductor release
+# used in the chr21 test. Use the R compiler and libraries from the runtime.
+FROM methbat-runtime AS scrapper-builder
+ADD --checksum=sha256:cc6c1bc4e0727780960fd13cb98698a53565f5eaa38e5a7283b98a74d4d496c6 --chmod=0644 \
+    https://bioc-release.r-universe.dev/src/contrib/assorthead_1.8.0.tar.gz \
+    /tmp/assorthead_1.8.0.tar.gz
+ADD --checksum=sha256:9cdea21fbe64e1b0a08affb4fd7d793b65641b03a98d71b336c505ca888b86b6 --chmod=0644 \
+    https://bioc-release.r-universe.dev/src/contrib/scrapper_1.8.0.tar.gz \
+    /tmp/scrapper_1.8.0.tar.gz
+RUN mkdir -p "$R_LIBS_SITE" \
+    && micromamba run --name base env MAKEFLAGS=-j2 R CMD INSTALL --library="$R_LIBS_SITE" \
+         /tmp/assorthead_1.8.0.tar.gz /tmp/scrapper_1.8.0.tar.gz
+
+FROM methbat-runtime
+COPY --from=scrapper-builder /opt/conda/lib/R/site-library/ /opt/conda/lib/R/site-library/
+RUN Rscript --vanilla -e 'loadNamespace("scrapper"); stopifnot(packageVersion("scrapper") == "1.8.0", packageVersion("assorthead") == "1.8.0")'
 
 # Check the installed htslib can load the gs:// scheme without using a cloud account.
 RUN python3 - <<'PYTHON'

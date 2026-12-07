@@ -94,9 +94,15 @@ Pass the BEDs for the selected chromosomes to `MethBat_profile_segments.cohort_c
 
 ### Filter regions by donor variability
 
-Set `filter_variable_regions` to `true` and supply the cohort CpG masks. Set `weighted_profile_image` to a published MethBat image that includes `methbat_filter_variability.R`. The filter uses observed donor estimates of pseudocount-smoothed, read-weighted combined methylation. It requires more than five retained CpGs per kb. It fits one trend across the selected chromosomes using the public MetaFORA variability method. The cutoff uses each region's observed donor count. [MetaFORA variability script](https://github.com/tjense25/METAFORA/blob/main/scripts/find_variable_segments.R)
+Set `filter_variable_regions` to `true` and supply `cohort_cpg_masks`. Use a published MethBat image with scrapper 1.8.0 as `weighted_profile_image`. The filter uses the pseudocount-smoothed combined methylation estimates from the read-weighted profile. It requires more than five retained CpGs per kb and at least two donor values.
 
-`variability_statistics` reports the input moments, fitted trend, cutoff, and result for each region. `variable_regions_bed` lists the passing regions and their profile IDs. The profiles retain all fitted regions.
+The workflow fits one `scrapper::fitVarianceTrend()` LOWESS curve across the selected chromosomes. It fits the variance of the folded-logit methylation estimates against their mean. The region score is the observed variance divided by the mean. The workflow divides the fitted variance by the mean to put the trend on the same scale as the score.
+
+A region passes the variability filter when its score exceeds `trend * (1 + 3 * spread / sqrt(n_observed))`. The spread is 1.4826 times the inverse-density-weighted median of `abs(observed_variance / fitted_variance - 1)` among regions with a transformed mean above 0.1 and a positive fitted variance. [scrapper reference manual](https://bioc-release.r-universe.dev/scrapper/doc/manual.html#fitVarianceTrend)
+
+After fitting, the workflow also requires a value for at least `min_variability_donor_call_percent` of manifest donors. The default is 95%. Set this input to 0 to select regions by variability alone.
+
+`variability_statistics` reports the input moments, trend, cutoff, and separate pass flags for variability and donor call rate. `variable_regions_bed` lists the regions that pass both filters. The profiles retain all fitted regions.
 
 ## Local CpG-correlation clustering and sample connectivity
 
