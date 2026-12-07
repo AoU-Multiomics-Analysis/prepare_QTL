@@ -78,7 +78,7 @@ class SharedCpgProfileTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return {row["region_id"]: row for row in csv.DictReader(io.StringIO(result.stdout), delimiter="\t")}
 
-    def test_four_of_five_shared_cpgs_use_equal_weights_and_site_pseudocounts(self):
+    def test_four_of_five_shared_cpgs_use_raw_equal_weights(self):
         first = self.rows(self.profile())["first"]
         self.assertEqual(first["n_combined_cpgs"], "4")
         self.assertEqual(first["n_shared_cpgs"], "5")
@@ -87,7 +87,16 @@ class SharedCpgProfileTest(unittest.TestCase):
         self.assertEqual(first["combined_median_depth"], "6")
         self.assertAlmostEqual(float(first["combined_weighted_raw_pp"]), 22.22222222222222)
         self.assertAlmostEqual(float(first["combined_equal_raw_pp"]), 43.75)
-        self.assertAlmostEqual(float(first["combined_equal_pp"]), 41.96969696969697)
+        self.assertNotIn("combined_equal_pp", first)
+
+    def test_shared_null_is_invariant_to_depth(self):
+        for depth in (4, 100):
+            with self.subTest(depth=depth):
+                self.combined = self.bed("combined", [(pos, 0, depth) for pos in range(10, 15)])
+                row = self.rows(self.profile())["first"]
+                self.assertEqual(float(row["combined_equal_raw_pp"]), 0)
+                self.assertEqual(float(row["combined_weighted_raw_pp"]), 0)
+                self.assertNotIn("combined_weighted_pp", row)
 
     def test_below_threshold_or_no_shared_cpgs_yields_missing_combined_methylation(self):
         rows = self.rows(self.profile())
@@ -96,16 +105,14 @@ class SharedCpgProfileTest(unittest.TestCase):
                 row = rows[region]
                 self.assertEqual(row["n_combined_cpgs"], n_observed)
                 self.assertEqual(row["n_shared_cpgs"], n_shared)
-                self.assertEqual(row["combined_equal_pp"], "NA")
                 self.assertEqual(row["combined_equal_raw_pp"], "NA")
-                self.assertEqual(row["combined_weighted_pp"], "NA")
                 self.assertEqual(row["combined_weighted_raw_pp"], "NA")
 
     def test_configured_threshold_changes_which_regions_are_quantified(self):
         lower = self.rows(self.profile("--min-covered-cpg-percent", "66"))
         self.assertAlmostEqual(float(lower["second"]["combined_equal_raw_pp"]), 87.5)
         stricter = self.rows(self.profile("--min-covered-cpg-percent", "100"))
-        self.assertEqual(stricter["first"]["combined_equal_pp"], "NA")
+        self.assertEqual(stricter["first"]["combined_equal_raw_pp"], "NA")
         invalid = self.profile("--min-covered-cpg-percent", "101")
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn("between 1 and 100", invalid.stderr)
@@ -113,10 +120,10 @@ class SharedCpgProfileTest(unittest.TestCase):
     def test_asm_does_not_depend_on_combined_shared_cpg_support(self):
         default = self.rows(self.profile())["second"]
         legacy = self.rows(self.profile(shared=False))["second"]
-        self.assertEqual(default["combined_equal_pp"], "NA")
-        self.assertNotIn("combined_equal_pp", legacy)
+        self.assertEqual(default["combined_equal_raw_pp"], "NA")
+        self.assertNotIn("combined_equal_raw_pp", legacy)
         self.assertEqual(default["n_asm_cpgs"], "1")
-        self.assertAlmostEqual(float(default["asm_delta_pp"]), -100 / 3)
+        self.assertEqual(float(default["asm_delta_pp"]), -50)
         for field, value in legacy.items():
             if "asm" in field or field.startswith("hap"):
                 self.assertEqual(value, default[field])

@@ -99,6 +99,9 @@ from pathlib import Path
 args = sys.argv[1:]
 if args[0] == "-p":
     Path(args[-1] + ".tbi").touch()
+elif args[0] == "-l":
+    assert args[1].startswith("gs://pileups/missing.")
+    print("chr20")
 else:
     assert args[0] == "-h" and args[1].startswith("gs://pileups/"), args
     assert os.environ["GCS_REQUESTER_PAYS_PROJECT"] == "billing-project"
@@ -199,7 +202,7 @@ else:
     def prepare_inputs(self, extra_regions="", **options):
         path = self.root / "merged bedGraph.gz"
         with gzip.open(path, "wt") as out:
-            out.write("#chrom\tstart\tend\tscore\n"
+            out.write("#methbat_version=0.17.0-7c5e249\n#chrom\tstart\tend\tscore\n"
                       "chr21\t10\t20\t0.91\nchr21\t20\t30\t0.42\nchr21\t30\t40\t0.10\n")
             out.write(extra_regions)
         manifest = self.root / "sample manifest.tsv"
@@ -277,11 +280,38 @@ else:
                 "-lz", "-o", str(kernel),
             ], check=True)
 
+    def test_weighted_profiling_rejects_version_two_before_staging(self):
+        regions = self.root / "regions.tsv"
+        regions.write_text("chrom\tstart\tend\tregion_id\tfitted_combined_methyl\nchr21\t10\t20\tchr21:10-20\t0.5\n")
+        batch = self.root / "samples.tsv"
+        batch.write_text("identifier\tfilename\tdonor\tlabels\ns1\tgs://pileups/covered\t1\t\n")
+        kernel = self.bin / "methbat_weighted_profile"
+        kernel.write_text('#!/bin/sh\ntest "$1" = --version || exit 1\necho "methbat_weighted_profile 2"\n')
+        kernel.chmod(0o700)
+        shared = self.root / "shared counts.tsv"
+        shared.write_text("region_id\tn_shared_cpgs\n")
+        mask = self.root / "shared mask.bed.gz"
+        with gzip.open(mask, "wt") as handle:
+            handle.write("#chromosome=chr21\n")
+        for index, shared_inputs in enumerate(({}, {
+            "shared_cpg_counts": self.cloud(shared), "shared_cpg_mask": self.cloud(mask),
+        })):
+            with self.subTest(shared=bool(shared_inputs)):
+                self.run_task("ProfileSegmentBatch", self.root / f"old kernel {index}", {
+                    "regions": self.cloud(regions), "sample_batch": self.cloud(batch), "allow_full_file_fallback": False,
+                    "threads": 2, "mem_gb": 16, "disk_gb": 50, "preemptible_tries": 0,
+                    "docker_image": "unused", "use_weighted_profile": True,
+                    "gcs_billing_project": "billing-project", **shared_inputs,
+                }, want_error="methbat_weighted_profile version 3 or later")
+
     def test_weighted_profiles_with_shared_haplotype_sites_and_coverage(self):
         regions, batches = self.prepare_inputs("chr21\t40\t50\t0.50\nchr21\t50\t60\t0.50\n")
         self.install_profile_kernel()
         (self.bin / "tabix").write_text("""#!/usr/bin/env python3
 import sys
+if sys.argv[1] == "-l":
+    print("chr20")
+    sys.exit(0)
 _, flag, uri, chrom = sys.argv
 assert flag == "-h" and uri.startswith("gs://pileups/") and chrom == "chr21"
 print("#chrom\\tbegin\\tend\\tmod_score\\ttype\\tcov\\test_mod_count\\test_unmod_count\\tdiscretized_mod_score")
@@ -321,15 +351,17 @@ if uri.startswith("gs://pileups/covered."):
         self.assertEqual(float(null["asm_delta_pp"]), 0)
         self.assertEqual(float(null["asm_abs_delta_pp"]), 0)
         self.assertEqual(float(first["combined_weighted_raw_pp"]), 20)
-        self.assertEqual(float(first["combined_weighted_pp"]), 25)
+        self.assertNotIn("combined_weighted_pp", first)
         self.assertEqual(float(first["combined_median_depth"]), 10)
         self.assertEqual(first["n_asm_cpgs"], "2")
         self.assertEqual(first["hap1_unmethylated_reads"], "4")
         self.assertEqual(first["hap2_unmethylated_reads"], "14")
-        self.assertAlmostEqual(float(first["hap1_weighted_pp"]), 100 * 8 / 14, places=6)
-        self.assertAlmostEqual(float(first["hap2_weighted_pp"]), 100 * 4 / 20, places=6)
-        # Common depths of 4 and 6 give site differences of -2/3 and -1/16.
-        delta = -100 * 35 / 96
+        self.assertAlmostEqual(float(first["hap1_weighted_raw_pp"]), 60)
+        self.assertAlmostEqual(float(first["hap2_weighted_raw_pp"]), 12.5)
+        self.assertEqual(float(first["hap1_mean_depth_at_matched_cpgs"]), 5)
+        self.assertEqual(float(first["hap2_mean_depth_at_matched_cpgs"]), 8)
+        # The two matched CpGs have raw site differences of -1 and -1/12.
+        delta = -100 * 13 / 24
         self.assertAlmostEqual(float(first["asm_delta_pp"]), delta, places=6)
         self.assertAlmostEqual(float(first["asm_abs_delta_pp"]), abs(delta), places=6)
         self.assertAlmostEqual(float(reversed_haplotypes["asm_delta_pp"]), -delta, places=6)
@@ -337,7 +369,7 @@ if uri.startswith("gs://pileups/covered."):
         observed_weight = comb(10, 6) * comb(16, 2)
         fisher = sum(w for x in range(9) if (w := comb(10, x) * comb(16, 8 - x)) <= observed_weight)
         self.assertAlmostEqual(float(first["asm_fishers_pvalue"]), fisher / comb(26, 8), places=7)
-        self.assertEqual(below_region_cutoff["combined_weighted_pp"], "NA")
+        self.assertEqual(below_region_cutoff["combined_weighted_raw_pp"], "NA")
         self.assertEqual(below_region_cutoff["combined_methylated_reads"], "4")
         self.assertEqual(below_region_cutoff["n_asm_cpgs"], "1")
         self.assertEqual(below_region_cutoff["asm_delta_pp"], "NA")
@@ -350,7 +382,7 @@ if uri.startswith("gs://pileups/covered."):
             **common, "regions": regions, "profiles": profiles, "sample_batches": batches,
             "prefix": "weighted", "disk_gb": 50,
         })
-        for suffix, expected in (("profile.bed.gz", 0.25), ("asm_profile.bed.gz", abs(delta) / 100)):
+        for suffix, expected in (("profile.bed.gz", 0.20), ("asm_profile.bed.gz", abs(delta) / 100)):
             with gzip.open(gathered / f"weighted.{suffix}", "rt") as f:
                 rows = list(csv.reader(f, delimiter="\t"))
             self.assertAlmostEqual(float(rows[1][-2]), expected)
@@ -361,12 +393,14 @@ if uri.startswith("gs://pileups/covered."):
                 self.assertAlmostEqual(float(rows[5][-2]), abs(delta) / 100)
         with gzip.open(gathered / "weighted.region_summary.tsv.gz", "rt") as f:
             summary = list(csv.DictReader(f, delimiter="\t"))
-        self.assertAlmostEqual(float(summary[0]["mean_combined_methyl"]), 0.25)
+        self.assertAlmostEqual(float(summary[0]["mean_combined_methyl"]), 0.20)
         self.assertEqual(summary[0]["n_haplotype_delta"], "1")
         self.assertAlmostEqual(float(summary[0]["mean_abs_haplotype_delta"]), abs(delta) / 100)
         self.assertEqual(float(summary[0]["median_matched_asm_cpgs"]), 2)
         self.assertEqual(float(summary[0]["median_hap1_total_reads_per_donor"]), 10)
         self.assertEqual(float(summary[0]["median_hap2_total_reads_per_donor"]), 16)
+        self.assertEqual(float(summary[0]["median_hap1_mean_depth_at_matched_cpgs"]), 5)
+        self.assertEqual(float(summary[0]["median_hap2_mean_depth_at_matched_cpgs"]), 8)
         self.assertEqual(summary[1]["n_combined_na"], "2")
         merged = self.root / "weighted merged"
         self.run_task("MergeChromosomeTables", merged, {
@@ -391,9 +425,9 @@ if uri.startswith("gs://pileups/covered."):
             first = next(csv.DictReader(f, delimiter="\t"))
         self.assertEqual(first["n_combined_cpgs"], "1")
         self.assertEqual(first["n_asm_cpgs"], "1")
-        self.assertAlmostEqual(float(first["combined_weighted_pp"]), 100 * 5 / 6)
-        self.assertAlmostEqual(float(first["hap1_weighted_pp"]), 100 * 5 / 6)
-        self.assertAlmostEqual(float(first["hap2_weighted_pp"]), 10)
+        self.assertEqual(float(first["combined_weighted_raw_pp"]), 100)
+        self.assertEqual(float(first["hap1_weighted_raw_pp"]), 100)
+        self.assertEqual(float(first["hap2_weighted_raw_pp"]), 0)
 
     def test_shared_cpg_profile_applies_gate_and_equal_weights_through_gather(self):
         mask = self.root / "shared CpGs.bed"
@@ -412,6 +446,9 @@ if uri.startswith("gs://pileups/covered."):
         self.install_profile_kernel()
         (self.bin / "tabix").write_text("""#!/usr/bin/env python3
 import sys
+if sys.argv[1] == "-l":
+    print("chr20")
+    sys.exit(0)
 _, flag, uri, chrom = sys.argv
 assert flag == "-h" and chrom == "chr21"
 print("#chrom\\tbegin\\tend\\tmod_score\\ttype\\tcov\\test_mod_count\\test_unmod_count\\tdiscretized_mod_score")
@@ -437,26 +474,26 @@ for pos, methylated, unmethylated in rows:
             out = self.root / f"shared batch {index}"
             self.run_task("ProfileSegmentBatch", out, {**batch_inputs, "sample_batch": batch})
             profiles.append(self.cloud(out / "profile_batch.tsv.gz"))
-        equal_betas = [(3 * 5 / 6 + 1 / 22) / 4, (2 * 5 / 6 + 3 / 22) / 5]
+        equal_betas = [0.75, 0.40]
         with gzip.open(self.localized[profiles[0]], "rt") as handle:
             first, second, empty = list(csv.DictReader(handle, delimiter="\t"))
         self.assertEqual(first["n_combined_cpgs"], "4")
         self.assertEqual(first["n_shared_cpgs"], "5")
         self.assertAlmostEqual(float(first["combined_equal_raw_pp"]), 75)
-        self.assertAlmostEqual(float(first["combined_equal_pp"]), equal_betas[0] * 100)
+        self.assertNotIn("combined_equal_pp", first)
         self.assertEqual(second["n_combined_cpgs"], "3")
-        self.assertEqual(second["combined_equal_pp"], "NA")
-        self.assertEqual(second["combined_weighted_pp"], "NA")
-        self.assertAlmostEqual(float(second["asm_abs_delta_pp"]), 100 * 4 / 6)
+        self.assertEqual(second["combined_equal_raw_pp"], "NA")
+        self.assertEqual(second["combined_weighted_raw_pp"], "NA")
+        self.assertEqual(float(second["asm_abs_delta_pp"]), 100)
         self.assertEqual(empty["n_shared_cpgs"], "0")
-        self.assertEqual(empty["combined_equal_pp"], "NA")
+        self.assertEqual(empty["combined_equal_raw_pp"], "NA")
 
         out = self.root / "shared stricter"
         self.run_task("ProfileSegmentBatch", out, {
             **batch_inputs, "sample_batch": batches[0], "min_shared_cpg_coverage_percent": 81,
         })
         with gzip.open(out / "profile_batch.tsv.gz", "rt") as handle:
-            self.assertEqual(next(csv.DictReader(handle, delimiter="\t"))["combined_equal_pp"], "NA")
+            self.assertEqual(next(csv.DictReader(handle, delimiter="\t"))["combined_equal_raw_pp"], "NA")
         self.run_task("ProfileSegmentBatch", self.root / "unlocalized shared counts", {
             **batch_inputs, "sample_batch": batches[0], "shared_cpg_counts": "gs://missing/counts.tsv",
         }, want_error="localization error")
@@ -489,7 +526,7 @@ for pos, methylated, unmethylated in rows:
 
     def test_shared_mask_checks_cohort_size_and_depth(self):
         regions = self.root / "fitted.bedgraph"
-        regions.write_text("chr21\t10\t20\t0.5\n")
+        regions.write_text("#score_units=fraction\nchr21\t10\t20\t0.5\n")
         manifest = self.root / "manifest.tsv"
         manifest.write_text("donor\tgs://pileups/covered\n")
         mask = self.root / "chr21.bed"
@@ -510,7 +547,7 @@ for pos, methylated, unmethylated in rows:
 
     def test_shared_mask_rejects_a_localized_segmentation_presence_mask(self):
         regions = self.root / "fitted.bedgraph"
-        regions.write_text("chr21\t10\t20\t0.5\n")
+        regions.write_text("#score_units=fraction\nchr21\t10\t20\t0.5\n")
         manifest = self.root / "manifest.tsv"
         manifest.write_text("donor\tgs://pileups/covered\n")
         inputs = {
@@ -538,7 +575,7 @@ for pos, methylated, unmethylated in rows:
 
     def test_requested_chromosome_order_matches_glob_order(self):
         bedgraph = self.root / "segments.bedgraph"
-        bedgraph.write_text("chr21\t10\t20\t0.42\nchr1\t20\t30\t0.51\n")
+        bedgraph.write_text("#score_units=fraction\nchr21\t10\t20\t0.42\nchr1\t20\t30\t0.51\n")
         manifest = self.root / "manifest.tsv"
         manifest.write_text("s1\tgs://pileups/covered\n")
         prepared = self.root / "prepared"
@@ -553,7 +590,7 @@ for pos, methylated, unmethylated in rows:
 
     def test_localized_cpg_masks_follow_chromosome_order_and_allow_empty_chromosomes(self):
         bedgraph = self.root / "segments.bedgraph"
-        bedgraph.write_text("chr21\t10\t20\t0.42\nchr1\t20\t30\t0.51\n")
+        bedgraph.write_text("#score_units=fraction\nchr21\t10\t20\t0.42\nchr1\t20\t30\t0.51\n")
         manifest = self.root / "manifest.tsv"
         manifest.write_text("s1\tgs://pileups/covered\n")
         mask = self.root / "mask space'.bed"
@@ -640,26 +677,27 @@ for pos, methylated, unmethylated in rows:
             **inputs, "cohort_cpg_mask": "gs://unlocalized/chr21.bed.gz",
         }, want_error="localization error")
 
-    def test_gather_calculates_variability_from_pseudocounted_profiles(self):
+    def test_gather_calculates_variability_from_bounded_raw_profiles(self):
         regions, batches = self.prepare_inputs()
         mask = self.root / "chr21.keep.bed.gz"
         with gzip.open(mask, "wt") as handle:
             handle.write("#chromosome=chr21\n#chrom\tstart\tend\nchr21\t10\t11\nchr21\t19\t20\nchr21\t20\t21\n")
-        header = ("sample_id region_id combined_weighted_raw_pp combined_weighted_pp n_combined_cpgs "
+        header = ("sample_id region_id combined_weighted_raw_pp n_combined_cpgs "
                   "combined_methylated_reads combined_unmethylated_reads combined_median_depth hap1_weighted_raw_pp "
-                  "hap1_weighted_pp hap2_weighted_raw_pp hap2_weighted_pp asm_delta_pp asm_abs_delta_pp n_asm_cpgs "
+                  "hap2_weighted_raw_pp asm_delta_pp asm_abs_delta_pp n_asm_cpgs "
                   "hap1_methylated_reads hap1_unmethylated_reads hap2_methylated_reads hap2_unmethylated_reads "
-                  "asm_fishers_pvalue").split()
+                  "asm_fishers_pvalue hap1_mean_depth_at_matched_cpgs hap2_mean_depth_at_matched_cpgs").split()
         profiles = []
         for i, sample in enumerate(('"s1"', "s2")):
             path = self.root / f"weighted batch {i}.tsv.gz"
             with gzip.open(path, "wt", newline="") as handle:
                 rows = csv.writer(handle, delimiter="\t")
                 rows.writerow(header)
-                values = (("40", "42.857142857142854", 2, 4, 6, 5), ("50", "50", 1, 3, 3, 6)) if i == 0 else (
-                    ("0", "16.666666666666668", 1, 0, 4, 4), ("NA", "NA", 0, 0, 0, "NA"))
-                for interval, quantities in zip(("10-20", "20-30", "30-40"), (*values, ("NA", "NA", 0, 0, 0, "NA"))):
-                    rows.writerow((sample, f"chr21:{interval}", *quantities, *(["NA"] * 6), *([0] * 5), "NA"))
+                values = ((40, 2, 4, 6, 5), (50, 1, 3, 3, 6), (0, 1, 0, 4, 4)) if i == 0 else (
+                    (0, 1, 0, 4, 4), ("NA", 0, 0, 0, "NA"), (100, 1, 100, 0, 100))
+                for interval, quantities in zip(("10-20", "20-30", "30-40"), values):
+                    rows.writerow((sample, f"chr21:{interval}", *quantities, *(["NA"] * 4), *([0] * 5),
+                                   "NA", "NA", "NA"))
             profiles.append(self.cloud(path))
         gathered = self.root / "gathered variability"
         base = {"regions": regions, "profiles": profiles, "sample_batches": batches, "prefix": "masked profile",
@@ -670,13 +708,17 @@ for pos, methylated, unmethylated in rows:
         with (gathered / "masked profile.variability_moments.tsv").open() as handle:
             first, second, third = csv.DictReader(handle, delimiter="\t")
         self.assertEqual([row["retained_cpgs"] for row in (first, second, third)], ["2", "1", "0"])
-        self.assertEqual([row["n_observed"] for row in (first, second, third)], ["2", "1", "0"])
-        a, b = log(8 / 6), log(5)
+        self.assertEqual([row["n_observed"] for row in (first, second, third)], ["2", "1", "2"])
+        a, b = log(0.60 / 0.40), log(0.995 / 0.005)
         self.assertAlmostEqual(float(first["transformed_mean"]), (a + b) / 2)
         self.assertAlmostEqual(float(first["transformed_variance"]), (a - b) ** 2 / 2)
         self.assertEqual(float(second["transformed_mean"]), 0)
         self.assertEqual(second["transformed_variance"], "NA")
-        self.assertEqual(third["transformed_mean"], "NA")
+        self.assertAlmostEqual(float(third["transformed_mean"]), b)
+        self.assertEqual(float(third["transformed_variance"]), 0)
+        with gzip.open(gathered / "masked profile.profile.bed.gz", "rt") as handle:
+            last = list(csv.reader(handle, delimiter="\t"))[-1]
+        self.assertEqual([float(value) for value in last[-2:]], [0, 1])
         self.run_task("GatherSegmentProfiles", self.root / "unlocalized gather mask", {
             **base, "cohort_cpg_mask": "gs://unlocalized/chr21.bed.gz", "filter_variable_regions": True,
         }, want_error="localization error")
@@ -702,6 +744,53 @@ for pos, methylated, unmethylated in rows:
             "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(bedgraph),
             "chromosomes": [""], "samples_per_batch": 1, "docker_image": "unused",
         }, want_error="unique, nonempty chromosome names")
+
+    def test_prepare_rejects_percent_bedgraph_even_when_score_is_below_one(self):
+        manifest = self.root / "manifest.tsv"
+        manifest.write_text("s1\tgs://pileups/covered\n")
+        bedgraph = self.root / "segments.bedgraph"
+        for index, metadata in enumerate(("##methbat_version=1.2.0-7a582da", "#score_units=percent")):
+            with self.subTest(metadata=metadata):
+                bedgraph.write_text(f"{metadata}\nchr21\t10\t20\t0.8\n")
+                self.run_task("PrepareProfileInputs", self.root / f"percent scale {index}", {
+                    "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(bedgraph),
+                    "chromosomes": [], "samples_per_batch": 1, "docker_image": "unused",
+                }, want_error="expected fractional bedGraph scores")
+
+    def test_prepare_requires_units_for_an_unversioned_bedgraph(self):
+        manifest = self.root / "manifest.tsv"
+        manifest.write_text("s1\tgs://pileups/covered\n")
+        bedgraph = self.root / "segments.bedgraph"
+        bedgraph.write_text("chr21\t10\t20\t0.8\n")
+        inputs = {
+            "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(bedgraph),
+            "chromosomes": [], "samples_per_batch": 1, "docker_image": "unused",
+        }
+        self.run_task("PrepareProfileInputs", self.root / "unversioned bedGraph", inputs,
+                      want_error="set unversioned_bedgraph_score_units")
+        output = self.root / "fraction declared"
+        self.run_task("PrepareProfileInputs", output, {
+            **inputs, "unversioned_bedgraph_score_units": "fraction",
+        })
+        self.assertIn("chr21:10-20\t0.8", (output / "regions-00000.tsv").read_text())
+
+    def test_prepare_accepts_late_comments_and_rejects_late_score_metadata(self):
+        manifest = self.root / "manifest.tsv"
+        manifest.write_text("s1\tgs://pileups/covered\n")
+        bedgraph = self.root / "segments.bedgraph"
+        inputs = {
+            "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(bedgraph),
+            "chromosomes": [], "samples_per_batch": 1, "docker_image": "unused",
+        }
+        first = "#score_units=fraction\nchr21\t10\t20\t0.8\n"
+        second = "chr21\t20\t30\t0.8\n"
+        bedgraph.write_text(first + "# comment between intervals\n" + second)
+        self.run_task("PrepareProfileInputs", self.root / "ordinary comment", inputs)
+        for index, metadata in enumerate(("##methbat_version=1.2.0", "#score_units=percent")):
+            with self.subTest(metadata=metadata):
+                bedgraph.write_text(first + metadata + "\n" + second)
+                self.run_task("PrepareProfileInputs", self.root / f"late units {index}", inputs,
+                              want_error="bedGraph score metadata after data rows")
 
     def test_unlocalized_bedgraph_fails_before_profiling(self):
         path = self.root / "manifest.tsv"

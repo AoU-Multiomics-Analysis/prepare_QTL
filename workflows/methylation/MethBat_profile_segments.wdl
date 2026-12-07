@@ -10,6 +10,7 @@ workflow MethBat_profile_segments {
     input {
         File manifest_file
         File combined_methyl_bedgraph
+        String? unversioned_bedgraph_score_units
         String prefix
         Array[String] chromosomes = []
         Int samples_per_batch = 250
@@ -36,6 +37,7 @@ workflow MethBat_profile_segments {
     parameter_meta {
         manifest_file: "The same sample manifest used for joint segmentation, with sample IDs and pb-CpG-tools BED prefixes."
         combined_methyl_bedgraph: "Fitted combined methylation bedGraph from a completed joint segmentation. A merged, gzip-compressed bedGraph is accepted."
+        unversioned_bedgraph_score_units: "Set to fraction for an older bedGraph with scores on the 0 to 1 scale and no score-unit or MethBat version metadata."
         chromosomes: "An empty array profiles all chromosomes present in the bedGraph."
         samples_per_batch: "Number of donors in each profiling task for one chromosome."
         cohort_cpg_masks: "Optional cohort median-depth BED masks from segmentation. With shared_cpg_masks, these masks apply only to the haplotype tracks."
@@ -44,7 +46,7 @@ workflow MethBat_profile_segments {
         filter_variable_regions: "Fit a scrapper mean-variance trend across all selected chromosomes and apply the MethBat variability cutoff. Requires a CpG mask and an updated weighted_profile_image."
         min_variability_donor_call_percent: "Minimum percentage of manifest donors with a combined methylation value for a region to enter variable_regions_bed. This cutoff applies after the trend fit. Set to 0 to use the variability cutoff alone."
         allow_full_file_fallback: "Stream and filter a complete sample BED if the indexed chromosome query fails."
-        weighted_profile_image: "Supply a MethBat image with methbat_weighted_profile. Estimates use one methylated and one unmethylated pseudocount per qualifying CpG. Haplotype-specific methylation columns use read weights."
+        weighted_profile_image: "Supply a MethBat image with methbat_weighted_profile version 3 or later. The helper reports raw methylation, absolute ASM, and read depth at matched CpGs."
         min_combined_depth: "Minimum reads at each CpG for combined methylation. Match the shared mask depth cutoff when using shared_cpg_masks."
         min_haplotype_depth: "Minimum reads on each haplotype at the same CpG for weighted ASM."
         min_profile_cpgs: "Minimum qualifying CpGs per donor and segment for each weighted estimate. ASM uses CpGs that pass the depth cutoff on both haplotypes."
@@ -56,6 +58,7 @@ workflow MethBat_profile_segments {
         input:
             manifest_file = manifest_file,
             combined_methyl_bedgraph = combined_methyl_bedgraph,
+            unversioned_bedgraph_score_units = unversioned_bedgraph_score_units,
             chromosomes = chromosomes,
             samples_per_batch = samples_per_batch,
             cohort_cpg_masks = cohort_cpg_masks,
@@ -210,6 +213,7 @@ task PrepareProfileInputs {
     input {
         File manifest_file
         File combined_methyl_bedgraph
+        String? unversioned_bedgraph_score_units
         Array[String] chromosomes
         Int samples_per_batch
         String docker_image
@@ -234,6 +238,11 @@ task PrepareProfileInputs {
         if [[ ~{length(shared_cpg_masks)} -gt 0 ]]; then
             mask_args+=(--shared-cpg-masks-list '~{write_lines(shared_cpg_masks)}')
         fi
+        score_args=()
+        if ~{true="true" false="false" defined(unversioned_bedgraph_score_units)}; then
+            IFS= read -r score_units < '~{write_lines(select_all([unversioned_bedgraph_score_units]))}'
+            score_args+=(--unversioned-bedgraph-score-units "$score_units")
+        fi
         python3 - \
             --bedgraph-list '~{write_lines([combined_methyl_bedgraph])}' \
             --manifest-list '~{write_lines([manifest_file])}' \
@@ -244,12 +253,14 @@ task PrepareProfileInputs {
             --min-combined-depth "~{min_combined_depth}" \
             --min-variability-donor-call-percent "~{min_variability_donor_call_percent}" \
             "${mask_args[@]}" \
+            "${score_args[@]}" \
             ~{true="--use-weighted-profile" false="" use_weighted_profile} \
             ~{true="--filter-variable-regions" false="" filter_variable_regions} <<'PYTHON_PREPARE'
 import argparse
 from contextlib import ExitStack
 import gzip
 from pathlib import Path
+import re
 
 
 REGION_HEADER = "chrom\tstart\tend\tregion_id\tfitted_combined_methyl\n"
@@ -280,11 +291,49 @@ def read_input_path(list_path):
     return entries[0]
 
 
-def read_regions(handle, path):
+def score_metadata(line):
+    fields = re.split(r"\s*[:=]\s*|\s+", line.lstrip("#").strip(), maxsplit=1)
+    return fields[0], fields[1] if len(fields) == 2 else ""
+
+
+def require_fractional_bedgraph(header, path, unversioned_units):
+    units = set()
+    for line in header:
+        key, value = score_metadata(line)
+        if key == "score_units":
+            if value not in {"fraction", "percent"}:
+                raise ValueError(f"{path}: expected score_units=fraction or score_units=percent")
+            units.add(value)
+        elif key == "methbat_version":
+            version = re.fullmatch(r"(?:methbat\s+)?v?(\d+)\.(\d+)\.\d+(?:[-+][\w.+-]+)?", value)
+            if version and version[1] == "1":
+                units.add("percent")
+            elif version and version.groups() == ("0", "17"):
+                units.add("fraction")
+            else:
+                raise ValueError(f"{path}: unsupported MethBat version for bedGraph score units: {value!r}")
+    if len(units) > 1:
+        raise ValueError(f"{path}: conflicting bedGraph score units in metadata")
+    if not units and unversioned_units is None:
+        raise ValueError(f"{path}: missing bedGraph score units, set unversioned_bedgraph_score_units to fraction")
+    if units == {"percent"}:
+        raise ValueError(f"{path}: expected fractional bedGraph scores, found percent")
+
+
+def read_regions(handle, path, unversioned_units):
     previous_end = {}
+    header = []
     for line_number, line in enumerate(handle, 1):
-        if not line.strip() or line.startswith("#"):
+        if not line.strip():
             continue
+        if line.startswith("#"):
+            if not previous_end:
+                header.append(line)
+            elif score_metadata(line)[0] in {"score_units", "methbat_version"}:
+                raise ValueError(f"{path}:{line_number}: bedGraph score metadata after data rows")
+            continue
+        if not previous_end:
+            require_fractional_bedgraph(header, path, unversioned_units)
         columns = line.rstrip("\r\n").split("\t")
         where = f"{path}:{line_number}"
         if len(columns) != 4:
@@ -307,7 +356,7 @@ def read_regions(handle, path):
         yield chrom, start, end, methylation
 
 
-def split_regions(path, chromosomes):
+def split_regions(path, chromosomes, unversioned_units):
     requested = {chrom: index for index, chrom in enumerate(chromosomes)}
     files = {}
     counts = {}
@@ -315,7 +364,7 @@ def split_regions(path, chromosomes):
     output = None
     try:
         with open_local(path) as handle:
-            for chrom, start, end, methylation in read_regions(handle, path):
+            for chrom, start, end, methylation in read_regions(handle, path, unversioned_units):
                 if requested and chrom not in requested:
                     continue
                 if chrom != current_chrom:
@@ -484,6 +533,7 @@ def split_sample_batches(path, samples_per_batch):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bedgraph-list", required=True)
+    parser.add_argument("--unversioned-bedgraph-score-units", choices=("fraction",))
     parser.add_argument("--manifest-list", required=True)
     parser.add_argument("--chromosomes-list", required=True)
     parser.add_argument("--chromosome-count", required=True, type=int)
@@ -520,7 +570,7 @@ def main():
         manifest = read_input_path(args.manifest_list)
         bedgraph = read_input_path(args.bedgraph_list)
         n_samples = split_sample_batches(manifest, args.samples_per_batch)
-        selected_chromosomes = split_regions(bedgraph, chromosomes)
+        selected_chromosomes = split_regions(bedgraph, chromosomes, args.unversioned_bedgraph_score_units)
         for files, kind, prefix, checks in (
             (args.cpg_masks_list, "cohort_cpg_masks", "mask", None),
             (args.shared_cpg_masks_list, "shared_cpg_masks", "shared-mask", {
@@ -650,14 +700,15 @@ FIELDS = (
     "num_unphased_cpgs", "asm_fishers_pvalue",
 )
 WEIGHTED_FIELDS = (
-    "sample_id", "region_id", "combined_weighted_raw_pp", "combined_weighted_pp",
+    "sample_id", "region_id", "combined_weighted_raw_pp",
     "n_combined_cpgs", "combined_methylated_reads", "combined_unmethylated_reads",
-    "combined_median_depth", "hap1_weighted_raw_pp", "hap1_weighted_pp",
-    "hap2_weighted_raw_pp", "hap2_weighted_pp", "asm_delta_pp", "asm_abs_delta_pp",
+    "combined_median_depth", "hap1_weighted_raw_pp",
+    "hap2_weighted_raw_pp", "asm_delta_pp", "asm_abs_delta_pp",
     "n_asm_cpgs", "hap1_methylated_reads", "hap1_unmethylated_reads",
     "hap2_methylated_reads", "hap2_unmethylated_reads", "asm_fishers_pvalue",
+    "hap1_mean_depth_at_matched_cpgs", "hap2_mean_depth_at_matched_cpgs",
 )
-SHARED_FIELDS = WEIGHTED_FIELDS + ("combined_equal_raw_pp", "combined_equal_pp", "n_shared_cpgs")
+SHARED_FIELDS = WEIGHTED_FIELDS + ("combined_equal_raw_pp", "n_shared_cpgs")
 REGION_FIELDS = ("chrom", "start", "end", "region_id", "fitted_combined_methyl")
 NO_DATA = ("NoData", "NA", "NA", "NA", "NA", "NA", 0, 0, 0, "NA")
 ROUTINE_LOG = re.compile(r"^\[\S+\s+(?:INFO|DEBUG|TRACE)\s+methbat(?:::.*?)?\]")
@@ -774,19 +825,42 @@ class GcsToken:
             return self.token
 
 
-def copy_chromosome_rows(rows, pipe, chrom, keep_positions):
+def contig_aliases(chrom):
+    base = chrom[3:] if chrom.startswith("chr") else chrom
+    if base in ("M", "MT"):
+        return {"M", "MT", "chrM", "chrMT"} - {chrom}
+    return {base, f"chr{base}"} - {chrom, ""}
+
+
+def fail_contig_mismatch(source, chrom, alternate):
+    raise ValueError(
+        f"Expected contig {chrom} in {source}; found alternative contig {alternate}. "
+        "Use one contig naming convention."
+    )
+
+
+def copy_chromosome_rows(rows, pipe, chrom, keep_positions, *, check_aliases=False):
     chromosome = chrom.encode()
+    aliases = {alias.encode() for alias in contig_aliases(chrom)} if check_aliases else set()
+    found = False
+    alternate = None
     for row in rows:
         if row.startswith(b"#"):
             pipe.write(row)
         else:
             fields = row.split(b"\t", 2)
-            if fields[0] == chromosome and (keep_positions is None or int(fields[1]) in keep_positions):
-                pipe.write(row)
+            if fields[0] == chromosome:
+                found = True
+                if keep_positions is None or int(fields[1]) in keep_positions:
+                    pipe.write(row)
+            elif fields[0] in aliases:
+                alternate = fields[0].decode()
+    return found, None if found else alternate
 
 
 def index_slice(source, chrom, target, env, directory, keep_positions):
-    """Replace the slice only after both tabix and bgzip exit successfully."""
+    """Return None on fetch failure, or whether the unmasked query returned rows."""
+    found = None
     with target.open("wb") as output, subprocess.Popen(
         ["tabix", "-h", source, chrom], stdout=subprocess.PIPE, env=env, cwd=directory,
     ) as reader:
@@ -797,9 +871,14 @@ def index_slice(source, chrom, target, env, directory, keep_positions):
             else:
                 with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output) as writer:
                     with writer.stdin as compressed:
-                        copy_chromosome_rows(pipe, compressed, chrom, keep_positions)
+                        found, _ = copy_chromosome_rows(pipe, compressed, chrom, keep_positions)
                     status = writer.wait()
-        return reader.wait() == 0 and status == 0
+        if reader.wait() != 0 or status != 0:
+            return None
+    if found is not None:
+        return found
+    with gzip.open(target, "rb") as rows:
+        return any(row.strip() and not row.startswith(b"#") for row in rows)
 
 
 def stream_slice(source, chrom, target, billing, keep_positions):
@@ -811,11 +890,13 @@ def stream_slice(source, chrom, target, billing, keep_positions):
             with gzip.GzipFile(fileobj=raw) as rows, target.open("wb") as output:
                 with subprocess.Popen(["bgzip", "-l", "1", "-c"], stdin=subprocess.PIPE, stdout=output) as writer:
                     with writer.stdin as pipe:
-                        copy_chromosome_rows(rows, pipe, chrom, keep_positions)
+                        _, alternate = copy_chromosome_rows(rows, pipe, chrom, keep_positions, check_aliases=True)
                     if writer.wait():
                         raise RuntimeError(f"Could not compress the chromosome slice from {source}")
         if reader is not None and reader.wait():
             raise RuntimeError(f"Could not stream {source}")
+        if alternate is not None:
+            fail_contig_mismatch(source, chrom, alternate)
     finally:
         if reader is not None and reader.poll() is None:
             reader.terminate()
@@ -831,6 +912,7 @@ def stage_track(source, chrom, target, billing, token_cache, allow_fallback, kee
         env["GCS_REQUESTER_PAYS_PROJECT"] = billing
     token = None
     with TemporaryDirectory(prefix="tabix-", dir=target.parent) as work:
+        staged = Path(work) / target.name
         for attempt in range(3 if remote else 1):
             if remote:
                 token = token_cache.get(token)
@@ -838,7 +920,17 @@ def stage_track(source, chrom, target, billing, token_cache, allow_fallback, kee
                     env["GCS_OAUTH_TOKEN"] = token
                 else:
                     env.pop("GCS_OAUTH_TOKEN", None)
-            if index_slice(source, chrom, target, env, work, keep_positions):
+            found = index_slice(source, chrom, staged, env, work, keep_positions)
+            if found is False:
+                listing = subprocess.run(["tabix", "-l", source], cwd=work, env=env, stdout=subprocess.PIPE, text=True)
+                if listing.returncode == 0:
+                    contigs = set(listing.stdout.splitlines())
+                    alternates = contig_aliases(chrom) & contigs
+                    if chrom not in contigs and alternates:
+                        fail_contig_mismatch(source, chrom, min(alternates))
+                else:
+                    found = None
+            if found is not None:
                 break
             if remote and attempt < 2:
                 time.sleep(2 * (attempt + 1))
@@ -846,9 +938,11 @@ def stage_track(source, chrom, target, billing, token_cache, allow_fallback, kee
             if not allow_fallback:
                 raise RuntimeError(f"Indexed read failed for {source}. Check the BED, its index, and access.")
             log(f"WARN streaming the whole file {source} after indexed reads failed")
-            stream_slice(source, chrom, target, billing, keep_positions)
-    if build_index:
-        subprocess.run(["tabix", "-p", "bed", str(target)], check=True)
+            stream_slice(source, chrom, staged, billing, keep_positions)
+        if build_index:
+            subprocess.run(["tabix", "-p", "bed", str(staged)], check=True)
+            Path(f"{staged}.tbi").replace(f"{target}.tbi")
+        staged.replace(target)
 
 
 def number(row, key):
@@ -929,10 +1023,10 @@ def profile_sample(sample, native_regions, source_regions, region_ids, chrom, wo
             positions = shared_positions if kind == "combined" and shared_positions is not None else keep_positions
             stage_track(f"{source_prefix}.{kind}.bed.gz", chrom, track, billing, token_cache,
                         allow_fallback, positions, build_index=kernel_args is None)
-            if kind == "combined" and kernel_args is None:
-                with gzip.open(track, "rb") as handle:
-                    if not any(line.strip() and not line.startswith(b"#") for line in handle):
-                        return {}
+        if kernel_args is None:
+            with gzip.open(f"{pileup}.combined.bed.gz", "rb") as handle:
+                if not any(line.strip() and not line.startswith(b"#") for line in handle):
+                    return {}
         output = directory / "profile.tsv"
         if kernel_args is not None:
             return weighted_measurements(kernel_args, source_regions, pileup, output, identifier, region_ids, fields)
@@ -995,6 +1089,12 @@ def main():
             parser.error("Weighted depth and CpG cutoffs must be positive")
         if shutil.which("methbat_weighted_profile") is None:
             parser.error("weighted_profile_image must contain methbat_weighted_profile")
+        version = subprocess.run(["methbat_weighted_profile", "--version"], capture_output=True, text=True)
+        kernel_version = version.stdout.strip()
+        match = re.fullmatch(r"methbat_weighted_profile (\d+)", kernel_version)
+        if version.returncode or not match or int(match[1]) < 3:
+            parser.error("weighted_profile_image must include methbat_weighted_profile version 3 or later "
+                         "for raw methylation and matched-CpG ASM")
         kernel_args = [
             "--min-combined-depth", str(args.min_combined_depth),
             "--min-haplotype-depth", str(args.min_haplotype_depth),
@@ -1003,10 +1103,6 @@ def main():
         fields = WEIGHTED_FIELDS
         if use_shared:
             counts = localized_input_path(args.shared_counts_list)
-            version = subprocess.run(["methbat_weighted_profile", "--version"], capture_output=True, text=True)
-            match = re.fullmatch(r"methbat_weighted_profile (\d+)", version.stdout.strip())
-            if version.returncode or not match or int(match[1]) < 2:
-                parser.error("weighted_profile_image must include methbat_weighted_profile with shared CpG support")
             kernel_args += [
                 "--shared-cpg-counts", counts,
                 "--min-covered-cpg-percent", str(args.min_shared_cpg_coverage_percent),
@@ -1039,7 +1135,8 @@ def main():
             log(f"Using {len(shared_positions):,} shared CpG sites on {chrom} for combined methylation "
                 f"with a per-donor coverage cutoff of {args.min_shared_cpg_coverage_percent}%")
         if args.use_weighted_profile:
-            log(f"Depth cutoffs: combined={args.min_combined_depth}, each haplotype="
+            log(f"Using {kernel_version} with raw methylation estimates. "
+                f"Depth cutoffs: combined={args.min_combined_depth}, each haplotype="
                 f"{args.min_haplotype_depth}, minimum qualifying CpGs={args.min_profile_cpgs}")
 
         def quantify(sample):
@@ -1142,14 +1239,15 @@ PROFILE_HEADER = (
     "num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs", "asm_fishers_pvalue",
 )
 WEIGHTED_PROFILE_HEADER = (
-    "sample_id", "region_id", "combined_weighted_raw_pp", "combined_weighted_pp",
+    "sample_id", "region_id", "combined_weighted_raw_pp",
     "n_combined_cpgs", "combined_methylated_reads", "combined_unmethylated_reads",
-    "combined_median_depth", "hap1_weighted_raw_pp", "hap1_weighted_pp", "hap2_weighted_raw_pp",
-    "hap2_weighted_pp", "asm_delta_pp", "asm_abs_delta_pp", "n_asm_cpgs",
+    "combined_median_depth", "hap1_weighted_raw_pp", "hap2_weighted_raw_pp",
+    "asm_delta_pp", "asm_abs_delta_pp", "n_asm_cpgs",
     "hap1_methylated_reads", "hap1_unmethylated_reads", "hap2_methylated_reads",
     "hap2_unmethylated_reads", "asm_fishers_pvalue",
+    "hap1_mean_depth_at_matched_cpgs", "hap2_mean_depth_at_matched_cpgs",
 )
-SHARED_PROFILE_HEADER = WEIGHTED_PROFILE_HEADER + ("combined_equal_raw_pp", "combined_equal_pp", "n_shared_cpgs")
+SHARED_PROFILE_HEADER = WEIGHTED_PROFILE_HEADER + ("combined_equal_raw_pp", "n_shared_cpgs")
 REGION_HEADER = ("chrom", "start", "end", "region_id", "fitted_combined_methyl")
 SUMMARY_HEADER = (
     "region_id", "chrom", "start", "end", "length_bp", "fitted_methylation_label", "n_samples_expected",
@@ -1161,13 +1259,15 @@ SUMMARY_HEADER = (
 )
 WEIGHTED_SUMMARY_FIELDS = (
     "median_matched_asm_cpgs", "median_hap1_total_reads_per_donor",
-    "median_hap2_total_reads_per_donor",
+    "median_hap2_total_reads_per_donor", "median_hap1_mean_depth_at_matched_cpgs",
+    "median_hap2_mean_depth_at_matched_cpgs",
 )
 VARIABILITY_FIELDS = (
     "region_id", "chrom", "start", "end", "retained_cpgs", "n_observed",
     "transformed_mean", "transformed_variance",
 )
 VARIABILITY_SUFFIX = ".variability_moments.tsv"
+MIN_LOGIT_METHYLATION_FRACTION = 0.005
 
 
 @dataclass(frozen=True)
@@ -1301,11 +1401,11 @@ def metrics(row):
 
 def weighted_metrics(row, include_variability, shared_count):
     try:
-        methyl = number(row[3] if shared_count is None else row[21], 0, 100)
-        coverage = number(row[7], 0, float("inf"))
-        delta = number(row[13], 0, 100)
-        cpgs, combined_methyl, combined_unmethyl = map(int, row[4:7])
-        asm_cpgs, hap1_methyl, hap1_unmethyl, hap2_methyl, hap2_unmethyl = map(int, row[14:19])
+        methyl = number(row[2] if shared_count is None else row[19], 0, 100)
+        coverage = number(row[6], 0, float("inf"))
+        delta = number(row[10], 0, 100)
+        cpgs, combined_methyl, combined_unmethyl = map(int, row[3:6])
+        asm_cpgs, hap1_methyl, hap1_unmethyl, hap2_methyl, hap2_unmethyl = map(int, row[11:16])
         if min(cpgs, combined_methyl, combined_unmethyl, asm_cpgs,
                hap1_methyl, hap1_unmethyl, hap2_methyl, hap2_unmethyl) < 0:
             raise ValueError("Negative CpG or read count")
@@ -1314,7 +1414,7 @@ def weighted_metrics(row, include_variability, shared_count):
         hap2_reads = hap2_methyl + hap2_unmethyl
         if methyl is not None and not (cpgs and combined_reads):
             raise ValueError("Combined estimate lacks CpG or read support")
-        if shared_count is not None and (int(row[22]) != shared_count or cpgs > shared_count):
+        if shared_count is not None and (int(row[20]) != shared_count or cpgs > shared_count):
             raise ValueError("Shared CpG count does not match the region's mask")
         if delta is not None and not (asm_cpgs and hap1_reads and hap2_reads):
             raise ValueError("ASM estimate lacks matched CpG or haplotype read support")
@@ -1325,13 +1425,12 @@ def weighted_metrics(row, include_variability, shared_count):
     summary_metrics = (methyl, coverage, cpgs, delta, methyl is None and delta is None)
     transformed = None
     if include_variability and methyl is not None:
-        # Logit of 0.5 + abs(0.5 - beta), using the same per-CpG pseudocounts.
-        if shared_count is None:
-            minor_reads = min(combined_methyl, combined_unmethyl) + cpgs
-            transformed = log1p(abs(combined_methyl - combined_unmethyl) / minor_reads)
-        else:
-            transformed = abs(log(methyl) - log1p(-methyl))
-    return summary_metrics, transformed, asm_cpgs, hap1_reads, hap2_reads
+        # Use the same finite logit bound for every donor, regardless of read depth.
+        minor = max(min(methyl, 1 - methyl), MIN_LOGIT_METHYLATION_FRACTION)
+        transformed = log1p(-minor) - log(minor)
+    hap1_depth = hap1_reads / asm_cpgs if asm_cpgs else 0
+    hap2_depth = hap2_reads / asm_cpgs if asm_cpgs else 0
+    return summary_metrics, transformed, asm_cpgs, hap1_reads, hap2_reads, hap1_depth, hap2_depth
 
 
 def quantile(values, fraction):

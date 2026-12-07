@@ -113,6 +113,105 @@ def embedded(label):
     return re.search(rf"<<'{label}'\n(.*?)\n{label}\n", source, re.S)[1]
 
 
+def test_staging_contig_aliases():
+    profile_source = DESCRIPTOR.with_name("MethBat_profile_segments.wdl").read_text()
+    profile_batch = re.search(r"<<'PYTHON_BATCH'\n(.*?)\nPYTHON_BATCH\n", profile_source, re.S)[1]
+    cases = (
+        ("chr21", "chr21", "ok", "chr21\t10\t11\t50\n", None),
+        ("chr21", "chr7", "ok", "", None),
+        ("chr21", "21", "ok", "", "21"),
+        ("21", "chr21", "ok", "", "chr21"),
+        ("chrM", "MT", "ok", "", "MT"),
+        ("chr21", "21", "no-range", "", "21"),
+        ("chr21", "chr7", "no-list", "", None),
+    )
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "tmp_fetch").mkdir()
+        (root / "fetch_one.sh").write_text(embedded("FETCH"))
+        (root / "token_fixture.py").write_text("print('test-token')\n")
+        (root / "profile_stage.py").write_text(profile_batch)
+        stubs = {
+            "tabix": r"""
+import os, sys
+args = sys.argv[1:]
+assert os.environ["GCS_REQUESTER_PAYS_PROJECT"] == "test-billing"
+assert os.environ["GCS_OAUTH_TOKEN"] == "test-token"
+assert args[1] == "gs://fixtures/donor_a.combined.bed.gz"
+contig = os.environ["FIXTURE_CONTIG"]
+status = os.environ["FIXTURE_INDEX_STATUS"]
+if args[0] == "-l":
+    if status == "no-list":
+        sys.exit(1)
+    print(contig)
+elif args[0] == "-h":
+    if status == "no-range":
+        sys.exit(1)
+    print("#synthetic header")
+    if args[2] == contig:
+        print(f"{contig}\t10\t11\t50")
+else:
+    raise AssertionError(args)
+""",
+            "gsutil": r"""
+import gzip, os, sys
+from pathlib import Path
+assert sys.argv[1:] == ["-u", "test-billing", "cat", "gs://fixtures/donor_a.combined.bed.gz"]
+Path(os.environ["FIXTURE_FALLBACK"]).touch()
+contig = os.environ["FIXTURE_CONTIG"]
+sys.stdout.buffer.write(gzip.compress(f"#synthetic header\n{contig}\t10\t11\t50\n".encode()))
+""",
+            "bgzip": "import gzip, sys\nsys.stdout.buffer.write(gzip.compress(sys.stdin.buffer.read()))\n",
+            "sleep": "",
+        }
+        for name, body in stubs.items():
+            tool = root / name
+            tool.write_text(f"#!{sys.executable}\n" + body)
+            tool.chmod(0o700)
+
+        uri = "gs://fixtures/donor_a.combined.bed.gz"
+        python_worker = """
+import sys
+from pathlib import Path
+import profile_stage
+class Token:
+    def get(self, previous):
+        return "test-token"
+profile_stage.time.sleep = lambda seconds: None
+profile_stage.stage_track(sys.argv[1], sys.argv[2], Path(sys.argv[3]), "test-billing",
+                          Token(), True, None, build_index=False)
+"""
+        for staging in ("joint", "standalone"):
+            for requested, available, index_status, data, alternate in cases:
+                fallback = root / "used_fallback"
+                fallback.unlink(missing_ok=True)
+                target = root / "output.bed.gz"
+                target.unlink(missing_ok=True)
+                env = os.environ | {
+                    "PATH": f"{root}:{os.environ['PATH']}", "CHROMO": requested,
+                    "GCS_REQUESTER_PAYS_PROJECT": "test-billing", "BILLING": "test-billing",
+                    "ALLOW_FALLBACK": "true", "USE_TABIX": "1", "PROFILE_SAMPLES": "false",
+                    "FETCH_TMP": str(root / "tmp_fetch"), "TOKEN_HELPER": str(root / "token_fixture.py"),
+                    "FIXTURE_CONTIG": available, "FIXTURE_INDEX_STATUS": index_status,
+                    "FIXTURE_FALLBACK": str(fallback),
+                }
+                command = (
+                    ["bash", str(root / "fetch_one.sh"), "donor_a", uri, str(target)]
+                    if staging == "joint" else
+                    [sys.executable, "-B", "-c", python_worker, uri, requested, str(target)]
+                )
+                outcome = subprocess.run(command, env=env, cwd=root, capture_output=True, text=True)
+                log = outcome.stdout + outcome.stderr
+                if alternate is not None:
+                    assert outcome.returncode != 0 and not target.exists(), (staging, requested, available, log)
+                    assert "contig" in log and requested in log and alternate in log, log
+                else:
+                    assert outcome.returncode == 0, (staging, requested, available, log)
+                    with gzip.open(target, "rt") as rows:
+                        assert rows.read() == "#synthetic header\n" + data
+                assert fallback.exists() == (index_status != "ok"), (staging, requested, available, log)
+
+
 def load(root, total, fail=False):
     loader = r"""
 import os
@@ -195,5 +294,6 @@ def test_loading_and_profiling():
 
 if __name__ == "__main__":
     test_staging()
+    test_staging_contig_aliases()
     test_loading_and_profiling()
     print("MethBat progress and diagnostic logging checks passed.")
