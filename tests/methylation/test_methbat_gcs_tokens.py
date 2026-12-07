@@ -36,7 +36,6 @@ class TokenTest(unittest.TestCase):
             "METADATA_CALLS": str(self.calls),
             "CHROMO": "chr2",
             "USE_TABIX": "1",
-            "PROFILE_SAMPLES": "false",
             "ALLOW_FALLBACK": "false",
             "GCS_REQUESTER_PAYS_PROJECT": "synthetic-billing-project",
         }

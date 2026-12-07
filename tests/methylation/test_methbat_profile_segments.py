@@ -429,13 +429,13 @@ if uri.startswith("gs://pileups/covered."):
         self.assertEqual(float(first["hap1_weighted_raw_pp"]), 100)
         self.assertEqual(float(first["hap2_weighted_raw_pp"]), 0)
 
-    def test_shared_cpg_profile_applies_gate_and_equal_weights_through_gather(self):
-        mask = self.root / "shared CpGs.bed"
-        mask.write_text("#chromosome=chr21\n#shared_min_depth=4\n#shared_donor_count=2\n"
+    def test_segmentation_cpg_mask_applies_to_all_tracks_through_gather(self):
+        mask = self.root / "segmentation CpGs.bed"
+        mask.write_text("#chromosome=chr21\n#min_sample_percent=90\n#donor_count=2\n#cohort_min_median_depth=5\n"
                         + "".join(f"chr21\t{pos}\t{pos + 1}\n"
                                   for pos in (*range(10, 15), *range(20, 25))))
         regions, batches = self.prepare_inputs(
-            shared_cpg_masks=[self.cloud(mask)], use_weighted_profile=True,
+            segmentation_cpg_masks=[self.cloud(mask)], use_weighted_profile=True,
         )
         prepared = self.root / "prepared"
         counts, = prepared.glob("shared-counts-*.tsv")
@@ -455,8 +455,10 @@ print("#chrom\\tbegin\\tend\\tmod_score\\ttype\\tcov\\test_mod_count\\test_unmod
 kind = uri.split(".")[-3]
 if "covered" in uri:
     rows = {"combined": [(10, 4, 0), (11, 0, 20), (12, 4, 0), (13, 4, 0),
-                         (14, 3, 0), (19, 0, 90), (20, 4, 0), (21, 4, 0), (22, 4, 0)],
-            "hap1": [(25, 4, 0)], "hap2": [(25, 0, 4)]}[kind]
+                         (14, 3, 0), (19, 0, 90), (20, 4, 4), (21, 1, 6), (22, 4, 0),
+                         (25, 4, 4), (30, 4, 4)],
+            "hap1": [(20, 0, 4), (21, 1, 2), (25, 4, 0), (30, 4, 0)],
+            "hap2": [(20, 4, 0), (21, 0, 4), (25, 0, 4), (30, 0, 4)]}[kind]
 else:
     rows = {"combined": [(10, 4, 0), (11, 0, 20), (12, 4, 0), (13, 0, 20), (14, 0, 20)],
             "hap1": [], "hap2": []}[kind]
@@ -484,9 +486,26 @@ for pos, methylated, unmethylated in rows:
         self.assertEqual(second["n_combined_cpgs"], "3")
         self.assertEqual(second["combined_equal_raw_pp"], "NA")
         self.assertEqual(second["combined_weighted_raw_pp"], "NA")
+        # Only site 20 is shared and has enough reads on both haplotypes.
+        self.assertEqual(second["n_asm_cpgs"], "1")
+        self.assertEqual(float(second["asm_delta_pp"]), 100)
         self.assertEqual(float(second["asm_abs_delta_pp"]), 100)
         self.assertEqual(empty["n_shared_cpgs"], "0")
         self.assertEqual(empty["combined_equal_raw_pp"], "NA")
+        self.assertEqual(empty["n_asm_cpgs"], "0")
+        self.assertEqual(empty["asm_abs_delta_pp"], "NA")
+
+        cohort = self.root / "broader median-depth CpGs.bed.gz"
+        with gzip.open(cohort, "wt") as handle:
+            handle.write("#chromosome=chr21\n#chrom\tstart\tend\n")
+            for pos in (*range(10, 15), *range(20, 26), 30):
+                handle.write(f"chr21\t{pos}\t{pos + 1}\n")
+        out = self.root / "shared with cohort"
+        self.run_task("ProfileSegmentBatch", out, {
+            **batch_inputs, "sample_batch": batches[0], "cohort_cpg_mask": self.cloud(cohort),
+        })
+        with gzip.open(out / "profile_batch.tsv.gz", "rt") as handle:
+            self.assertEqual(list(csv.DictReader(handle, delimiter="\t")), [first, second, empty])
 
         out = self.root / "shared stricter"
         self.run_task("ProfileSegmentBatch", out, {
@@ -513,6 +532,10 @@ for pos, methylated, unmethylated in rows:
             self.assertAlmostEqual(float(actual), expected)
         self.assertEqual(below[4:], ["NA", "NA"])
         self.assertEqual(empty[4:], ["NA", "NA"])
+        with gzip.open(out / "shared.asm_profile.bed.gz", "rt") as handle:
+            _, _, asm_below, asm_empty = list(csv.reader(handle, delimiter="\t"))
+        self.assertEqual(asm_below[4:], ["1.0", "NA"])
+        self.assertEqual(asm_empty[4:], ["NA", "NA"])
         with gzip.open(out / "shared.region_summary.tsv.gz", "rt") as handle:
             first, second, _ = list(csv.DictReader(handle, delimiter="\t"))
         self.assertEqual(first["n_shared_cpgs"], "5")
@@ -572,6 +595,18 @@ for pos, methylated, unmethylated in rows:
         self.run_task("PrepareProfileInputs", self.root / "presence mask in shared mode", {
             **inputs, "shared_cpg_masks": [self.cloud(presence_mask)],
         }, want_error="segmentation presence mask supplied as shared_cpg_masks")
+        self.run_task("PrepareProfileInputs", self.root / "conflicting mask inputs", {
+            **inputs, "shared_cpg_masks": [self.cloud(custom_mask)],
+            "segmentation_cpg_masks": [self.cloud(presence_mask)],
+        }, want_error="provide segmentation_cpg_masks or shared_cpg_masks")
+        self.run_task("PrepareProfileInputs", self.root / "unexpected segmentation mask format", {
+            **inputs, "segmentation_cpg_masks": [self.cloud(custom_mask)],
+        }, want_error="missing segmentation mask metadata")
+        wrong_donors = self.root / "wrong donors.bed"
+        wrong_donors.write_text("#chromosome=chr21\n#min_sample_percent=90\n#donor_count=2\nchr21\t10\t11\n")
+        self.run_task("PrepareProfileInputs", self.root / "different segmentation donor count", {
+            **inputs, "segmentation_cpg_masks": [self.cloud(wrong_donors)],
+        }, want_error="donor_count is 2, expected 1")
 
     def test_requested_chromosome_order_matches_glob_order(self):
         bedgraph = self.root / "segments.bedgraph"

@@ -34,10 +34,6 @@ def run(mode, *, fallback=False):
         stub("python3", "printf 'synthetic-token\\n'")
         stub("sleep", "true")
         stub("tabix", """
-if [[ "$1" == -p ]]; then
-    printf 'index\\n' > "$3.tbi"
-    exit 0
-fi
 test "$1" = -h && test "$3" = chr9
 printf '%s\\t%s\\n' "${FETCH_PASS:-1}" "$2" >> "$ATTEMPTS"
 if [[ "$2" == "$MISSING" && "$MODE" != no-error ]]; then
@@ -48,7 +44,6 @@ if [[ "$2" == "$MISSING" && "$MODE" != no-error ]]; then
 fi
 printf 'chr9\\t1\\t2\\t50\\n'
 """)
-        stub("bgzip", 'test "$1" = -l && test "$3" = -c\ngzip -c')
         stub("gsutil", """
 test "$1" = -u && test "$2" = synthetic-billing
 test "$3" = cat && test "$4" = "$MISSING"
@@ -66,7 +61,6 @@ printf 'chr9\\t1\\t2\\t40\\nchr10\\t1\\t2\\t60\\n' | gzip -c
         env = os.environ | {
             "PATH": f"{tools}:{os.environ['PATH']}",
             "USE_TABIX": "1",
-            "PROFILE_SAMPLES": "true",
             "ALLOW_FALLBACK": str(fallback).lower(),
             "BILLING": "synthetic-billing",
             "CHROMO": "chr9",
@@ -83,7 +77,8 @@ printf 'chr9\\t1\\t2\\t40\\nchr10\\t1\\t2\\t60\\n' | gzip -c
         streams = fallback_log.read_text().splitlines() if fallback_log.exists() else []
         missing_output = root / "input_cpg/A/pileup.hap1.bed.gz"
         data = gzip.decompress(missing_output.read_bytes()).decode() if missing_output.exists() else None
-        ready = all((root/job[2]).is_file() and Path(str(root/job[2])+".tbi").is_file() for job in jobs)
+        ready = all((root / job[2]).is_file() for job in jobs)
+        assert not list((root / "input_cpg").rglob("*.tbi"))
         return result, records, streams, data, ready
 
 

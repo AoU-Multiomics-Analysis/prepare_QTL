@@ -74,7 +74,7 @@ This chromosome-specific reduction also avoids the `data.table` limit of 2,147,4
 
 ## Donor profiles for MethBat segments
 
-Use [`MethBat_profile_segments`](../workflows/methylation/MethBat_profile_segments.wdl) to quantify fitted segments from a completed joint segmentation. Supply its combined methylation bedGraph and the sample manifest used for joint segmentation. Each row must have a unique donor identifier and BED prefix. Both workflows reject repeated prefixes before staging. Both also check for chromosome aliases when an indexed chromosome query returns no rows. A mismatch such as `chr21` and `21` stops the task. The profile uses the same segment coordinates for combined methylation and ASM.
+Use [`MethBat_profile_segments`](../workflows/methylation/MethBat_profile_segments.wdl) to quantify fitted segments from a completed joint segmentation. Supply the combined methylation bedGraph, the segmentation CpG masks, and the original sample manifest. Each row must have a unique donor identifier and BED prefix. Both workflows reject repeated prefixes before staging. Both also check for chromosome aliases when an indexed chromosome query returns no rows. A mismatch such as `chr21` and `21` stops the task. The profile uses the same segment coordinates for combined methylation and ASM.
 
 The profiler requires fractional bedGraph scores on a 0–1 scale. It recognizes the score-unit header and the MethBat 0.17 version header. For an older file without either header, set `unversioned_bedgraph_score_units` to `fraction` only if you know its scale. [`MethBat_jointseg_merge`](../workflows/methylation/MethBat_jointseg_merge.wdl) rejects mixes of fractional and percentage scores in a track. Its `unversioned_bedgraph_score_units` input declares the scale of nonempty input bedGraphs that have no unit metadata.
 
@@ -88,31 +88,19 @@ For ASM, a matched CpG is a site in a donor and segment that meets the read-dept
 
 The per-chromosome `.profile.bed.gz` and `.asm_profile.bed.gz` contain raw combined methylation and the absolute ASM difference, respectively. Both use a 0–1 scale. Across donors with matches, the region summary reports the median matched CpG count, median total reads, and median of the per-donor mean depths for each haplotype.
 
-### Reuse the cohort CpG depth filter in profiling
+### Share the segmentation CpG mask with profiling
 
-The chromosome and genome-wide joint segmentation workflows use MethBat 0.17.0 for the three legacy pileup BEDs. The depth cutoff and mask outputs use this same version. If the staged combined pileups contain no rows for the requested chromosome, the task reports an input error before screening CpGs. A chromosome with input rows can produce empty outputs when every site fails the depth cutoff.
+The chromosome and genome-wide workflows use MethBat 0.17.0 for the legacy pileup BEDs. They write one CpG mask per chromosome. The mask contains the combined CpGs that have positive exported read depth in at least 90% of manifest donors and pass any configured cohort median-depth cutoff. The mask records the eligible CpGs before MethBat fits segment boundaries. If you override the default joint segmentation image, use one with `methbat_cpg_mask` version 3 or later.
 
-Set `min_cohort_median_depth` to `5` in the chromosome or genome-wide joint segmentation workflow. Set `runtime_attr_override.docker` for the chromosome workflow or `segmentation_runtime_attr_override.docker` for the genome-wide workflow to the published MethBat image with the depth filter.
+Set `min_cohort_median_depth` to apply the optional cohort filter. For each CpG, the workflow counts a donor with no exported row as zero depth. For an even number of donors, it averages the two middle depths. If none of the staged combined pileups has a row for the requested chromosome, segmentation reports an input error before it checks depth.
 
-For each CpG, the workflow takes the median combined read depth across the sample manifest. It counts a donor with no row for that CpG as zero. For an even number of donors, it averages the two middle depths. The chromosome output `cohort_cpg_mask` is a separate compressed BED of the 0-based, single-base CpG coordinates that pass. The genome-wide workflow returns these BEDs in `cohort_cpg_masks`.
+Pass the genome-wide workflow's `segmentation_cpg_masks` output to the input of the same name in the standalone profiler. For separate chromosome jobs, collect the `segmentation_cpg_mask` BEDs into an array. The profiler uses the mask on the combined, hap1, and hap2 tracks. ASM uses the masked sites that pass the depth cutoff on both haplotypes.
 
-Pass the BEDs for the selected chromosomes to `MethBat_profile_segments.cohort_cpg_masks`. For independent chromosome jobs, collect the `cohort_cpg_mask` files into an array. When this is the only mask, it applies to all three tracks. When both masks are present, the shared mask applies to combined methylation and the cohort mask applies to the haplotype tracks.
+For combined methylation, each donor must meet `min_combined_depth` at `min_shared_cpg_coverage_percent` of the masked CpGs in that segment. The defaults are at least 4 reads at 80% of the sites. The workflow reports `NA` below the threshold or if the segment has no masked sites. The `min_profile_cpgs` cutoff also applies.
 
-### Record the CpGs that pass the segmentation presence filter
+At each covered CpG, divide methylated reads by total reads, then average these fractions with equal weights. The batch table reports the percentage as `combined_equal_raw_pp`, the count of covered CpGs, and the total number of masked CpGs in the region.
 
-Set `emit_segmentation_presence_mask = true` to record the combined CpGs that pass the MethBat v0.17 sample presence filter. This input takes the value of `emit_shared_cpg_mask` by default. Use an updated Prepare QTL MethBat image.
-
-The filter requires at least one combined read in at least 90% of donors in the manifest. If you set a cohort median-depth cutoff, the presence BED contains only sites that also pass that cutoff. The WDL returns the compressed BED as `segmentation_presence_cpg_mask` for one chromosome or as `segmentation_presence_cpg_masks` for a genome-wide run. Each BED records the cutoff and donor count in its header. It records the eligible CpGs before MethBat fits segment boundaries.
-
-### Profile combined methylation with equal CpG weights
-
-Set `emit_shared_cpg_mask = true` in joint segmentation and use a MethBat image with shared CpG support. By default, the shared mask retains CpGs with at least 4 reads in at least 95% of donors. If `min_cohort_median_depth` is set, each site must also meet that cutoff. The site list uses the entire sample manifest.
-
-Pass the resulting `shared_cpg_masks` to the profile workflow. For separate chromosome jobs, collect the corresponding `shared_cpg_mask` BED files. Use the same sample manifest in both workflows. Set `weighted_profile_image` to an image with `methbat_weighted_profile` version 3 or later. The default profile depth is 4 reads per CpG. If you change `shared_cpg_min_depth` in joint segmentation, set `min_combined_depth` to the same value in profiling.
-
-For each donor and region, the workflow requires coverage at `min_shared_cpg_coverage_percent` of the region's shared CpGs or more. The default is 80%. A donor must cover at least 4 out of 5 shared CpGs at this default. The workflow reports `NA` when the donor falls below the cutoff or the region has no shared CpGs. The `min_profile_cpgs` cutoff still applies.
-
-At each covered shared CpG, divide methylated reads by total reads, then average these fractions with equal weights. The batch table reports this percentage as `combined_equal_raw_pp`. It also reports the count of covered shared CpGs and the total number of shared CpGs in the region.
+For older runs, the standalone workflow also accepts the former `shared_cpg_masks` and `cohort_cpg_masks` inputs.
 
 ### Filter regions by donor variability
 

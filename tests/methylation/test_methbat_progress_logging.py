@@ -39,7 +39,7 @@ printf 'STAGED_BED\\t%s\\n' "${3%/*}"
             for track in ("combined", "hp1", "hp2") for sample in identifiers
         ))
         return subprocess.run(
-            ["bash", "-c", 'set -euo pipefail\nchromo=chr2\nexport FETCH_TMP="$PWD/tmp_fetch" PROFILE_SAMPLES=false\nlog() { printf "%s\\n" "$*"; }\n' + script],
+            ["bash", "-c", 'set -euo pipefail\nchromo=chr2\nexport FETCH_TMP="$PWD/tmp_fetch"\nlog() { printf "%s\\n" "$*"; }\n' + script],
             cwd=root, capture_output=True, text=True, env=os.environ,
         )
 
@@ -93,7 +93,7 @@ def test_staging():
         job_log = root / "job.log"
         with job_log.open("w") as logfile:
             process = subprocess.Popen(
-                ["bash", "-c", 'set -euo pipefail\nchromo=chr2\nexport FETCH_TMP="$PWD/tmp_fetch" PROFILE_SAMPLES=false\nlog() { printf "%s\\n" "$*"; }\n' + script],
+                ["bash", "-c", 'set -euo pipefail\nchromo=chr2\nexport FETCH_TMP="$PWD/tmp_fetch"\nlog() { printf "%s\\n" "$*"; }\n' + script],
                 cwd=root, stdout=logfile, stderr=logfile, env=os.environ | {"PATH": f"{root}:{os.environ['PATH']}"},
             )
             try:
@@ -190,7 +190,7 @@ profile_stage.stage_track(sys.argv[1], sys.argv[2], Path(sys.argv[3]), "test-bil
                 env = os.environ | {
                     "PATH": f"{root}:{os.environ['PATH']}", "CHROMO": requested,
                     "GCS_REQUESTER_PAYS_PROJECT": "test-billing", "BILLING": "test-billing",
-                    "ALLOW_FALLBACK": "true", "USE_TABIX": "1", "PROFILE_SAMPLES": "false",
+                    "ALLOW_FALLBACK": "true", "USE_TABIX": "1",
                     "FETCH_TMP": str(root / "tmp_fetch"), "TOKEN_HELPER": str(root / "token_fixture.py"),
                     "FIXTURE_CONTIG": available, "FIXTURE_INDEX_STATUS": index_status,
                     "FIXTURE_FALLBACK": str(fallback),
@@ -231,45 +231,9 @@ if sys.argv[2] == "yes":
     )
 
 
-def prepare(root, total):
-    with (root / "cohort.tsv").open("w") as manifest:
-        manifest.write("identifier\tfilename\tlabels\n")
-        for sample in range(1, total + 1):
-            root_sample = root / "input_cpg" / f"{sample:05d}"
-            root_sample.mkdir(parents=True)
-            with gzip.open(root_sample / "pileup.combined.bed.gz", "wt") as bed:
-                bed.write("chr2\t1\t2\t50\n")
-            manifest.write(f"{sample}\tinput_cpg/{sample:05d}/pileup\t\n")
-    (root / "result.meth_regions.bed").write_text("chr2\t1\t2\tMethylated\n")
-
-
-def profile(root, *, fail=False):
-    fake = root / "methbat"
-    fake.write_text('''#!/usr/bin/env python3
-from pathlib import Path
-import os
-import sys
-print('[2026-12-02T01:45:13Z INFO  methbat::cpg_parser] Loading sample pileup', file=sys.stderr)
-if sys.argv[sys.argv.index("--input-prefix") + 1] == "input_cpg/00001/pileup":
-    print("[2026-12-02T01:45:14Z WARN methbat::profile] synthetic warning", file=sys.stderr)
-    if os.environ.get("FAIL_PROFILE") == "yes":
-        print("synthetic profile error", file=sys.stderr)
-        sys.exit(71)
-out = Path(sys.argv[sys.argv.index("--output-region-profile") + 1])
-out.write_text("chrom\\tstart\\tend\\tsummary_label\\tmean_combined_methyl\\tmean_hap1_methyl\\tmean_hap2_methyl\\tmean_meth_delta\\tmedian_total_coverage\\tnum_phased_cpgs\\tnum_partial_cpgs\\tnum_unphased_cpgs\\tasm_fishers_pvalue\\nchr2\\t1\\t2\\tMethylated\\t0.5\\t0.2\\t0.8\\t0.6\\t12\\t1\\t0\\t0\\t0.01\\n")
-''')
-    fake.chmod(0o700)
-    return subprocess.run(
-        [sys.executable, "-", "cohort.tsv", "result", "chr2", "8", "8", "methbat"], cwd=root,
-        env=os.environ | {"PATH": f"{root}:{os.environ['PATH']}", "FAIL_PROFILE": "yes" if fail else "no"},
-        input=embedded("PYTHON_PROFILE"), capture_output=True, text=True,
-    )
-
-
-def test_loading_and_profiling():
+def test_loading():
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        prepare(root, 251)
         result = load(root, 251)
         assert result.returncode == 0, result.stderr
         assert re.findall(r"samples_started=(\d+)/(\d+)", result.stdout) == [("250", "251"), ("251", "251")], result.stdout
@@ -280,20 +244,9 @@ def test_loading_and_profiling():
         assert result.returncode == 137 and "methbat_peak_rss_kib=" in result.stdout, result
         result = load(root, 250)
         assert re.findall(r"samples_started=(\d+)/(\d+)", result.stdout) == [("250", "250")], result.stdout
-        result = profile(root)
-        assert result.returncode == 0, result.stderr
-        assert re.findall(r"samples_processed=(\d+)/(\d+)", result.stdout) == [("250", "251"), ("251", "251")], result.stdout
-        assert "synthetic warning" in result.stderr and "Loading sample pileup" not in result.stderr
-        with gzip.open(root / "result.sample_profiles.tsv.gz", "rt") as profiles:
-            assert sum(1 for _ in profiles) == 252
-        result = profile(root, fail=True)
-        assert result.returncode != 0 and "synthetic profile error" in result.stderr
-        assert "MethBat profile failed for sample 1: exit 71" in result.stderr
-        assert "samples_processed=251/251" not in result.stdout
-
 
 if __name__ == "__main__":
     test_staging()
     test_staging_contig_aliases()
-    test_loading_and_profiling()
+    test_loading()
     print("MethBat progress and diagnostic logging checks passed.")
