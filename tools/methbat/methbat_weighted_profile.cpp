@@ -494,6 +494,7 @@ void run(const Options& options) {
         const Count shared_cpgs = shared_counts ? shared_counts->read(id, end - start) : 0;
         long double sum_beta = 0;
         long double sum_smoothed_beta = 0;
+        long double sum_asm_difference = 0;
         depths.clear();
         combined.advance_to(start);
         while (combined.before(end)) {
@@ -523,9 +524,16 @@ void run(const Options& options) {
             } else if (right.start < left.start) {
                 hap2.advance_to(left.start);
             } else {
-                if (left.depth() >= options.haplotype_depth && right.depth() >= options.haplotype_depth) {
+                const auto left_depth = left.depth();
+                const auto right_depth = right.depth();
+                if (left_depth >= options.haplotype_depth && right_depth >= options.haplotype_depth) {
                     first.observe(left);
                     second.observe(right);
+                    const auto left_fraction = static_cast<long double>(left.methylated) / left_depth;
+                    const auto right_fraction = static_cast<long double>(right.methylated) / right_depth;
+                    const auto common_depth = static_cast<long double>(std::min(left_depth, right_depth));
+                    // Apply the same +1/+1 pseudocount adjustment to both haplotypes.
+                    sum_asm_difference += (right_fraction - left_fraction) * common_depth / (common_depth + 2);
                 }
                 hap1.advance();
                 hap2.advance();
@@ -544,7 +552,7 @@ void run(const Options& options) {
         print_value(depths.empty() ? 0 : median(depths), !depths.empty());
         print_estimates(first, asm_supported);
         print_estimates(second, asm_supported);
-        const auto delta = asm_supported ? second.weighted_percentage(true) - first.weighted_percentage(true) : 0;
+        const auto delta = asm_supported ? 100 * sum_asm_difference / first.cpgs : 0;
         print_value(delta, asm_supported);
         print_value(std::abs(delta), asm_supported);
         std::cout << '\t' << first.cpgs << '\t' << first.methylated << '\t' << first.unmethylated
