@@ -86,6 +86,19 @@ class CiPathTests(unittest.TestCase):
                          {'build_and_push', 'build_cell_type_specific_expression',
                           'build_methylation_rust', 'container', 'trans_ld_image'})
 
+    def test_pb_cpg_downsample_image_builds_only_for_its_runtime_files(self):
+        for event in ('push', 'pull_request'):
+            for name in ('Dockerfile', 'pb_cpg_downsample.py'):
+                with self.subTest(event=event, name=name):
+                    self.assertEqual(self.heavy_jobs('tools/pb_cpg_downsample/' + name, event),
+                                     {'smoke_pb_cpg_downsample_image'})
+            for path in ('workflows/methylation/PbCpgDownsample.wdl',
+                         'workflows/methylation/README.md',
+                         'tests/methylation/test_pb_cpg_downsample.py',
+                         '.github/workflows/pb-cpg-downsample-image.yml'):
+                with self.subTest(event=event, path=path):
+                    self.assertEqual(self.heavy_jobs(path, event), set())
+
 
 class IntegrationSelectionTests(unittest.TestCase):
     def setUp(self):
