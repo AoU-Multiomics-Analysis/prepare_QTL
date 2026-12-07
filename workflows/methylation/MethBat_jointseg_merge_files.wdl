@@ -1,5 +1,15 @@
 version 1.0
 
+struct MergeChromosomeLabels {
+    Array[String]? meth_regions
+    Array[String]? combined_methyl
+    Array[String]? asm
+    Array[String]? profile_beds
+    Array[String]? asm_profile_beds
+    Array[String]? region_summaries
+    Array[String]? profile_tables
+}
+
 workflow MethBat_jointseg_merge_files {
     meta {
         description: "Merge MethBat chromosome tracks, region summaries, and sample profiles into compressed files with one column header."
@@ -14,6 +24,8 @@ workflow MethBat_jointseg_merge_files {
         Array[File] asm_profile_beds = []
         Array[File] region_summaries = []
         Array[File] profile_tables = []
+        # Each supplied list matches the corresponding file array in length and order.
+        MergeChromosomeLabels chromosome_labels = object {}
         String prefix
 
         # Write a tabix index next to each compressed track or profile BED.
@@ -26,6 +38,7 @@ workflow MethBat_jointseg_merge_files {
     call MergeChromosomeFiles as merge_meth_regions {
         input:
             files = meth_regions_beds,
+            expected_chromosomes = select_first([chromosome_labels.meth_regions, []]),
             output_name = prefix + ".meth_regions.bed",
             regions_tsv_name = prefix + ".meth_regions.profile_regions.tsv",
             bgzip_and_index = bgzip_and_index,
@@ -36,6 +49,7 @@ workflow MethBat_jointseg_merge_files {
         call MergeChromosomeFiles as merge_combined_methyl {
             input:
                 files = combined_methyl_bedgraphs,
+                expected_chromosomes = select_first([chromosome_labels.combined_methyl, []]),
                 output_name = prefix + ".combined_methyl.bedgraph",
                 bgzip_and_index = bgzip_and_index,
                 unversioned_bedgraph_score_units = unversioned_bedgraph_score_units,
@@ -47,6 +61,7 @@ workflow MethBat_jointseg_merge_files {
         call MergeChromosomeFiles as merge_asm {
             input:
                 files = asm_bedgraphs,
+                expected_chromosomes = select_first([chromosome_labels.asm, []]),
                 output_name = prefix + ".asm.bedgraph",
                 bgzip_and_index = bgzip_and_index,
                 unversioned_bedgraph_score_units = unversioned_bedgraph_score_units,
@@ -58,6 +73,7 @@ workflow MethBat_jointseg_merge_files {
         call MergeChromosomeFiles as merge_profiles {
             input:
                 files = profile_beds,
+                expected_chromosomes = select_first([chromosome_labels.profile_beds, []]),
                 output_name = prefix + ".profile.bed",
                 is_profile_bed = true,
                 bgzip_and_index = bgzip_and_index,
@@ -69,6 +85,7 @@ workflow MethBat_jointseg_merge_files {
         call MergeChromosomeFiles as merge_asm_profiles {
             input:
                 files = asm_profile_beds,
+                expected_chromosomes = select_first([chromosome_labels.asm_profile_beds, []]),
                 output_name = prefix + ".asm_profile.bed",
                 is_profile_bed = true,
                 bgzip_and_index = bgzip_and_index,
@@ -80,6 +97,7 @@ workflow MethBat_jointseg_merge_files {
         call MergeChromosomeTables as merge_region_summaries {
             input:
                 files = region_summaries,
+                expected_chromosomes = select_first([chromosome_labels.region_summaries, []]),
                 output_name = prefix + ".region_summary.tsv",
                 table_type = "summary",
                 runtime_attr_override = runtime_attr_override
@@ -90,6 +108,7 @@ workflow MethBat_jointseg_merge_files {
         call MergeChromosomeTables as merge_profile_tables {
             input:
                 files = profile_tables,
+                expected_chromosomes = select_first([chromosome_labels.profile_tables, []]),
                 output_name = prefix + ".sample_profiles.tsv",
                 table_type = "profile",
                 runtime_attr_override = runtime_attr_override
@@ -126,6 +145,7 @@ task MergeChromosomeFiles {
 
     input {
         Array[File] files
+        Array[String] expected_chromosomes = []
         String output_name
         # If set, also write a methbat profile regions TSV with this name.
         String? regions_tsv_name
@@ -143,13 +163,22 @@ task MergeChromosomeFiles {
         output_name_list='~{write_lines([output_name])}'
         IFS= read -r output_name < "${output_name_list}"
         echo "[$(date -u +%FT%TZ)] merging chromosome files into ${output_name}.gz" >&2
-        score_args=()
+        merge_args=()
         if ~{true="true" false="false" defined(unversioned_bedgraph_score_units)}; then
             IFS= read -r score_units < '~{write_lines(select_all([unversioned_bedgraph_score_units]))}'
-            score_args+=(--unversioned-bedgraph-score-units "$score_units")
+            merge_args+=(--unversioned-bedgraph-score-units "$score_units")
         fi
+        if [[ ~{length(expected_chromosomes)} -gt 0 ]]; then
+            if [[ ~{length(expected_chromosomes)} -ne ~{length(files)} ]]; then
+                echo 'ERROR expected one chromosome label per input file' >&2
+                exit 1
+            fi
+            merge_args+=(--expected-chromosomes-list '~{write_lines(expected_chromosomes)}')
+        fi
+        temporary_gz=$(mktemp -- "${output_name}.gz.XXXXXX")
+        trap 'rm -f -- "$temporary_gz" "${temporary_gz}.tbi"' EXIT
         python3 - "${output_name_list}" '~{write_lines([select_first([regions_tsv_name, ""])])}' \
-            '~{write_lines(files)}' '~{is_profile_bed}' "${score_args[@]}" <<'PYTHON' | bgzip -c > "${output_name}.gz"
+            '~{write_lines(files)}' '~{is_profile_bed}' "${merge_args[@]}" <<'PYTHON' | bgzip -c > "$temporary_gz"
 import argparse
 import gzip
 import re
@@ -224,7 +253,7 @@ def bedgraph_score_units(header, path, unversioned_units):
     return unversioned_units
 
 
-def read_shard(handle, path, *, bedgraph=False, unversioned_units=None):
+def read_shard(handle, path, *, chromosome=None, bedgraph=False, unversioned_units=None):
     header = []
     lines = enumerate(handle, 1)
     for n, line in lines:
@@ -232,21 +261,33 @@ def read_shard(handle, path, *, bedgraph=False, unversioned_units=None):
             header.append(line)
         elif line.strip():
             units = bedgraph_score_units(header, path, unversioned_units) if bedgraph else None
-            return header, parse_rows(chain([(n, line)], lines), path, units), units
+            columns = header_value(header, "columns")
+            column_count = columns.count("\t") + 1 if columns is not None else None
+            rows = parse_rows(chain([(n, line)], lines), path, chromosome, column_count, units)
+            return header, rows, units
     return header, iter(()), None
 
 
-def parse_rows(lines, path, score_units):
+def parse_rows(lines, path, chromosome, column_count, score_units):
     upper_score = {"fraction": 1, "percent": 100}.get(score_units)
     for n, line in lines:
         if line.startswith("#"):
             fail(f"{path}:{n}: header line after data rows")
         if not line.strip():
             continue
-        fields = line.rstrip("\r\n").split("\t", 3)
+        line = line.rstrip("\r\n")
+        fields = line.split("\t", 3)
         if len(fields) < 3:
             fail(f"{path}:{n}: expected at least 3 tab-separated columns")
+        if column_count is not None and line.count("\t") + 1 != column_count:
+            fail(f"{path}:{n}: expected {column_count} columns from the BED header")
         chrom = fields[0]
+        if not chrom.strip():
+            fail(f"{path}:{n}: missing chromosome")
+        if chromosome is None:
+            chromosome = chrom
+        elif chrom != chromosome:
+            fail(f"{path}:{n}: expected chromosome {chromosome!r}, found {chrom!r}")
         if owner.setdefault(chrom, path) != path:
             fail(f"{chrom} appears in both {owner[chrom]} and {path}; pass each chromosome once")
         try:
@@ -262,16 +303,14 @@ def parse_rows(lines, path, score_units):
                 fail(f"{path}:{n}: invalid bedGraph score")
             if not 0 <= score <= upper_score:
                 fail(f"{path}:{n}: bedGraph score must be between 0 and {upper_score} ({score_units})")
-        yield (rank(chrom), start, end, chrom, line.rstrip("\r\n") + "\n")
+        yield (rank(chrom), start, end, chrom, line + "\n")
 
 
 def sorted_profile_rows(path, chrom):
     with open_local(path) as handle:
-        _, rows, _ = read_shard(handle, path)
+        _, rows, _ = read_shard(handle, path, chromosome=chrom)
         previous = None
-        for _, start, end, row_chrom, line in rows:
-            if row_chrom != chrom:
-                fail(f"{path}: profile BED contains more than one chromosome")
+        for _, start, end, _, line in rows:
             coordinate = (start, end)
             if previous is not None and coordinate < previous:
                 fail(f"{path}: profile BED is not in coordinate order")
@@ -285,6 +324,7 @@ parser.add_argument("regions_tsv_name_list")
 parser.add_argument("shards_list")
 parser.add_argument("is_profile_bed", choices=("true", "false"))
 parser.add_argument("--unversioned-bedgraph-score-units", choices=("fraction", "percent"))
+parser.add_argument("--expected-chromosomes-list")
 args = parser.parse_args()
 output_name = read_value(args.output_name_list)
 out_path = output_name + ".gz"
@@ -295,16 +335,26 @@ with open_local(args.shards_list) as handle:
     paths = handle.read().splitlines()
 if not paths:
     fail("no input files to merge")
+if args.expected_chromosomes_list:
+    with open_local(args.expected_chromosomes_list) as handle:
+        expected_chromosomes = handle.read().splitlines()
+    if len(expected_chromosomes) != len(paths):
+        fail("expected one chromosome label per input file")
+    if any(not chromosome.strip() for chromosome in expected_chromosomes):
+        fail("expected chromosome names must be nonempty")
+else:
+    expected_chromosomes = [None] * len(paths)
 repeated = sorted(path for path, count in Counter(paths).items() if count > 1)
 if repeated:
     fail(f"same file passed more than once: {repeated}")
 
 inputs, rows, owner = [], [], {}
 merged_score_units = None
-for path in paths:
+for path, chromosome in zip(paths, expected_chromosomes):
     with open_local(path) as handle:
         header, shard_rows, units = read_shard(
-            handle, path, bedgraph=is_bedgraph, unversioned_units=args.unversioned_bedgraph_score_units
+            handle, path, chromosome=chromosome, bedgraph=is_bedgraph,
+            unversioned_units=args.unversioned_bedgraph_score_units
         )
         if units is not None:
             if merged_score_units is not None and units != merged_score_units:
@@ -313,7 +363,7 @@ for path in paths:
         first = next(shard_rows, None)
         if is_profile_bed:
             columns = header_value(header, "columns")
-            if columns is None or columns.split("\t")[:4] != ["#chr", "start", "end", "phenotype_id"]:
+            if columns is None or columns.split("\t", 4)[:4] != ["#chr", "start", "end", "phenotype_id"]:
                 fail(f"{path}: missing or invalid profile BED column header")
         elif first is not None:
             rows.extend(chain([first], shard_rows))
@@ -371,7 +421,11 @@ PYTHON
 
         if [[ "~{bgzip_and_index}" == "true" ]]; then
             echo "[$(date -u +%FT%TZ)] indexing ${output_name}.gz" >&2
-            tabix -p bed -- "${output_name}.gz"
+            tabix -p bed -- "$temporary_gz"
+        fi
+        mv -- "$temporary_gz" "${output_name}.gz"
+        if [[ "~{bgzip_and_index}" == "true" ]]; then
+            mv -- "${temporary_gz}.tbi" "${output_name}.gz.tbi"
         fi
     >>>
 
@@ -409,24 +463,48 @@ PYTHON
 task MergeChromosomeTables {
     input {
         Array[File] files
+        Array[String] expected_chromosomes = []
         String output_name
         String table_type
         RuntimeAttr? runtime_attr_override
     }
 
-    Int auto_disk_gb = ceil(size(files, "GB") * 3) + 10
+    # Profile shards can compress much more than their on-disk key index.
+    Int auto_disk_gb = ceil(size(files, "GB") * (if table_type == "profile" then 8 else 3)) + 10
 
     command <<<
         set -euo pipefail
 
         echo "[$(date -u +%FT%TZ)] merging chromosome TSV files"
-        python3 - '~{write_lines(files)}' '~{write_lines([output_name])}' '~{table_type}' <<'PYTHON'
+        expected_args=()
+        if (( ~{length(expected_chromosomes)} > 0 )); then
+            if (( ~{length(expected_chromosomes)} != ~{length(files)} )); then
+                echo "ERROR expected_chromosomes must have one entry per input file" >&2
+                exit 1
+            fi
+            expected_args+=(--expected-chromosomes '~{write_lines(expected_chromosomes)}')
+        fi
+        python3 - --files '~{write_lines(files)}' --output-name '~{write_lines([output_name])}' \
+            --table-type '~{write_lines([table_type])}' "${expected_args[@]}" <<'PYTHON'
+import argparse
+import csv
 import gzip
+import io
+import re
+import sqlite3
 import sys
+from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 CHROM_RANK = {str(i): i for i in range(1, 23)}
 CHROM_RANK.update({"X": 23, "Y": 24, "M": 25, "MT": 25})
+REGION_ID = re.compile(rb"([^:\s\x00]+):([0-9]+)-([0-9]+)")
+REQUIRED_COLUMNS = {
+    "profile": [b"sample_id", b"region_id"],
+    "summary": [b"region_id", b"chrom", b"start", b"end"],
+}
 
 
 def fail(message):
@@ -434,7 +512,7 @@ def fail(message):
 
 
 def open_local(path):
-    if path.startswith("gs://"):
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", path):
         fail(f"localization error: unresolved cloud URI {path}")
     try:
         with open(path, "rb") as handle:
@@ -450,62 +528,178 @@ def order(chromosome):
     return (0, rank, "") if rank is not None else (1, 0, chromosome)
 
 
-paths = Path(sys.argv[1]).read_text().splitlines()
-output_names = Path(sys.argv[2]).read_text().splitlines()
-table_type = sys.argv[3]
-if not paths or len(output_names) != 1 or not output_names[0]:
-    fail("expected input files and one output name")
-if len(set(paths)) != len(paths):
-    fail("same input file passed more than once")
+def read_lines(path):
+    with open_local(path) as handle:
+        return handle.read().decode("utf-8").splitlines()
 
-required = {
-    "profile": [b"sample_id", b"region_id"],
-    "summary": [b"region_id", b"chrom", b"start", b"end"],
-}[table_type]
-header = None
-owners = {}
-shards = []
-for path in paths:
-    with open_local(path) as source:
-        columns = source.readline().rstrip(b"\r\n")
-        first = source.readline()
-    if columns.split(b"\t")[:len(required)] != required:
-        fail(f"invalid {table_type} column header in {path}")
-    if header is None:
-        header = columns
-    elif columns != header:
-        fail(f"{table_type} column header in {path} differs from {paths[0]}")
-    if not first:
-        continue  # A chromosome can have a header and no regions.
 
-    fields = first.rstrip(b"\r\n").split(b"\t")
-    if len(fields) != len(columns.split(b"\t")):
-        fail(f"invalid first {table_type} row in {path}")
-    region_id = fields[1] if table_type == "profile" else fields[0]
-    chrom, separator, coordinates = region_id.partition(b":")
-    if not chrom or not separator or not coordinates or (table_type == "summary" and chrom != fields[1]):
-        fail(f"invalid region ID in {path}: {region_id!r}")
-    chromosome = chrom.decode("utf-8")
-    key = order(chromosome)
-    if key in owners:
-        fail(f"{chromosome} passed more than once: {owners[key]} and {path}")
-    owners[key] = path
-    shards.append((key, chromosome, path))
+def read_value(path):
+    values = read_lines(path)
+    if len(values) != 1 or not values[0]:
+        fail(f"expected one value in {path}")
+    return values[0]
 
-output_path = output_names[0] + ".gz"
-with gzip.open(output_path, "wb", compresslevel=1) as output:
-    output.write(header + b"\n")
-    for _, chromosome, path in sorted(shards):
-        print(f"merging {table_type} rows for {chromosome}", flush=True)
-        with open_local(path) as source:
-            source.readline()  # The merged file already has a header.
-            last = b"\n"
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                output.write(chunk)
-                last = chunk[-1:]
-            if last != b"\n":
-                output.write(b"\n")
-print(f"merged {len(paths)} {table_type} files into {output_path}", flush=True)
+
+def parse_row(row, field_count, table_type, chromosome, path, number):
+    location = f"{path}:{number}"
+    if b'"' in row:
+        try:
+            # The producers use CSV quoting with a tab delimiter.
+            decoded = row.decode("utf-8", errors="surrogateescape")
+            fields = [field.encode("utf-8", errors="surrogateescape") for field in
+                      next(csv.reader([decoded], delimiter="\t", strict=True))]
+        except csv.Error as error:
+            fail(f"{location}: invalid {table_type} row: {error}")
+    else:
+        fields = row.rstrip(b"\r\n").split(b"\t")
+    if len(fields) != field_count:
+        fail(f"{location}: expected {field_count} columns, found {len(fields)}")
+    sample = None
+    if table_type == "profile":
+        sample, region_id = fields[:2]
+        if not sample.strip():
+            fail(f"{location}: sample_id is empty")
+    else:
+        region_id = fields[0]
+    match = REGION_ID.fullmatch(region_id)
+    if match is None:
+        fail(f"{location}: invalid region ID {region_id!r}")
+    raw_chrom, raw_start, raw_end = match.groups()
+    try:
+        actual_chromosome = raw_chrom.decode("utf-8")
+        start, end = int(raw_start), int(raw_end)
+    except ValueError:
+        fail(f"{location}: invalid region ID {region_id!r}")
+    if not start < end <= (1 << 63) - 1:
+        fail(f"{location}: invalid region ID {region_id!r}")
+    if chromosome is not None and actual_chromosome != chromosome:
+        fail(f"{location}: expected chromosome {chromosome}, found {actual_chromosome} in region_id")
+    if table_type == "summary":
+        summary_chrom, summary_start, summary_end = fields[1:4]
+        if summary_chrom != raw_chrom:
+            fail(f"{location}: chrom column does not match region_id {region_id!r}")
+        if (not summary_start.isdigit() or not summary_end.isdigit()
+                or summary_start.lstrip(b"0") != raw_start.lstrip(b"0")
+                or summary_end.lstrip(b"0") != raw_end.lstrip(b"0")):
+            fail(f"{location}: coordinates do not match region_id {region_id!r}")
+    return actual_chromosome, start, end, sample, region_id
+
+
+def inspect_shards(paths, expected, table_type):
+    required = REQUIRED_COLUMNS[table_type]
+    header = None
+    owners, shards = {}, []
+    for path, chromosome in zip(paths, expected):
+        try:
+            with open_local(path) as source:
+                columns = source.readline()
+                first = source.readline()
+        except (OSError, EOFError) as error:
+            fail(f"{path}:1: cannot read {table_type} header or first row: {error}")
+        fields = columns.rstrip(b"\r\n").split(b"\t")
+        if fields[:len(required)] != required:
+            fail(f"{path}:1: invalid {table_type} column header")
+        if header is None:
+            header = columns
+        elif columns.rstrip(b"\r\n") != header.rstrip(b"\r\n"):
+            fail(f"{path}:1: {table_type} column header differs from {paths[0]}")
+        if first:
+            chromosome, *_ = parse_row(first, len(fields), table_type, chromosome, path, 2)
+        if chromosome is not None:
+            key = order(chromosome)
+            if key in owners:
+                fail(f"{path}: {chromosome} passed more than once, also in {owners[key]}")
+            owners[key] = path
+            if first:
+                shards.append((key, chromosome, path))
+    return header, len(header.rstrip(b"\r\n").split(b"\t")), sorted(shards)
+
+
+def copy_shard(output, path, chromosome, table_type, field_count, key_store):
+    # Each database covers one shard. Compact integer keys and a fixed cache
+    # keep memory bounded regardless of donor or region order.
+    with closing(sqlite3.connect(key_store)) as db:
+        db.execute("PRAGMA journal_mode=OFF")
+        db.execute("PRAGMA synchronous=OFF")
+        db.execute("PRAGMA cache_size=-65536")
+        db.execute("CREATE TABLE keys (sample INTEGER, start INTEGER, end INTEGER, "
+                   "PRIMARY KEY (sample, start, end)) WITHOUT ROWID")
+        db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY, name BLOB NOT NULL UNIQUE)")
+        insert_key = db.cursor()
+
+        @lru_cache(maxsize=16384)
+        def sample_number(sample):
+            row = db.execute("SELECT id FROM samples WHERE name = ?", (sample,)).fetchone()
+            if row is None:
+                return db.execute("INSERT INTO samples (name) VALUES (?)", (sample,)).lastrowid
+            return row[0]
+
+        last = b"\n"
+        number = 1
+        try:
+            with open_local(path) as source:
+                source.readline()
+                for number, row in enumerate(source, 2):
+                    _, start, end, sample, region_id = parse_row(
+                        row, field_count, table_type, chromosome, path, number
+                    )
+                    sample_id = 0 if sample is None else sample_number(sample)
+                    try:
+                        insert_key.execute("INSERT INTO keys VALUES (?, ?, ?)", (sample_id, start, end))
+                    except sqlite3.IntegrityError:
+                        key = (f"region_id {region_id!r}" if sample is None
+                               else f"sample_id and region_id ({sample!r}, {region_id!r})")
+                        fail(f"{path}:{number}: duplicate {key}")
+                    output.write(row)
+                    last = row[-1:]
+            db.commit()
+        except (OSError, EOFError, sqlite3.Error) as error:
+            fail(f"{path}:{number}: cannot merge {table_type} shard: {error}")
+    key_store.unlink()
+    return last
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--files", required=True)
+    parser.add_argument("--output-name", required=True)
+    parser.add_argument("--table-type", required=True)
+    parser.add_argument("--expected-chromosomes")
+    args = parser.parse_args()
+    table_type = read_value(args.table_type)
+    if table_type not in REQUIRED_COLUMNS:
+        fail(f"invalid table type {table_type!r}")
+    output_path = Path(read_value(args.output_name) + ".gz")
+    paths = read_lines(args.files)
+    if not paths:
+        fail("no input files to merge")
+    if len(set(paths)) != len(paths):
+        fail("same input file passed more than once")
+    expected = [None] * len(paths)
+    if args.expected_chromosomes:
+        expected = read_lines(args.expected_chromosomes)
+        if len(expected) != len(paths):
+            fail("expected_chromosomes must have one entry per input file")
+        if any(not chrom or any(char.isspace() for char in chrom) for chrom in expected):
+            fail("expected_chromosomes must contain nonempty chromosome names without whitespace")
+
+    header, field_count, shards = inspect_shards(paths, expected, table_type)
+    with TemporaryDirectory(prefix=".methbat-tables-", dir=output_path.parent) as temporary:
+        # Keep the output on the destination filesystem for atomic publication.
+        scratch = Path(temporary)
+        partial = scratch / output_path.name
+        key_store = scratch / "keys.sqlite"
+        with io.BufferedWriter(gzip.open(partial, "wb", compresslevel=1), buffer_size=1 << 20) as out:
+            out.write(header.rstrip(b"\r\n") + b"\n")
+            for _, chromosome, path in shards:
+                print(f"merging {table_type} rows for {chromosome}", flush=True)
+                if copy_shard(out, path, chromosome, table_type, field_count, key_store) != b"\n":
+                    out.write(b"\n")
+        partial.replace(output_path)
+    print(f"merged {len(paths)} {table_type} files into {output_path}", flush=True)
+
+
+main()
 PYTHON
     >>>
 
