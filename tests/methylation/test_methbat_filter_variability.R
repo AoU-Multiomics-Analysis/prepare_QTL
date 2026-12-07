@@ -29,11 +29,15 @@ read_output_lines <- function(path) {
     on.exit(close(input))
     readLines(input)
 }
-run_filter <- function(list_file, metrics, bed, donor_count = 12L, min_call_percent = 95L) {
-    system2(file.path(R.home("bin"), "Rscript"),
-            shQuote(c("--vanilla", script, "--stats-list", list_file, "--output", metrics,
-                      "--retained-bed", bed, "--donor-count", donor_count,
-                      "--min-donor-call-percent", min_call_percent)), stdout = TRUE, stderr = TRUE)
+run_cli <- function(args) {
+    system2(file.path(R.home("bin"), "Rscript"), shQuote(c("--vanilla", script, args)),
+            stdout = TRUE, stderr = TRUE)
+}
+run_filter <- function(list_file, metrics, bed, donor_count = 12L, min_call_percent = 95L,
+                       fit_status = NULL) {
+    options <- c("--stats-list", list_file, "--output", metrics, "--retained-bed", bed,
+                 "--donor-count", donor_count, "--min-donor-call-percent", min_call_percent)
+    run_cli(c(options, if (!is.null(fit_status)) c("--fit-status", fit_status)))
 }
 
 # A strict five-CpG-per-kilobase comparison, a missing donor group, an
@@ -62,7 +66,8 @@ for (i in seq_along(inputs)) {
 list_file <- file.path(work, "stats.list")
 writeLines(inputs, list_file)
 metrics <- file.path(work, "stats.tsv.gz")
-bed <- file.path(work, "selected.bed.gz")
+bed <- file.path(work, "selected[1].bed.gz")
+fit_status <- file.path(work, "fit status.txt")
 result <- run_filter(list_file, metrics, bed)
 if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
 output <- read_output(metrics)
@@ -82,6 +87,21 @@ stopifnot(
     any(grepl("100000000\t100001000", read_output_lines(metrics), fixed = TRUE))
 )
 
+# A successful no-fit run removes only the specified BED from a previous run.
+other_bed <- file.path(work, "selected1.bed.gz")
+writeLines("other file", other_bed)
+result <- run_filter(list_file, metrics, bed, fit_status = fit_status)
+if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
+stopifnot(
+    identical(readLines(fit_status), "insufficient_trend_data"),
+    identical(read_output(metrics), output),
+    !file.exists(bed),
+    identical(readLines(other_bed), "other file")
+)
+
+result <- suppressWarnings(run_filter(list_file, metrics, bed, fit_status = metrics))
+stopifnot(!is.null(attr(result, "status")), any(grepl("distinct", result)))
+
 writeLines("gs://unlocalized-test-bucket/chr1.tsv.gz", list_file)
 result <- suppressWarnings(run_filter(list_file, metrics, bed))
 stopifnot(!is.null(attr(result, "status")), any(grepl("localiz", result, ignore.case = TRUE)))
@@ -99,10 +119,10 @@ if (length(args) != 2L) {
     cat("Passed variability CLI tests for density, missing values, compression, and localization.\n")
     quit(save = "no")
 }
-runtime_check <- system2(file.path(R.home("bin"), "Rscript"),
-                         shQuote(c("--vanilla", script, "--check-runtime")),
-                         stdout = TRUE, stderr = TRUE)
-if (!is.null(attr(runtime_check, "status"))) stop(paste(runtime_check, collapse = "\n"))
+for (flag in c("--check-runtime", "--check-fit-status-runtime")) {
+    runtime_check <- run_cli(flag)
+    if (!is.null(attr(runtime_check, "status"))) stop(paste(runtime_check, collapse = "\n"))
+}
 
 # The three outliers have identical moments and different donor counts.
 # The low-mean region has a prediction but does not enter the residual scale.
@@ -125,7 +145,7 @@ write_shard(input_paths[[2L]], input[input$chrom == "chr1", ])
 writeLines(input_paths, list_file)
 # Fit the reference trend to the same serialized precision as the CLI.
 input <- do.call(rbind, lapply(input_paths, read_output))
-result <- run_filter(list_file, metrics, bed, donor_count = 200L)
+result <- run_filter(list_file, metrics, bed, donor_count = 200L, fit_status = fit_status)
 if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
 output <- read_output(metrics)
 fit <- scrapper::fitVarianceTrend(input$transformed_mean, input$transformed_variance,
@@ -144,6 +164,7 @@ expected_call <- input$n_observed >= 190L
 outliers <- output[output$transformed_variance == 7.7, ]
 outliers <- outliers[order(outliers$n_observed), ]
 stopifnot(
+    identical(readLines(fit_status), "fitted"),
     isTRUE(all.equal(output$trend, expected_trend, tolerance = 1e-10)),
     isTRUE(all.equal(output$cutoff, expected_cutoff, tolerance = 1e-10)),
     all(output$variability_passed == as.integer(expected_variable)),
@@ -202,4 +223,38 @@ stopifnot(
     identical(flat_output$variability_passed[c(99L, 100L)], c(0L, 1L))
 )
 
-cat("Passed the scrapper trend, donor call rate, and retained BED tests.\n")
+# With two observed donors per row, the spread places all scores below the
+# cutoff. The donor call rate also passes, so it does not explain the empty BED.
+no_pass <- input[seq_len(n), ]
+no_pass$transformed_mean <- means
+no_pass$transformed_variance <- scores * means
+no_pass$n_observed <- 2L
+write_shard(input_paths[[1L]], no_pass)
+result <- run_filter(list_file, metrics, bed, donor_count = 2L, fit_status = fit_status)
+if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
+no_pass_output <- read_output(metrics)
+stopifnot(
+    identical(readLines(fit_status), "fitted"),
+    all(is.finite(no_pass_output$trend)),
+    all(no_pass_output$status == "below_cutoff"),
+    all(no_pass_output$donor_call_rate_passed == 1L),
+    identical(read_output_lines(bed), "#chr\tstart\tend\tphenotype_id")
+)
+
+# One positive observed variance is enough to try a fit. The robust fit to
+# these data returns zero for every row, so there is no calibration set.
+no_pass$transformed_variance <- 0
+no_pass$transformed_variance[100L] <- 5
+write_shard(input_paths[[1L]], no_pass)
+result <- run_filter(list_file, metrics, bed, donor_count = 2L, fit_status = fit_status)
+if (!is.null(attr(result, "status"))) stop(paste(result, collapse = "\n"))
+no_calibration_output <- read_output(metrics)
+stopifnot(
+    identical(readLines(fit_status), "insufficient_calibration_data"),
+    identical(no_calibration_output$region_id, no_pass$region_id),
+    all(is.na(no_calibration_output$cutoff)),
+    all(no_calibration_output$passed == 0L),
+    !file.exists(bed)
+)
+
+cat("Passed the scrapper trend, donor call rate, retained BED, and fit status tests.\n")

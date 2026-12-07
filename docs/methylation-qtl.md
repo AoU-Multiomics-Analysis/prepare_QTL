@@ -74,7 +74,7 @@ This chromosome-specific reduction also avoids the `data.table` limit of 2,147,4
 
 ## Donor profiles for MethBat segments
 
-Use [`MethBat_profile_segments`](../workflows/methylation/MethBat_profile_segments.wdl) to quantify fitted segments from a completed joint segmentation. Supply its combined methylation bedGraph and the sample manifest used for joint segmentation. The workflow uses tabix to fetch the selected chromosome from each donor's combined, hap1, and hap2 BEDs. It uses the same segment coordinates for combined methylation and ASM.
+Use [`MethBat_profile_segments`](../workflows/methylation/MethBat_profile_segments.wdl) to quantify fitted segments from a completed joint segmentation. Supply its combined methylation bedGraph and the sample manifest used for joint segmentation. Each row must have a unique donor identifier and BED prefix. Both workflows reject repeated prefixes before staging. The workflow uses tabix to fetch the selected chromosome from each donor's combined, hap1, and hap2 BEDs. It uses the same segment coordinates for combined methylation and ASM.
 
 To enable weighted profiling, set `weighted_profile_image` to the image reference from the MethBat Image GitHub Actions summary. The default cutoffs are four reads per combined CpG, four reads per haplotype at a shared CpG, and one qualifying CpG per segment and donor. Set `min_combined_depth`, `min_haplotype_depth`, and `min_profile_cpgs` to change these cutoffs.
 
@@ -87,6 +87,8 @@ To use matched-CpG ASM, set `weighted_profile_image` to an image built with the 
 The per-chromosome `.profile.bed.gz` and `.asm_profile.bed.gz` contain the smoothed combined estimate and the absolute ASM difference, respectively. Both use a 0–1 scale. The region summaries also report the median number of matched ASM CpGs and the median read count for each haplotype across donors with matches.
 
 ### Reuse the cohort CpG depth filter in profiling
+
+The chromosome and genome-wide joint segmentation workflows use MethBat 0.17.0 for the three legacy pileup BEDs. The depth cutoff and mask outputs use this same version. If the staged combined pileups contain no rows for the requested chromosome, the task reports an input error before screening CpGs. A chromosome with input rows can produce empty outputs when every site fails the depth cutoff.
 
 Set `min_cohort_median_depth` to `5` in the chromosome or genome-wide joint segmentation workflow. Set `runtime_attr_override.docker` for the chromosome workflow or `segmentation_runtime_attr_override.docker` for the genome-wide workflow to the published MethBat image with the depth filter.
 
@@ -112,7 +114,7 @@ The profile and region summary use the arithmetic mean of `(M + 1) / (D + 2)` ac
 
 ### Filter regions by donor variability
 
-Set `filter_variable_regions` to `true` and supply CpG masks. Use a published MethBat image with scrapper 1.8.0 as `weighted_profile_image`. The filter uses the pseudocount-smoothed combined methylation estimates from the selected profile mode. It requires more than five retained CpGs per kb and at least two donor values.
+Set `filter_variable_regions` to `true` and supply CpG masks. Set `weighted_profile_image` to a published MethBat image with scrapper 1.8.0 and fit-status support. The filter uses the pseudocount-smoothed combined methylation estimates from the selected profile mode. It requires more than five retained CpGs per kb and at least two donor values.
 
 The workflow fits one `scrapper::fitVarianceTrend()` LOWESS curve across the selected chromosomes. It fits the variance of the folded-logit methylation estimates against their mean. The region score is the observed variance divided by the mean. The workflow divides the fitted variance by the mean to put the trend on the same scale as the score.
 
@@ -120,7 +122,7 @@ A region passes the variability filter when its score exceeds `trend * (1 + 3 * 
 
 After fitting, the workflow also requires a value for at least `min_variability_donor_call_percent` of manifest donors. The default is 95%. Set this input to 0 to select regions by variability alone.
 
-`variability_statistics` reports the input moments, trend, cutoff, and separate pass flags for variability and donor call rate. `variable_regions_bed` lists the regions that pass both filters. The profiles retain all fitted regions.
+`variability_statistics` reports the input moments, trend, cutoff, and separate pass flags for variability and donor call rate. When `variability_fit_status` is `fitted`, `variable_regions_bed` lists the regions that pass both filters. A fitted trend with zero passing regions produces a header-only BED. The status is `insufficient_trend_data` or `insufficient_calibration_data` if the cutoff cannot be calculated. In those cases, the statistics and profiles are available and `variable_regions_bed` is absent.
 
 ## Local CpG-correlation clustering and sample connectivity
 

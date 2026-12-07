@@ -92,7 +92,7 @@ class SegmentProfileTest(unittest.TestCase):
 
     def make_tools(self):
         programs = {
-            "methbat_filter_variability.R": "import sys\nassert sys.argv[1:] == ['--check-runtime']\n",
+            "methbat_filter_variability.R": "import sys\nassert sys.argv[1:] == ['--check-fit-status-runtime']\n",
             "tabix": r"""
 import os, sys
 from pathlib import Path
@@ -147,7 +147,7 @@ with open(output, "w") as f:
 
     def test_variability_fit_localizes_chromosome_statistics(self):
         runner = self.bin / "Rscript"
-        runner.write_text("""#!/usr/bin/env python3
+        runner.write_text(r"""#!/usr/bin/env python3
 from pathlib import Path
 import sys
 
@@ -158,8 +158,13 @@ assert options["--donor-count"] == "3200", options
 assert options["--min-donor-call-percent"] in ("95", "90"), options
 paths = Path(options["--stats-list"]).read_text().splitlines()
 assert [Path(path).read_text().strip() for path in paths] == ["chr21", "chr22"]
-Path(options["--output"]).write_text(options["--min-donor-call-percent"])
-Path(options["--retained-bed"]).touch()
+call_rate = options["--min-donor-call-percent"]
+Path(options["--output"]).write_text(call_rate)
+if call_rate == "95":
+    Path(options["--fit-status"]).write_text("fitted\n")
+    Path(options["--retained-bed"]).write_text("#chr\tstart\tend\tphenotype_id\n")
+else:
+    Path(options["--fit-status"]).write_text("insufficient_trend_data\n")
 """)
         runner.chmod(0o700)
         stats = [self.root / f"chr{n} moments.tsv" for n in (21, 22)]
@@ -175,11 +180,18 @@ Path(options["--retained-bed"]).touch()
         output = self.root / "fitted"
         self.run_task("FitMethBatVariability", output, inputs)
         self.assertEqual((output / "variability.tsv.gz").read_text(), "95")
+        self.assertEqual((output / "variability-fit-status.txt").read_text().strip(), "fitted")
         self.assertTrue((output / "variable_regions.bed.gz").is_file())
-        custom = self.root / "custom call rate"
-        self.run_task("FitMethBatVariability", custom,
-                      inputs | {"min_variability_donor_call_percent": 90})
-        self.assertEqual((custom / "variability.tsv.gz").read_text(), "90")
+        unfinished = self.root / "unavailable trend"
+        self.run_task("FitMethBatVariability", unfinished, {
+            **inputs, "min_variability_donor_call_percent": 90,
+        })
+        self.assertEqual((unfinished / "variability.tsv.gz").read_text(), "90")
+        self.assertEqual((unfinished / "variability-fit-status.txt").read_text().strip(), "insufficient_trend_data")
+        self.assertFalse((unfinished / "variable_regions.bed.gz").exists())
+        output_types = {output.name: str(output.type) for output in self.tasks["FitMethBatVariability"].outputs}
+        self.assertEqual(output_types["retained_bed"], "File?")
+        self.assertEqual(output_types["fit_status"], "String")
         self.run_task("FitMethBatVariability", self.root / "incomplete",
                       inputs | {"chromosome_count": 3},
                       want_error="expected one variability statistics file per chromosome")
@@ -580,11 +592,11 @@ for pos, methylated, unmethylated in rows:
             "min_variability_donor_call_percent": 101,
         }, want_error="min_variability_donor_call_percent must be between 0 and 100")
         (self.bin / "methbat_filter_variability.R").write_text(
-            "#!/usr/bin/env python3\nraise SystemExit(1)\n")
+            "#!/usr/bin/env python3\nimport sys\nassert sys.argv[1:] == ['--check-runtime']\n")
         self.run_task("PrepareProfileInputs", self.root / "old weighted image", {
             **base, "cohort_cpg_masks": [self.cloud(empty), self.cloud(mask)],
             "use_weighted_profile": True, "filter_variable_regions": True,
-        }, want_error="weighted_profile_image must support scrapper variability fitting")
+        }, want_error="weighted_profile_image must support scrapper variability fitting with fit status")
 
     def test_mask_filters_staged_tracks_before_index_and_during_full_fallback(self):
         regions, _ = self.prepare_inputs()
@@ -668,6 +680,18 @@ for pos, methylated, unmethylated in rows:
         self.run_task("GatherSegmentProfiles", self.root / "unlocalized gather mask", {
             **base, "cohort_cpg_mask": "gs://unlocalized/chr21.bed.gz", "filter_variable_regions": True,
         }, want_error="localization error")
+
+    def test_duplicate_bed_prefix_across_profile_batches_is_rejected(self):
+        bedgraph = self.root / "segments.bedgraph"
+        bedgraph.write_text("chr21\t10\t20\t0.42\n")
+        manifest = self.root / "sample manifest.tsv"
+        manifest.write_bytes(b"identifier\tfilename\tlabels\r\n"
+                             b"s1\tgs://pileups/donor\tfirst\r\n"
+                             b"s2\tgs://pileups/donor\tsecond\r\n")
+        self.run_task("PrepareProfileInputs", self.root / "duplicate prefix", {
+            "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(bedgraph),
+            "chromosomes": [], "samples_per_batch": 1, "docker_image": "unused",
+        }, want_error="duplicate BED prefix")
 
     def test_explicit_blank_chromosome_is_rejected(self):
         bedgraph = self.root / "segments.bedgraph"

@@ -13,21 +13,22 @@ cutoff_multiplier <- 3
 read_options <- function(args) {
     usage <- paste(
         "Usage: methbat_filter_variability.R --stats-list PATH --output PATH",
-        "--retained-bed PATH --donor-count N --min-donor-call-percent P"
+        "--retained-bed PATH --donor-count N --min-donor-call-percent P [--fit-status PATH]"
     )
     if (identical(args, "--help")) {
         cat(usage, "\n")
         quit(save = "no")
     }
-    options <- c("--stats-list", "--output", "--retained-bed", "--donor-count",
-                 "--min-donor-call-percent")
-    if (length(args) != 2L * length(options)) {
+    required <- c("--stats-list", "--output", "--retained-bed", "--donor-count",
+                  "--min-donor-call-percent")
+    if (!length(args) || length(args) %% 2L != 0L) {
         stop(usage, call. = FALSE)
     }
     positions <- seq.int(1L, length(args), by = 2L)
     keys <- args[positions]
     values <- args[positions + 1L]
-    if (!setequal(keys, options) || any(!nzchar(values))) {
+    if (anyDuplicated(keys) || !all(required %in% keys) ||
+        !all(keys %in% c(required, "--fit-status")) || any(!nzchar(values))) {
         stop(usage, call. = FALSE)
     }
     setNames(values, keys)
@@ -122,7 +123,7 @@ score_variability <- function(stats, donor_count, min_donor_call_percent) {
     if (sum(training) < 3L || length(unique(means[training])) < 2L ||
         !any(scores[training] > 0)) {
         message("WARNING: Too few informative regions for the scrapper variability trend")
-        return(stats)
+        return(list(stats = stats, fit_status = "insufficient_trend_data"))
     }
 
     require_variability_runtime()
@@ -145,7 +146,7 @@ score_variability <- function(stats, donor_count, min_donor_call_percent) {
     calibration <- training & fitted_variance > 0
     if (sum(calibration) < 3L || length(unique(means[calibration])) < 2L) {
         message("WARNING: Too few positive fitted variances to calibrate the scrapper trend")
-        return(stats)
+        return(list(stats = stats, fit_status = "insufficient_calibration_data"))
     }
 
     # Keep the MethBat residual-ratio cutoff while changing the trend estimator.
@@ -174,7 +175,7 @@ score_variability <- function(stats, donor_count, min_donor_call_percent) {
         !passes_call_rate ~ "below_donor_call_rate",
         .default = "passed"
     )
-    stats
+    list(stats = stats, fit_status = "fitted")
 }
 
 output_path <- function(path) {
@@ -184,22 +185,26 @@ output_path <- function(path) {
     file.path(normalizePath(dirname(path), mustWork = TRUE), basename(path))
 }
 
-write_table <- function(data, path) {
+write_output <- function(path, write_content, compressed = FALSE) {
     partial <- tempfile(".methbat-variability-", tmpdir = dirname(path))
-    on.exit(unlink(partial))
-    output <- if (endsWith(path, ".gz")) gzfile(partial, "wt") else file(partial, "wt")
-    tryCatch(
-        write.table(data, output, sep = "\t", row.names = FALSE, quote = FALSE, na = "NA"),
-        finally = close(output)
-    )
+    on.exit(unlink(partial, expand = FALSE))
+    output <- if (compressed) gzfile(partial, "wt") else file(partial, "wt")
+    tryCatch(write_content(output), finally = close(output))
     if (!file.rename(partial, path)) {
         stop("Cannot move the completed file to ", path, call. = FALSE)
     }
 }
 
+write_table <- function(data, path) {
+    write_output(path, \(output) {
+        write.table(data, output, sep = "\t", row.names = FALSE, quote = FALSE, na = "NA")
+    }, compressed = endsWith(path, ".gz"))
+}
+
 main <- function() {
     cli_args <- commandArgs(trailingOnly = TRUE)
-    if (identical(cli_args, "--check-runtime")) {
+    if (identical(cli_args, "--check-runtime") ||
+        identical(cli_args, "--check-fit-status-runtime")) {
         require_variability_runtime()
         return(invisible(NULL))
     }
@@ -218,7 +223,10 @@ main <- function() {
     }
     metrics_path <- output_path(args[["--output"]])
     bed_path <- output_path(args[["--retained-bed"]])
-    if (anyDuplicated(c(stats_list, stats_paths, metrics_path, bed_path))) {
+    status_path <- if ("--fit-status" %in% names(args)) {
+        output_path(args[["--fit-status"]])
+    }
+    if (anyDuplicated(c(stats_list, stats_paths, metrics_path, bed_path, status_path))) {
         stop("The input and output files must be distinct", call. = FALSE)
     }
 
@@ -232,14 +240,21 @@ main <- function() {
     }
     message("Scoring variability across ", nrow(stats), " regions with scrapper",
             "; minimum donor call rate: ", call_percent, "% of ", donor_count)
-    stats <- score_variability(stats, donor_count, call_percent)
-    retained <- stats |>
-        dplyr::filter(passed == 1L) |>
-        dplyr::arrange(chrom, start, end, region_id, .locale = "C") |>
-        dplyr::select("#chr" = chrom, start, end, phenotype_id = region_id)
-    write_table(retained, bed_path)
-    write_table(stats, metrics_path)
-    message("Retained ", nrow(retained), " of ", nrow(stats), " regions")
+    scored <- score_variability(stats, donor_count, call_percent)
+    write_table(scored$stats, metrics_path)
+    if (is.null(status_path) || scored$fit_status == "fitted") {
+        retained <- scored$stats |>
+            dplyr::filter(passed == 1L) |>
+            dplyr::arrange(chrom, start, end, region_id, .locale = "C") |>
+            dplyr::select("#chr" = chrom, start, end, phenotype_id = region_id)
+        write_table(retained, bed_path)
+        message("Retained ", nrow(retained), " of ", nrow(scored$stats), " regions")
+    } else if (unlink(bed_path, expand = FALSE) != 0L) {
+        stop("Cannot remove the previous retained BED at ", bed_path, call. = FALSE)
+    }
+    if (!is.null(status_path)) {
+        write_output(status_path, \(output) writeLines(scored$fit_status, output))
+    }
 }
 
 main()

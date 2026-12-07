@@ -127,7 +127,7 @@ if sys.argv[2] == "yes":
     os.kill(os.getpid(), signal.SIGKILL)
 """
     return subprocess.run(
-        [sys.executable, "-", "chr2", str(total), sys.executable, "-c", loader, str(total), "yes" if fail else "no"],
+        [sys.executable, "-", str(total), sys.executable, "-c", loader, str(total), "yes" if fail else "no"],
         input=embedded("PYTHON"), cwd=root, capture_output=True, text=True,
     )
 
