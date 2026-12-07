@@ -44,7 +44,7 @@ workflow MethBat_profile_segments {
         filter_variable_regions: "Fit a scrapper mean-variance trend across all selected chromosomes and apply the MethBat variability cutoff. Requires a CpG mask and an updated weighted_profile_image."
         min_variability_donor_call_percent: "Minimum percentage of manifest donors with a combined methylation value for a region to enter variable_regions_bed. This cutoff applies after the trend fit. Set to 0 to use the variability cutoff alone."
         allow_full_file_fallback: "Stream and filter a complete sample BED if the indexed chromosome query fails."
-        weighted_profile_image: "Supply a MethBat image with methbat_weighted_profile. Estimates use one methylated and one unmethylated pseudocount per qualifying CpG. Haplotype estimates use read weights."
+        weighted_profile_image: "Supply a MethBat image with methbat_weighted_profile. Estimates use one methylated and one unmethylated pseudocount per qualifying CpG. Haplotype-specific methylation columns use read weights."
         min_combined_depth: "Minimum reads at each CpG for combined methylation. Match the shared mask depth cutoff when using shared_cpg_masks."
         min_haplotype_depth: "Minimum reads on each haplotype at the same CpG for weighted ASM."
         min_profile_cpgs: "Minimum qualifying CpGs per donor and segment for each weighted estimate. ASM uses CpGs that pass the depth cutoff on both haplotypes."
@@ -1015,9 +1015,9 @@ def main():
         region_ids = set(region_order)
         token_cache = GcsToken()
         workers = min(len(samples), args.threads)
-        method = "read-weighted methylation and ASM" if args.use_weighted_profile else "MethBat"
+        method = "read weights for combined methylation and matched CpGs for ASM" if args.use_weighted_profile else "MethBat"
         if use_shared:
-            method = "equal CpG weights for combined methylation and read weights for ASM"
+            method = "equal CpG weights for combined methylation and matched CpGs for ASM"
         log(f"Profiling {len(samples)} samples at {len(region_order)} fitted intervals on {chrom} "
             f"with {workers} workers using {method}")
         if keep_positions is not None:

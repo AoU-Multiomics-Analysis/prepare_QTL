@@ -121,6 +121,14 @@ class SharedCpgProfileTest(unittest.TestCase):
             if "asm" in field or field.startswith("hap"):
                 self.assertEqual(value, default[field])
 
+    def test_shared_profile_asm_matches_haplotype_fractions_at_unequal_depths(self):
+        self.hap1 = self.bed("hap1", [(11, 20, 0), (13, 0, 4)])
+        self.hap2 = self.bed("hap2", [(11, 4, 0), (13, 0, 20)])
+        first = self.rows(self.profile())["first"]
+        self.assertEqual(first["n_asm_cpgs"], "2")
+        self.assertEqual(float(first["asm_delta_pp"]), 0)
+        self.assertEqual(float(first["asm_abs_delta_pp"]), 0)
+
     def test_malformed_count_inputs_fail_instead_of_using_a_wrong_denominator(self):
         for rows, message in (
             ("second\t5\n", "expected region first"),

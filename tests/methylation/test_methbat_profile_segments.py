@@ -184,11 +184,12 @@ Path(options["--retained-bed"]).touch()
                       inputs | {"chromosome_count": 3},
                       want_error="expected one variability statistics file per chromosome")
 
-    def prepare_inputs(self, **options):
+    def prepare_inputs(self, extra_regions="", **options):
         path = self.root / "merged bedGraph.gz"
         with gzip.open(path, "wt") as out:
             out.write("#chrom\tstart\tend\tscore\n"
                       "chr21\t10\t20\t0.91\nchr21\t20\t30\t0.42\nchr21\t30\t40\t0.10\n")
+            out.write(extra_regions)
         manifest = self.root / "sample manifest.tsv"
         manifest.write_text("identifier\tfilename\tlabels\n"
                             '"s1"\tgs://pileups/covered\t\n'
@@ -265,7 +266,7 @@ Path(options["--retained-bed"]).touch()
             ], check=True)
 
     def test_weighted_profiles_with_shared_haplotype_sites_and_coverage(self):
-        regions, batches = self.prepare_inputs()
+        regions, batches = self.prepare_inputs("chr21\t40\t50\t0.50\nchr21\t50\t60\t0.50\n")
         self.install_profile_kernel()
         (self.bin / "tabix").write_text("""#!/usr/bin/env python3
 import sys
@@ -275,9 +276,12 @@ print("#chrom\\tbegin\\tend\\tmod_score\\ttype\\tcov\\test_mod_count\\test_unmod
 if uri.startswith("gs://pileups/covered."):
     kind = uri.split(".")[-3]
     rows = {
-        "combined": [(11, 4, 0), (12, 0, 16), (22, 4, 0), (31, 1, 2)],
-        "hap1": [(11, 4, 0), (12, 2, 4), (13, 0, 16), (22, 4, 0)],
-        "hap2": [(11, 0, 8), (12, 1, 3), (13, 1, 2)],
+        "combined": [(11, 4, 0), (12, 0, 16), (22, 4, 0), (31, 1, 2),
+                     (41, 24, 0), (42, 0, 24), (51, 4, 8), (52, 4, 10)],
+        "hap1": [(11, 4, 0), (12, 2, 4), (13, 0, 16), (22, 4, 0),
+                 (41, 20, 0), (42, 0, 4), (51, 0, 8), (52, 2, 6)],
+        "hap2": [(11, 0, 8), (12, 2, 6), (13, 1, 2), (22, 0, 4),
+                 (41, 4, 0), (42, 0, 20), (51, 4, 0), (52, 2, 4)],
     }
     for pos, methylated, unmethylated in rows[kind]:
         print(chrom, pos, pos + 1, 0, kind, methylated + unmethylated,
@@ -295,21 +299,37 @@ if uri.startswith("gs://pileups/covered."):
             profiles.append(self.cloud(run / "profile_batch.tsv.gz"))
 
         with gzip.open(self.localized[profiles[0]], "rt") as f:
-            first, below_region_cutoff, below_coverage_cutoff = list(csv.DictReader(f, delimiter="\t"))
+            first, below_region_cutoff, below_coverage_cutoff, null, reversed_haplotypes = list(
+                csv.DictReader(f, delimiter="\t")
+            )
+        # Haplotype fractions agree at each CpG even though the read-weighted fractions differ.
+        self.assertEqual(null["n_asm_cpgs"], "2")
+        self.assertAlmostEqual(float(null["hap1_weighted_raw_pp"]), 100 * 20 / 24, places=6)
+        self.assertAlmostEqual(float(null["hap2_weighted_raw_pp"]), 100 * 4 / 24, places=6)
+        self.assertEqual(float(null["asm_delta_pp"]), 0)
+        self.assertEqual(float(null["asm_abs_delta_pp"]), 0)
         self.assertEqual(float(first["combined_weighted_raw_pp"]), 20)
         self.assertEqual(float(first["combined_weighted_pp"]), 25)
         self.assertEqual(float(first["combined_median_depth"]), 10)
         self.assertEqual(first["n_asm_cpgs"], "2")
         self.assertEqual(first["hap1_unmethylated_reads"], "4")
-        self.assertEqual(first["hap2_unmethylated_reads"], "11")
-        delta = 100 * (3 / 16 - 8 / 14)
+        self.assertEqual(first["hap2_unmethylated_reads"], "14")
+        self.assertAlmostEqual(float(first["hap1_weighted_pp"]), 100 * 8 / 14, places=6)
+        self.assertAlmostEqual(float(first["hap2_weighted_pp"]), 100 * 4 / 20, places=6)
+        # Common depths of 4 and 6 give site differences of -2/3 and -1/16.
+        delta = -100 * 35 / 96
         self.assertAlmostEqual(float(first["asm_delta_pp"]), delta, places=6)
         self.assertAlmostEqual(float(first["asm_abs_delta_pp"]), abs(delta), places=6)
-        observed_weight = comb(10, 6) * comb(12, 1)
-        fisher = sum(w for x in range(8) if (w := comb(10, x) * comb(12, 7 - x)) <= observed_weight)
-        self.assertAlmostEqual(float(first["asm_fishers_pvalue"]), fisher / comb(22, 7), places=7)
+        self.assertAlmostEqual(float(reversed_haplotypes["asm_delta_pp"]), -delta, places=6)
+        self.assertAlmostEqual(float(reversed_haplotypes["asm_abs_delta_pp"]), abs(delta), places=6)
+        observed_weight = comb(10, 6) * comb(16, 2)
+        fisher = sum(w for x in range(9) if (w := comb(10, x) * comb(16, 8 - x)) <= observed_weight)
+        self.assertAlmostEqual(float(first["asm_fishers_pvalue"]), fisher / comb(26, 8), places=7)
         self.assertEqual(below_region_cutoff["combined_weighted_pp"], "NA")
         self.assertEqual(below_region_cutoff["combined_methylated_reads"], "4")
+        self.assertEqual(below_region_cutoff["n_asm_cpgs"], "1")
+        self.assertEqual(below_region_cutoff["asm_delta_pp"], "NA")
+        self.assertEqual(below_region_cutoff["asm_abs_delta_pp"], "NA")
         self.assertEqual(below_region_cutoff["asm_fishers_pvalue"], "NA")
         self.assertEqual(below_coverage_cutoff["n_combined_cpgs"], "0")
 
@@ -324,6 +344,9 @@ if uri.startswith("gs://pileups/covered."):
             self.assertAlmostEqual(float(rows[1][-2]), expected)
             self.assertEqual(rows[1][-1], "NA")
             self.assertEqual(rows[2][-2:], ["NA", "NA"])
+            if suffix == "asm_profile.bed.gz":
+                self.assertEqual(float(rows[4][-2]), 0)
+                self.assertAlmostEqual(float(rows[5][-2]), abs(delta) / 100)
         with gzip.open(gathered / "weighted.region_summary.tsv.gz", "rt") as f:
             summary = list(csv.DictReader(f, delimiter="\t"))
         self.assertAlmostEqual(float(summary[0]["mean_combined_methyl"]), 0.25)
@@ -331,7 +354,7 @@ if uri.startswith("gs://pileups/covered."):
         self.assertAlmostEqual(float(summary[0]["mean_abs_haplotype_delta"]), abs(delta) / 100)
         self.assertEqual(float(summary[0]["median_matched_asm_cpgs"]), 2)
         self.assertEqual(float(summary[0]["median_hap1_total_reads_per_donor"]), 10)
-        self.assertEqual(float(summary[0]["median_hap2_total_reads_per_donor"]), 12)
+        self.assertEqual(float(summary[0]["median_hap2_total_reads_per_donor"]), 16)
         self.assertEqual(summary[1]["n_combined_na"], "2")
         merged = self.root / "weighted merged"
         self.run_task("MergeChromosomeTables", merged, {
