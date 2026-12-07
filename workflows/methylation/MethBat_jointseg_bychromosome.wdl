@@ -10,6 +10,7 @@ workflow MethBat_jointseg {
         #   identifier, filename, labels
         # filename is a pb-CpG-tools output prefix (the stem of prefix.combined.bed.gz,
         # prefix.hap1.bed.gz, and prefix.hap2.bed.gz), not a single BED path.
+        # Each donor identifier and source BED prefix must be unique.
         # Each BED should have its tabix index next to it (prefix.combined.bed.gz.tbi etc.,
         # as written by pb-CpG-tools): with the index only the rows for chromo are read.
         # Set allow_full_file_fallback to stream and filter files without readable indexes.
@@ -235,19 +236,23 @@ except (AttributeError, OSError):
         emit_presence_mask="~{emit_segmentation_presence_mask}"
         shared_depth="~{shared_cpg_min_depth}"
         shared_donor_percent="~{shared_cpg_min_donor_percent}"
-        methbat_bin=methbat
         if (( median_depth < 0 )); then
             log "ERROR min_cohort_median_depth must be positive when enabled"
             exit 1
         fi
+        if ! methbat_bin="$(command -v methbat-v0.17.0)" && ! methbat_bin="$(command -v methbat)"; then
+            log "ERROR joint segmentation requires MethBat v0.17.0. Neither methbat-v0.17.0 nor methbat is installed."
+            exit 1
+        fi
+        if ! methbat_version="$("${methbat_bin}" --version 2>&1)" || [[ ! "${methbat_version}" =~ ^methbat\ 0\.17\.0(-[[:xdigit:]]+)?$ ]]; then
+            log "ERROR joint segmentation requires MethBat v0.17.0. Version check for ${methbat_bin} returned '${methbat_version}'."
+            exit 1
+        fi
+        log "using ${methbat_bin}: ${methbat_version}"
+
         if (( median_depth > 0 )) || [[ "${emit_shared_mask}" == true || "${emit_presence_mask}" == true ]]; then
-            methbat_bin=methbat-v0.17.0
-            if ! command -v methbat_cpg_mask >/dev/null || ! command -v "${methbat_bin}" >/dev/null; then
-                log "ERROR set runtime_attr_override.docker to a Prepare QTL MethBat image with the CpG mask selector and MethBat v0.17.0"
-                exit 1
-            fi
-            if [[ "$("${methbat_bin}" --version)" != "methbat 0.17.0"* ]]; then
-                log "ERROR joint segmentation requires MethBat v0.17.0 for these BEDs"
+            if ! command -v methbat_cpg_mask >/dev/null; then
+                log "ERROR set runtime_attr_override.docker to a Prepare QTL MethBat image with the CpG mask selector"
                 exit 1
             fi
         fi
@@ -303,7 +308,13 @@ except (AttributeError, OSError):
                 invalid = 1
                 exit 1
             }
+            $2 in prefix_owner {
+                print "duplicate BED prefix on manifest row " NR ": " $2 " (identifiers " prefix_owner[$2] " and " $1 ")" > "/dev/stderr"
+                invalid = 1
+                exit 1
+            }
             {
+                prefix_owner[$2] = $1
                 dest = sprintf("input_cpg/%05d/pileup", ++samples)
                 print $1, dest, $3 >> cohort
                 print $1, $2 ".combined.bed.gz", dest ".combined.bed.gz"
@@ -576,6 +587,20 @@ FETCH
         log "fetch_seconds=$((SECONDS - fetch_start)) staged_disk_kib=${staged_kib} streamed_beds=${n_stream}/${n_files}"
         rm -rf tmp_fetch
 
+        # Check the local slices before applying masks. An indexed query can succeed with only a header.
+        python3 - "${chromo}" <<'CHECK_STAGED_CPGS'
+import gzip
+from pathlib import Path
+import sys
+
+def has_data(path):
+    with gzip.open(path, "rb") as bed:
+        return any(row.strip() and not row.startswith(b"#") for row in bed)
+
+if not any(has_data(path) for path in Path("input_cpg").glob("*/pileup.combined.bed.gz")):
+    sys.exit(f"ERROR no staged combined CpG rows for {sys.argv[1]}. The contig may be absent. Check its spelling in the input BEDs.")
+CHECK_STAGED_CPGS
+
         skip_segmentation=false
         if (( median_depth > 0 )) || [[ "${emit_shared_mask}" == true || "${emit_presence_mask}" == true ]]; then
             mask_start=${SECONDS}
@@ -655,36 +680,27 @@ FILTER
                 extra_args+=(--enable-nodata-segments)
             fi
 
-            python3 - "${chromo}" "$((n_files / 3))" "${methbat_bin}" joint-segment \
+            python3 - "$((n_files / 3))" "${methbat_bin}" joint-segment \
                 -t ~{threads} \
                 --min-cpgs "~{min_cpgs}" \
                 --target-confidence "~{target_confidence}" \
                 --input-collection "${cohort_tsv}" \
                 --output-prefix "output/${run_prefix}" \
                 ${extra_args[@]+"${extra_args[@]}"} <<'PYTHON'
-import gzip
-from pathlib import Path
 import re
 import resource
 import subprocess
 import sys
 import time
 
-def has_data(path):
-    with gzip.open(path, "rb") as bed:
-        return any(row.strip() and not row.startswith(b"#") for row in bed)
-
-if not any(has_data(path) for path in Path("input_cpg").glob("*/pileup.combined.bed.gz")):
-    sys.exit(f"ERROR no combined CpG rows for {sys.argv[1]} in the cohort. Check contig naming.")
-
 load_message = re.compile(
     r'^\[?(\S+)\s+INFO\s+methbat::cpg_parser\] Loading '
     r'"(?:\./)?input_cpg/([0-9]+)/pileup\.(?:combined|hap1|hap2)\.bed\.gz"\.\.\.\s*$'
 )
-sample_count = int(sys.argv[2])
+sample_count = int(sys.argv[1])
 started_samples = set()
 start = time.monotonic()
-with subprocess.Popen(sys.argv[3:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+with subprocess.Popen(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                       text=True, errors="replace") as result:
     for line in result.stdout:
         load = load_message.match(line)

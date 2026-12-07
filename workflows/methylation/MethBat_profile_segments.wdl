@@ -155,6 +155,7 @@ workflow MethBat_profile_segments {
         Array[File] chromosome_region_summaries = GatherSegmentProfiles.region_summary
         File region_summary = MergeRegionSummaries.merged_gz
         File? variability_statistics = FitMethBatVariability.statistics
+        String? variability_fit_status = FitMethBatVariability.fit_status
         File? variable_regions_bed = FitMethBatVariability.retained_bed
     }
 }
@@ -172,7 +173,7 @@ task FitMethBatVariability {
     command <<<
         set -euo pipefail
         stage=fit_methbat_variability
-        printf 'stage=%s start_time=%s dimensions=chromosomes:%s,donors:%s outputs=variability.tsv.gz,variable_regions.bed.gz\n' \
+        printf 'stage=%s start_time=%s dimensions=chromosomes:%s,donors:%s outputs=variability.tsv.gz,variability-fit-status.txt optional_outputs=variable_regions.bed.gz\n' \
             "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}" "~{donor_count}"
         if [[ ~{length(chromosome_moments)} -ne ~{chromosome_count} || ~{chromosome_count} -lt 1 ]]; then
             printf 'ERROR: expected one variability statistics file per chromosome\n' >&2
@@ -181,16 +182,19 @@ task FitMethBatVariability {
         Rscript --vanilla /opt/conda/bin/methbat_filter_variability.R \
             --stats-list '~{write_lines(chromosome_moments)}' \
             --output variability.tsv.gz \
+            --fit-status variability-fit-status.txt \
             --retained-bed variable_regions.bed.gz \
             --donor-count "~{donor_count}" \
             --min-donor-call-percent "~{min_variability_donor_call_percent}"
-        printf 'stage=%s completion_time=%s dimensions=chromosomes:%s outputs=variability.tsv.gz,variable_regions.bed.gz\n' \
-            "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}"
+        read -r fit_status < variability-fit-status.txt
+        printf 'stage=%s completion_time=%s dimensions=chromosomes:%s fit_status=%s outputs=variability.tsv.gz,variability-fit-status.txt optional_outputs=variable_regions.bed.gz\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}" "$fit_status"
     >>>
 
     output {
         File statistics = "variability.tsv.gz"
-        File retained_bed = "variable_regions.bed.gz"
+        String fit_status = read_string("variability-fit-status.txt")
+        File? retained_bed = "variable_regions.bed.gz"
     }
 
     runtime {
@@ -426,7 +430,8 @@ def write_shared_counts(chromosomes):
 
 
 def read_samples(handle, path):
-    seen = set()
+    identifiers = set()
+    prefix_identifiers = {}
     first = True
     for line_number, line in enumerate(handle, 1):
         if not line.strip():
@@ -438,9 +443,16 @@ def read_samples(handle, path):
                 continue
         if len(fields) not in (2, 3) or not fields[0].strip() or not fields[1].strip():
             raise ValueError(f"{path}:{line_number}: expected identifier, filename, and optional labels")
-        if fields[0] in seen:
-            raise ValueError(f"{path}:{line_number}: duplicate identifier {fields[0]!r}")
-        seen.add(fields[0])
+        identifier, prefix = fields[:2]
+        if identifier in identifiers:
+            raise ValueError(f"{path}:{line_number}: duplicate identifier {identifier!r}")
+        if prefix in prefix_identifiers:
+            raise ValueError(
+                f"{path}:{line_number}: duplicate BED prefix {prefix!r} "
+                f"for identifiers {prefix_identifiers[prefix]!r} and {identifier!r}"
+            )
+        identifiers.add(identifier)
+        prefix_identifiers[prefix] = identifier
         yield fields + [""] * (3 - len(fields))
 
 
@@ -534,8 +546,8 @@ if __name__ == "__main__":
 PYTHON_PREPARE
         if ~{true="true" false="false" filter_variable_regions}; then
             if ! command -v methbat_filter_variability.R >/dev/null ||
-                ! methbat_filter_variability.R --check-runtime; then
-                printf 'ERROR: weighted_profile_image must support scrapper variability fitting\n' >&2
+                ! methbat_filter_variability.R --check-fit-status-runtime; then
+                printf 'ERROR: weighted_profile_image must support scrapper variability fitting with fit status\n' >&2
                 exit 1
             fi
         fi

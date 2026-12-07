@@ -137,6 +137,174 @@ class SegmentationOptionsTest(unittest.TestCase):
             self.assertIsInstance(masks.type, WDL.Type.Array)
             self.assertIsInstance(masks.type.item_type, WDL.Type.File)
 
+    def guard_fixture(self, root):
+        tools = root / "bin"
+        tools.mkdir()
+        # Keep the executable names controlled when the tests run in the MethBat image.
+        for name in ("bash", "cat", "cut", "date", "du", "env", "gzip", "mkdir", "mktemp", "mv",
+                     "python3", "rm", "sort", "tee", "tr", "wc", "xargs"):
+            (tools / name).symlink_to(shutil.which(name))
+        (tools / "awk").symlink_to(shutil.which("gawk") or shutil.which("awk"))
+
+        def stub(name, command):
+            path = tools / name
+            path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + command + "\n")
+            path.chmod(0o700)
+
+        stub("curl", "exit 1")
+        stub("gcloud", "exit 1")
+        stub("bgzip", '[[ "$*" == "-l 1 -c" ]]\ngzip -1 -c')
+        stub("tabix", r"""
+if [[ "$1" == -p ]]; then
+    [[ "$2" == bed && -s "$3" ]]
+    printf 'index\n' > "$3.tbi"
+    exit 0
+fi
+[[ "$1" == -h && "$2" == gs://fixtures/*.bed.gz ]]
+printf '%s\t%s\n' "$2" "$3" >> "$FETCH_CALLS"
+printf '#chrom\tbegin\tend\tmod_score\ttype\tcov\n'
+if [[ "$3" == chr21 ]]; then
+    printf 'chr21\t10\t11\t50\tTotal\t4\n'
+fi
+""")
+        stub("methbat_cpg_mask", r"""
+[[ "$1" == select && "${10}" == --output ]]
+printf '#chromosome=chr21\n#chrom\tstart\tend\n' > "${11}"
+: > "${13}"
+""")
+        return stub
+
+    def install_methbat(self, stub, name, version):
+        stub(name, f"if [[ \"$1\" == --version ]]; then printf '%s\\n' {shlex.quote(version)}; exit 0; fi\n" + r"""
+case "$1" in
+    joint-segment)
+        printf '#chrom\tstart\tend\tsummary_label\nchr21\t10\t11\tMethylated\n' > output/result.meth_regions.bed
+        printf 'segmentation via %s\n' "${0##*/}"
+        ;;
+    profile)
+        [[ "${@: -2:1}" == --output-region-profile ]]
+        printf '%s\n' "${0##*/}" > profile_binary.txt
+        printf 'chrom\tstart\tend\tsummary_label\tmean_combined_methyl\tmean_hap1_methyl\tmean_hap2_methyl\tmean_meth_delta\tmedian_total_coverage\tnum_phased_cpgs\tnum_partial_cpgs\tnum_unphased_cpgs\tasm_fishers_pvalue\nchr21\t10\t11\tMethylated\t0.5\t0.2\t0.8\t0.6\t12\t1\t0\t0\t0.01\n' > "${@: -1}"
+        ;;
+    *) exit 1 ;;
+esac
+""")
+
+    def run_guard_task(self, root, *, manifest_body="identifier\tfilename\nfirst donor\tgs://fixtures/A\n", **overrides):
+        command = self.render_command(root, manifest_body=manifest_body, **overrides)
+        return subprocess.run(["bash", "-c", command], cwd=root, text=True, capture_output=True, timeout=30,
+                              env=os.environ | {"PATH": str(root / "bin"), "FETCH_CALLS": str(root / "fetch.log")})
+
+    def test_repeated_source_prefix_fails_before_fetch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stub = self.guard_fixture(root)
+            self.install_methbat(stub, "methbat", "methbat 0.17.0-7c5e249")
+            result = self.run_guard_task(root, manifest_body=(
+                "identifier\tfilename\tlabels\r\nfirst donor\tgs://fixtures/A\tlabel\r\n"
+                "second donor\tgs://fixtures/A\r\n"
+            ))
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("duplicate BED prefix on manifest row 3", result.stdout)
+            self.assertIn("first donor and second donor", result.stdout)
+            self.assertFalse((root / "fetch.log").exists())
+
+    def test_header_only_staging_fails_before_depth_mask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stub = self.guard_fixture(root)
+            self.install_methbat(stub, "methbat-v0.17.0", "methbat 0.17.0-7c5e249")
+            result = self.run_guard_task(root, chromo="21", min_cohort_median_depth=5)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no staged combined CpG rows for 21", result.stdout)
+            self.assertIn("contig may be absent", result.stdout)
+            self.assertFalse((root / "cohort_cpg_mask.bed").exists())
+            self.assertFalse((root / "output/result.meth_regions.bed").exists())
+            self.assertCountEqual((root / "fetch.log").read_text().splitlines(), [
+                f"gs://fixtures/A.{track}.bed.gz\t21" for track in ("combined", "hap1", "hap2")
+            ])
+
+    def test_positive_input_with_zero_retained_cpgs_writes_empty_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stub = self.guard_fixture(root)
+            self.install_methbat(stub, "methbat-v0.17.0", "methbat 0.17.0-7c5e249")
+            result = self.run_guard_task(root, min_cohort_median_depth=5)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no CpGs passed the cohort median depth cutoff on chr21", result.stdout)
+            self.assertIn("retained_cpgs=0", result.stdout)
+            self.assertEqual((root / "output/result.meth_regions.bed").read_text(), "#chrom\tstart\tend\tsummary_label\n")
+            with gzip.open(root / "output/result.cohort_cpg_mask.bed.gz", "rt") as handle:
+                self.assertEqual(handle.read(), "#chromosome=chr21\n#chrom\tstart\tend\n")
+
+    def test_unfiltered_segmentation_and_profile_prefer_the_named_legacy_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stub = self.guard_fixture(root)
+            self.install_methbat(stub, "methbat", "methbat 1.2.0-7a582da")
+            self.install_methbat(stub, "methbat-v0.17.0", "methbat 0.17.0-7c5e249")
+            result = self.run_guard_task(root, profile_samples=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("segmentation via methbat-v0.17.0", result.stdout)
+            self.assertEqual((root / "profile_binary.txt").read_text(), "methbat-v0.17.0\n")
+            self.assertIn("methbat 0.17.0-7c5e249", result.stdout)
+
+    def test_unfiltered_segmentation_accepts_the_verified_legacy_default_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stub = self.guard_fixture(root)
+            self.install_methbat(stub, "methbat", "methbat 0.17.0-7c5e249")
+            result = self.run_guard_task(root)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("segmentation via methbat\n", result.stdout)
+            self.assertIn("methbat 0.17.0-7c5e249", result.stdout)
+
+    def test_unfiltered_segmentation_rejects_incompatible_executable_versions(self):
+        for name, version in (("methbat", "methbat 1.2.0-7a582da"), ("methbat-v0.17.0", "methbat 0.17.01")):
+            with self.subTest(name=name, version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                stub = self.guard_fixture(root)
+                self.install_methbat(stub, name, version)
+                result = self.run_guard_task(root)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("joint segmentation requires MethBat v0.17.0", result.stdout)
+                self.assertIn(version, result.stdout)
+                self.assertFalse((root / "fetch.log").exists())
+
+    @unittest.skipUnless(os.environ.get("METHBAT_REAL"), "requires the MethBat image binaries")
+    def test_real_image_uses_same_segmentation_with_depth_filter_on_and_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = ["identifier\tfilename"]
+            for donor in range(4):
+                prefix = root / f"donor{donor}"
+                manifest.append(f"donor{donor}\t{prefix}")
+                for track, label in (("combined", "Total"), ("hap1", "hap1"), ("hap2", "hap2")):
+                    rows = ["#chrom\tbegin\tend\tmod_score\ttype\tcov\test_mod_count\test_unmod_count\tdiscretized_mod_score"]
+                    for start in range(10, 810, 10):
+                        modified = 18 if start < 410 else 2
+                        rows.append(f"chr21\t{start}\t{start + 1}\t{modified * 5}.0\t{label}\t20\t{modified}\t{20 - modified}\t0.9")
+                    bed = Path(f"{prefix}.{track}.bed.gz")
+                    with bed.open("wb") as handle:
+                        subprocess.run(["bgzip", "-c"], input="\n".join(rows) + "\n", text=True, stdout=handle, check=True)
+                    subprocess.run(["tabix", "-p", "bed", str(bed)], check=True)
+
+            bedgraphs = []
+            for cutoff in (None, 5):
+                work = root / str(cutoff)
+                work.mkdir()
+                command = self.render_command(work, manifest_body="\n".join(manifest) + "\n", min_cohort_median_depth=cutoff)
+                result = subprocess.run(["bash", "-c", command], cwd=work, text=True, capture_output=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("methbat-v0.17.0: methbat 0.17.0-", result.stdout)
+                if cutoff is not None:
+                    self.assertIn("retained_cpgs=80", result.stdout)
+                bedgraph = (work / "output/result.combined_methyl.bedgraph").read_text()
+                rows = [row for row in bedgraph.splitlines() if row.startswith("chr21\t")]
+                self.assertTrue(rows)
+                bedgraphs.append(rows)
+            self.assertEqual(bedgraphs[0], bedgraphs[1])
+
     def test_median_depth_filter_applies_to_all_staged_tracks_before_segmentation(self):
         with tempfile.TemporaryDirectory(prefix="methbat filter ") as directory:
             root = Path(directory)
