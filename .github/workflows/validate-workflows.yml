@@ -38,10 +38,10 @@ jobs:
           WOMTOOL_JAR: ${{ runner.temp }}/womtool-87.jar
         run: python tests/cell_type_specific_expression/test_cromwell_wdl.py
 
-      - name: Validate MethBat segmentation and profiles with Cromwell
+      - name: Validate MethBat segmentation, merge, and profiles with Cromwell
         run: |
           set -euo pipefail
-          for workflow in MethBat_jointseg_bychromosome MethBat_jointseg_genomewide MethBat_profile_segments; do
+          for workflow in MethBat_jointseg_bychromosome MethBat_jointseg_genomewide MethBat_jointseg_merge MethBat_profile_segments; do
             java -jar "$RUNNER_TEMP/womtool-87.jar" validate "workflows/methylation/$workflow.wdl"
           done
 

@@ -144,6 +144,7 @@ workflow MethBat_profile_segments {
     call aggregation.MergeChromosomeTables as MergeRegionSummaries {
         input:
             files = GatherSegmentProfiles.region_summary,
+            expected_chromosomes = PrepareProfileInputs.selected_chromosomes,
             output_name = prefix + ".region_summary.tsv",
             table_type = "summary",
             runtime_attr_override = summary_runtime

@@ -85,10 +85,17 @@ workflow MethBat_jointseg_genomewide {
                 runtime_attr_override = segmentation_runtime_attr_override
         }
 
+        if (defined(segment_chromosome.profile_bed)) {
+            String profile_chromosome = chromosome
+        }
         Boolean is_autosome = sub(chromosome, "^(chr)?([1-9]|1[0-9]|2[0-2])$", "") != chromosome
         if (!autosomal_asm_only || is_autosome) {
             File selected_asm_bedgraph = segment_chromosome.asm_bedgraph
+            String asm_chromosome = chromosome
             File? selected_asm_profile_bed = segment_chromosome.asm_profile_bed
+            if (defined(selected_asm_profile_bed)) {
+                String asm_profile_chromosome = chromosome
+            }
         }
     }
 
@@ -99,6 +106,13 @@ workflow MethBat_jointseg_genomewide {
             asm_bedgraphs = select_all(selected_asm_bedgraph),
             profile_beds = select_all(segment_chromosome.profile_bed),
             asm_profile_beds = select_all(selected_asm_profile_bed),
+            chromosome_labels = object {
+                meth_regions: chromosomes,
+                combined_methyl: chromosomes,
+                asm: select_all(asm_chromosome),
+                profile_beds: select_all(profile_chromosome),
+                asm_profile_beds: select_all(asm_profile_chromosome)
+            },
             prefix = prefix,
             bgzip_and_index = bgzip_and_index,
             unversioned_bedgraph_score_units = "fraction",

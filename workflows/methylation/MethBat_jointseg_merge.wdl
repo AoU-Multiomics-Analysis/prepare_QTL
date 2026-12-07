@@ -42,6 +42,7 @@ workflow MethBat_jointseg_merge {
             asm_profile_beds = asm_profile_beds,
             region_summaries = region_summaries,
             profile_tables = profile_tables,
+            chromosome_labels = ReadAggregationManifest.chromosome_labels,
             prefix = prefix,
             bgzip_and_index = bgzip_and_index,
             unversioned_bedgraph_score_units = unversioned_bedgraph_score_units,
@@ -114,6 +115,8 @@ with open(manifest, encoding="utf-8-sig", newline="") as source:
         chromosome = values.get("chromosome", "").strip()
         if not chromosome:
             fail(f"manifest line {line_number}: missing chromosome")
+        if any(character in chromosome for character in "\t\r\n"):
+            fail(f"manifest line {line_number}: invalid chromosome {chromosome!r}")
         name = chromosome.lower()
         if name in chromosomes:
             fail(f"manifest line {line_number}: duplicate chromosome {chromosome}")
@@ -129,16 +132,19 @@ with open(manifest, encoding="utf-8-sig", newline="") as source:
             valid_gcs = uri and uri.netloc and uri.path.strip("/") and not uri.query and not uri.fragment
             if "\r" in path or "\n" in path or not (valid_gcs or Path(path).is_absolute()):
                 fail(f"manifest line {line_number} ({chromosome}): {column} must contain a gs:// URI or absolute path")
-            files[column].append(path)
+            files[column].append((path, chromosome))
 
 if not chromosomes:
     fail("manifest has no chromosome rows")
 
-for column, paths in files.items():
-    if len(set(paths)) != len(paths):
+for column, shards in files.items():
+    paths = {path for path, _ in shards}
+    if len(paths) != len(shards):
         fail(f"{column} contains the same file more than once")
     with Path(column + ".list").open("w", encoding="utf-8") as output:
-        output.writelines(path + "\n" for path in paths)
+        output.writelines(path + "\n" for path, _ in shards)
+    with Path(column + ".chromosomes").open("w", encoding="utf-8") as output:
+        output.writelines(chromosome + "\n" for _, chromosome in shards)
     print(f"{column}: {len(paths)}/{len(chromosomes)} chromosome files", flush=True)
 PYTHON
     >>>
@@ -151,6 +157,15 @@ PYTHON
         Array[String] asm_profile_beds = read_lines("asm_profile_bed.list")
         Array[String] region_summaries = read_lines("region_summary.list")
         Array[String] profile_tables = read_lines("profile_table.list")
+        MergeChromosomeLabels chromosome_labels = object {
+            meth_regions: read_lines("meth_regions_bed.chromosomes"),
+            combined_methyl: read_lines("combined_methyl_bedgraph.chromosomes"),
+            asm: read_lines("asm_bedgraph.chromosomes"),
+            profile_beds: read_lines("profile_bed.chromosomes"),
+            asm_profile_beds: read_lines("asm_profile_bed.chromosomes"),
+            region_summaries: read_lines("region_summary.chromosomes"),
+            profile_tables: read_lines("profile_table.chromosomes")
+        }
     }
 
     runtime {
