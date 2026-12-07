@@ -375,6 +375,8 @@ def prepare_masks(paths, chromosomes, kind, mask_prefix, shared_checks=None):
                         register(marker, path)
                     if shared_checks is not None and row.startswith("#"):
                         key, separator, value = row[1:].partition("=")
+                        if separator and key == "min_sample_percent":
+                            raise ValueError(f"{where}: segmentation presence mask supplied as shared_cpg_masks")
                         if separator and key in shared_checks and value != str(shared_checks[key]):
                             raise ValueError(f"{where}: {key} is {value}, expected {shared_checks[key]}")
                     if not row or row.startswith("#"):

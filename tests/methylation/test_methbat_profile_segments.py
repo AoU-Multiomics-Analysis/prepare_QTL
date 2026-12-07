@@ -473,6 +473,34 @@ for pos, methylated, unmethylated in rows:
             **inputs, "min_combined_depth": 6,
         }, want_error="shared_donor_count is 2, expected 1")
 
+    def test_shared_mask_rejects_a_localized_segmentation_presence_mask(self):
+        regions = self.root / "fitted.bedgraph"
+        regions.write_text("chr21\t10\t20\t0.5\n")
+        manifest = self.root / "manifest.tsv"
+        manifest.write_text("donor\tgs://pileups/covered\n")
+        inputs = {
+            "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(regions),
+            "chromosomes": [], "samples_per_batch": 1, "docker_image": "unused",
+            "use_weighted_profile": True,
+        }
+
+        custom_mask = self.root / "custom CpGs.bed"
+        custom_mask.write_text("chr21\t10\t11\n")
+        prepared = self.root / "prepared custom mask"
+        self.run_task("PrepareProfileInputs", prepared, {
+            **inputs, "shared_cpg_masks": [self.cloud(custom_mask)],
+        })
+        counts = prepared / "shared-counts-00000.tsv"
+        self.assertEqual(counts.read_text(), "region_id\tn_shared_cpgs\nchr21:10-20\t1\n")
+
+        presence_mask = self.root / "segmentation presence.bed.gz"
+        with gzip.open(presence_mask, "wt") as handle:
+            handle.write("#chromosome=chr21\n#min_sample_percent=90\n#donor_count=1\n"
+                         "#chrom\tstart\tend\nchr21\t10\t11\n")
+        self.run_task("PrepareProfileInputs", self.root / "presence mask in shared mode", {
+            **inputs, "shared_cpg_masks": [self.cloud(presence_mask)],
+        }, want_error="segmentation presence mask supplied as shared_cpg_masks")
+
     def test_requested_chromosome_order_matches_glob_order(self):
         bedgraph = self.root / "segments.bedgraph"
         bedgraph.write_text("chr21\t10\t20\t0.42\nchr1\t20\t30\t0.51\n")
