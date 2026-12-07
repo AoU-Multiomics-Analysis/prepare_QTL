@@ -656,7 +656,7 @@ legacy_runtime_roots:
 - scripts/proteomics
 - scripts/splicing
 workflow_groups:
-# These MethBat workflows use images managed outside this release registry.
+# These methylation workflows use images managed outside this release registry.
 - paths:
   - workflows/methylation/MethBat_jointseg.wdl
   - workflows/methylation/MethBat_jointseg_chromosome_subsets.wdl
@@ -665,6 +665,7 @@ workflow_groups:
   - workflows/methylation/MethBat_jointseg_merge_files.wdl
   - workflows/methylation/MethBat_jointseg_genomewide.wdl
   - workflows/methylation/MethBat_profile_segments.wdl
+  - workflows/methylation/PbCpgDownsample.wdl
   stages: []
   policy: external_images_manual
 - paths:
