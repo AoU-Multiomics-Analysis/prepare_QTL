@@ -266,9 +266,8 @@ struct Counts {
         ++cpgs;
     }
 
-    long double weighted_percentage(bool smoothed) const {
-        const long double prior = smoothed ? cpgs : 0;
-        return 100 * (methylated + prior) / (static_cast<long double>(methylated) + unmethylated + 2 * prior);
+    long double read_count() const {
+        return static_cast<long double>(methylated) + unmethylated;
     }
 };
 
@@ -431,9 +430,8 @@ void print_value(long double value, bool supported) {
     }
 }
 
-void print_estimates(const Counts& counts, bool supported) {
-    print_value(supported ? counts.weighted_percentage(false) : 0, supported);
-    print_value(supported ? counts.weighted_percentage(true) : 0, supported);
+void print_weighted_estimate(const Counts& counts, bool supported) {
+    print_value(supported ? 100.0L * counts.methylated / counts.read_count() : 0, supported);
 }
 
 void run(const Options& options) {
@@ -457,14 +455,14 @@ void run(const Options& options) {
     const auto id_column = column(fields, {"region_id"});
 
     std::cout << std::setprecision(17)
-              << "region_id\tcombined_weighted_raw_pp\tcombined_weighted_pp\t"
+              << "region_id\tcombined_weighted_raw_pp\t"
               << "n_combined_cpgs\tcombined_methylated_reads\tcombined_unmethylated_reads\tcombined_median_depth\t"
-              << "hap1_weighted_raw_pp\thap1_weighted_pp\thap2_weighted_raw_pp\thap2_weighted_pp\t"
+              << "hap1_weighted_raw_pp\thap2_weighted_raw_pp\t"
               << "asm_delta_pp\tasm_abs_delta_pp\tn_asm_cpgs\t"
               << "hap1_methylated_reads\thap1_unmethylated_reads\thap2_methylated_reads\thap2_unmethylated_reads\t"
-              << "asm_fishers_pvalue";
+              << "asm_fishers_pvalue\thap1_mean_depth_at_matched_cpgs\thap2_mean_depth_at_matched_cpgs";
     if (shared_counts) {
-        std::cout << "\tcombined_equal_raw_pp\tcombined_equal_pp\tn_shared_cpgs";
+        std::cout << "\tcombined_equal_raw_pp\tn_shared_cpgs";
     }
     std::cout << '\n';
     std::string chromosome;
@@ -493,7 +491,6 @@ void run(const Options& options) {
         Counts second;
         const Count shared_cpgs = shared_counts ? shared_counts->read(id, end - start) : 0;
         long double sum_beta = 0;
-        long double sum_smoothed_beta = 0;
         long double sum_asm_difference = 0;
         depths.clear();
         combined.advance_to(start);
@@ -505,7 +502,6 @@ void run(const Options& options) {
                 if (shared_counts) {
                     const auto depth = static_cast<long double>(site.depth());
                     sum_beta += site.methylated / depth;
-                    sum_smoothed_beta += (site.methylated + 1.0L) / (depth + 2);
                 }
             }
             combined.advance();
@@ -531,9 +527,7 @@ void run(const Options& options) {
                     second.observe(right);
                     const auto left_fraction = static_cast<long double>(left.methylated) / left_depth;
                     const auto right_fraction = static_cast<long double>(right.methylated) / right_depth;
-                    const auto common_depth = static_cast<long double>(std::min(left_depth, right_depth));
-                    // Apply the same +1/+1 pseudocount adjustment to both haplotypes.
-                    sum_asm_difference += (right_fraction - left_fraction) * common_depth / (common_depth + 2);
+                    sum_asm_difference += right_fraction - left_fraction;
                 }
                 hap1.advance();
                 hap2.advance();
@@ -547,20 +541,21 @@ void run(const Options& options) {
             (!shared_counts || (shared_cpgs > 0 && total.cpgs >= required_cpgs));
         const bool asm_supported = first.cpgs >= options.min_cpgs;
         std::cout << id;
-        print_estimates(total, combined_supported);
+        print_weighted_estimate(total, combined_supported);
         std::cout << '\t' << total.cpgs << '\t' << total.methylated << '\t' << total.unmethylated;
         print_value(depths.empty() ? 0 : median(depths), !depths.empty());
-        print_estimates(first, asm_supported);
-        print_estimates(second, asm_supported);
+        print_weighted_estimate(first, asm_supported);
+        print_weighted_estimate(second, asm_supported);
         const auto delta = asm_supported ? 100 * sum_asm_difference / first.cpgs : 0;
         print_value(delta, asm_supported);
         print_value(std::abs(delta), asm_supported);
         std::cout << '\t' << first.cpgs << '\t' << first.methylated << '\t' << first.unmethylated
                   << '\t' << second.methylated << '\t' << second.unmethylated;
         print_value(asm_supported ? fisher_two_sided(first, second) : 0, asm_supported);
+        print_value(first.cpgs ? first.read_count() / first.cpgs : 0, first.cpgs > 0);
+        print_value(second.cpgs ? second.read_count() / second.cpgs : 0, second.cpgs > 0);
         if (shared_counts) {
             print_value(combined_supported ? 100 * sum_beta / total.cpgs : 0, combined_supported);
-            print_value(combined_supported ? 100 * sum_smoothed_beta / total.cpgs : 0, combined_supported);
             std::cout << '\t' << shared_cpgs;
         }
         std::cout << '\n';
@@ -577,7 +572,7 @@ void run(const Options& options) {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
-        std::cout << "methbat_weighted_profile 2\n";
+        std::cout << "methbat_weighted_profile 3\n";
         return 0;
     }
     try {

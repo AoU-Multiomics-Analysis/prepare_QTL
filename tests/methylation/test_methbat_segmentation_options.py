@@ -160,6 +160,11 @@ if [[ "$1" == -p ]]; then
     printf 'index\n' > "$3.tbi"
     exit 0
 fi
+if [[ "$1" == -l ]]; then
+    [[ "$2" == gs://fixtures/*.bed.gz ]]
+    printf 'chr20\n'
+    exit 0
+fi
 [[ "$1" == -h && "$2" == gs://fixtures/*.bed.gz ]]
 printf '%s\t%s\n' "$2" "$3" >> "$FETCH_CALLS"
 printf '#chrom\tbegin\tend\tmod_score\ttype\tcov\n'

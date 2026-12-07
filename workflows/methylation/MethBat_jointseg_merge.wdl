@@ -11,7 +11,12 @@ workflow MethBat_jointseg_merge {
         File manifest_file
         String prefix
         Boolean bgzip_and_index = false
+        String? unversioned_bedgraph_score_units
         MergeRuntimeAttr? runtime_attr_override
+    }
+
+    parameter_meta {
+        unversioned_bedgraph_score_units: "Score scale of nonempty bedGraphs without metadata. Use fraction for 0 to 1 or percent for 0 to 100."
     }
 
     call ReadAggregationManifest {
@@ -39,6 +44,7 @@ workflow MethBat_jointseg_merge {
             profile_tables = profile_tables,
             prefix = prefix,
             bgzip_and_index = bgzip_and_index,
+            unversioned_bedgraph_score_units = unversioned_bedgraph_score_units,
             runtime_attr_override = runtime_attr_override
     }
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import WDL
 
@@ -19,9 +20,31 @@ LONG_PROFILE_HEADER = "sample_id\tregion_id\tsummary_label\tmean_combined_methyl
 REGION_SUMMARY_HEADER = "region_id\tchrom\tstart\tend\tn_combined_na\tcv_combined_methyl\n"
 
 
-class LocalFiles(WDL.StdLib.Base):
+class CloudGeneratedFiles(WDL.StdLib.Base):
+    def __init__(self, directory):
+        super().__init__("1.0", str(directory))
+        self.paths = {}
+
     def _virtualize_filename(self, filename):
-        return filename
+        uri = f"gs://execution-outputs/generated/{Path(filename).name}"
+        self.paths[uri] = filename
+        return uri
+
+    def _devirtualize_filename(self, filename):
+        return self.paths.get(filename, filename)
+
+    def render(self, task, values):
+        original_eval = WDL.Expr.Apply._eval
+
+        def map_generated_file(expression, env, library):
+            value = original_eval(expression, env, library)
+            if (isinstance(expression.parent, WDL.Expr.Placeholder)
+                    and isinstance(value, WDL.Value.File) and value.value in self.paths):
+                return WDL.Value.File(self.paths[value.value])
+            return value
+
+        with patch.object(WDL.Expr.Apply, "_eval", map_generated_file):
+            return task.command.eval(values, self).value
 
 
 class MethBatMergeTest(unittest.TestCase):
@@ -29,7 +52,8 @@ class MethBatMergeTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tasks = {task.name: task for task in WDL.load(str(DESCRIPTOR)).tasks}
 
-    def run_merge(self, shards, *, profile=False, index=False, table_type=None, localize=True):
+    def run_merge(self, shards, *, profile=False, bedgraph=False, index=False, table_type=None,
+                  localize=True, unversioned_units=None):
         temporary = TemporaryDirectory(prefix="methbat merge ")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -45,11 +69,12 @@ class MethBatMergeTest(unittest.TestCase):
 
         if table_type is None:
             task = self.tasks["MergeChromosomeFiles"]
-            output = "result $chr's track.bed"
+            output = "result $chr's track.bedgraph" if bedgraph else "result $chr's track.bed"
             options = {
                 "regions_tsv_name": None,
                 "is_profile_bed": profile,
                 "bgzip_and_index": index,
+                "unversioned_bedgraph_score_units": unversioned_units,
             }
         else:
             task = self.tasks["MergeChromosomeTables"]
@@ -61,7 +86,8 @@ class MethBatMergeTest(unittest.TestCase):
         )
         if localize:
             values = WDL.Value.rewrite_env_paths(values, lambda value: paths[value.value])
-        command = task.command.eval(values, LocalFiles("1.0", str(root))).value
+        command = CloudGeneratedFiles(root).render(task, values)
+        self.assertNotIn("gs://execution-outputs/generated/", command)
         result = subprocess.run(
             ["bash", "-c", command], cwd=root, capture_output=True, text=True,
         )
@@ -85,6 +111,68 @@ class MethBatMergeTest(unittest.TestCase):
         compressed = self.compressed_output(result, output)
         with gzip.open(compressed, "rt") as source:
             self.assertEqual(source.read(), BEDGRAPH_HEADER + earlier + later)
+
+    def test_bedgraph_merge_rejects_mixed_methbat_score_units(self):
+        result, _ = self.run_merge([
+            ("chr1.bedgraph", "#methbat_version=0.17.0-7c5e249\n" + BEDGRAPH_HEADER + "chr1\t0\t1\t0.2\n"),
+            ("chr2.bedgraph.gz", "##methbat_version=1.2.0-7a582da\n" + BEDGRAPH_HEADER + "chr2\t0\t1\t0.8\n"),
+        ], bedgraph=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mixed bedGraph score units", result.stderr)
+
+    def test_bedgraph_merge_ignores_unversioned_empty_and_labels_fraction(self):
+        earlier = "chr1\t0\t1\t0.25\n"
+        later = "chr1\t3\t4\t0.50\n"
+        result, output = self.run_merge([
+            ("chrY.bedgraph", BEDGRAPH_HEADER),
+            ("chr1.bedgraph", "#methbat_version=0.17.0\n" + BEDGRAPH_HEADER + later + earlier),
+        ], bedgraph=True)
+        with gzip.open(self.compressed_output(result, output), "rt") as source:
+            self.assertEqual(source.read(), "#score_units=fraction\n#methbat_version=0.17.0\n"
+                             + BEDGRAPH_HEADER + earlier + later)
+
+    def test_bedgraph_merge_requires_units_for_each_unversioned_nonempty_shard(self):
+        result, _ = self.run_merge([
+            ("chr1.bedgraph", "#methbat_version=0.17.0\n" + BEDGRAPH_HEADER + "chr1\t0\t1\t0.2\n"),
+            ("chr2.bedgraph", BEDGRAPH_HEADER + "chr2\t0\t1\t0.8\n"),
+        ], bedgraph=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("set unversioned_bedgraph_score_units", result.stderr)
+
+    def test_bedgraph_merge_validates_every_score(self):
+        result, _ = self.run_merge([
+            ("chr1.bedgraph", "#score_units=fraction\n" + BEDGRAPH_HEADER
+             + "chr1\t0\t1\t0.2\nchr1\t3\t4\t80\n"),
+        ], bedgraph=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("score must be between 0 and 1", result.stderr)
+
+    def test_bedgraph_merge_keeps_explicit_percent_units(self):
+        first = "chr1\t0\t1\t0.8\n"
+        second = "chr2\t0\t1\t80\n"
+        result, output = self.run_merge([
+            ("chr1.bedgraph", "##methbat_version=1.2.0-7a582da\n" + BEDGRAPH_HEADER + first),
+            ("chr2.bedgraph", BEDGRAPH_HEADER + second),
+        ], bedgraph=True, unversioned_units="percent")
+        with gzip.open(self.compressed_output(result, output), "rt") as source:
+            self.assertEqual(source.read(), "#score_units=percent\n##methbat_version=1.2.0-7a582da\n"
+                             + BEDGRAPH_HEADER + first + second)
+
+    def test_bedgraph_merge_accepts_all_empty_shards_without_units(self):
+        result, output = self.run_merge([
+            ("chr1.bedgraph", BEDGRAPH_HEADER),
+            ("chr2.bedgraph", ""),
+        ], bedgraph=True)
+        with gzip.open(self.compressed_output(result, output), "rt") as source:
+            self.assertEqual(source.read(), BEDGRAPH_HEADER)
+
+    def test_bedgraph_merge_rejects_a_second_scale_after_data(self):
+        result, _ = self.run_merge([
+            ("chr1.bedgraph", "#score_units=fraction\n" + BEDGRAPH_HEADER + "chr1\t0\t1\t0.2\n"
+             "##methbat_version=1.2.0\nchr1\t3\t4\t0.8\n"),
+        ], bedgraph=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("header line after data rows", result.stderr)
 
     def test_indexed_profile_merge_preserves_sample_values(self):
         chr1 = "chr1\t0\t1\tchr1:0-1\tNA\t0.25\n"
@@ -177,7 +265,8 @@ class MethBatManifestTest(unittest.TestCase):
         )
         if localize:
             values = WDL.Value.rewrite_env_paths(values, lambda _: str(root / "localized manifest.tsv"))
-        command = task.command.eval(values, LocalFiles("1.0", str(root))).value
+        command = CloudGeneratedFiles(root).render(task, values)
+        self.assertNotIn("gs://execution-outputs/generated/", command)
         return subprocess.run(["bash", "-c", command], cwd=root, text=True, capture_output=True)
 
     def test_localized_terra_export_preserves_file_paths_and_sparse_tracks(self):

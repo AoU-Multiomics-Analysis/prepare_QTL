@@ -101,6 +101,7 @@ workflow MethBat_jointseg_genomewide {
             asm_profile_beds = select_all(selected_asm_profile_bed),
             prefix = prefix,
             bgzip_and_index = bgzip_and_index,
+            unversioned_bedgraph_score_units = "fraction",
             runtime_attr_override = merge_runtime_attr_override
     }
 

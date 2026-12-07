@@ -458,6 +458,39 @@ work="$(mktemp -d "${FETCH_TMP}/job.XXXXXX")"
 trap 'rm -rf "${work}"' EXIT
 tmp="${work}/part.bed.gz"
 
+contig_key_awk='
+    function contig_key(contig) {
+        sub(/^chr/, "", contig)
+        return "c:" (contig == "M" ? "MT" : contig)
+    }
+'
+
+fail_contig_mismatch() {
+    echo "[$(ts)] ERROR ${identifier}: expected contig ${CHROMO} in ${src}; found alternative contig $1. Use one contig naming convention." >&2
+    : > "${FETCH_TMP}/contig_mismatch"
+    exit 1
+}
+
+check_index_slice() {
+    # Stop decompressing after the first data row. A closed pipe can give gzip SIGPIPE.
+    if (set +o pipefail; gzip -dc "${tmp}" | LC_ALL=C awk '!/^#/ && NF { found = 1; exit } END { exit !found }'); then
+        return 0
+    fi
+    local alternate
+    if ! (cd "${work}" && tabix -l "${src}") > "${work}/contigs"; then
+        return 1
+    fi
+    alternate=$(LC_ALL=C awk -v c="${CHROMO}" "${contig_key_awk}"'
+        BEGIN { key = contig_key(c) }
+        ("c:" $0) == ("c:" c) { found = 1; exit }
+        NF && alternate == "" && contig_key($0) == key { alternate = $0 }
+        END { if (!found && alternate != "") print alternate }
+    ' "${work}/contigs") || return 1
+    if [[ -n "${alternate}" ]]; then
+        fail_contig_mismatch "${alternate}"
+    fi
+}
+
 method=none
 if [[ "${USE_TABIX}" == "1" ]]; then
     # Retrying remote range reads is cheaper than rerunning the task.
@@ -469,7 +502,7 @@ if [[ "${USE_TABIX}" == "1" ]]; then
             # An empty GCS_OAUTH_TOKEN would send a blank Authorization header.
             if [[ -n "${tok}" ]]; then export GCS_OAUTH_TOKEN="${tok}"; else unset GCS_OAUTH_TOKEN; fi
         fi
-        if ( cd "${work}" && tabix -h "${src}" "${CHROMO}" ) | compress_slice > "${tmp}"; then
+        if ( cd "${work}" && tabix -h "${src}" "${CHROMO}" ) | compress_slice > "${tmp}" && check_index_slice; then
             method=tabix
             break
         fi
@@ -496,8 +529,18 @@ if [[ "${method}" == none ]]; then
     else
         cat "${src}"
     fi | gzip -dc \
-       | LC_ALL=C awk -v c="${CHROMO}" 'BEGIN{OFS="\t"} $1 ~ /^#/ || $1==c {print}' \
+       | LC_ALL=C awk -v c="${CHROMO}" -v report="${work}/alternate" "${contig_key_awk}"'
+           BEGIN { FS = "\t"; key = contig_key(c) }
+           /^#/ { print; next }
+           ("c:" $1) == ("c:" c) { found = 1; print; next }
+           NF && alternate == "" && contig_key($1) == key { alternate = $1 }
+           END { if (!found && alternate != "") print alternate > report }
+       ' \
        | compress_slice > "${tmp}"
+    if [[ -s "${work}/alternate" ]]; then
+        IFS= read -r alternate < "${work}/alternate"
+        fail_contig_mismatch "${alternate}"
+    fi
     method=stream
 fi
 
@@ -545,6 +588,7 @@ FETCH
 
         stage_with_retry() {
             if fetch_pass fetch_jobs.tsv 1; then return 0; fi
+            if [[ -e "${FETCH_TMP}/contig_mismatch" ]]; then return 1; fi
 
             local identifier src out retry_jobs="${FETCH_TMP}/retry_jobs.tsv"
             while IFS=$'\t' read -r identifier src out; do

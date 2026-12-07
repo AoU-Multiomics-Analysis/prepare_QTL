@@ -18,6 +18,7 @@ workflow MethBat_jointseg_merge_files {
 
         # Write a tabix index next to each compressed track or profile BED.
         Boolean bgzip_and_index = false
+        String? unversioned_bedgraph_score_units
 
         RuntimeAttr? runtime_attr_override
     }
@@ -37,6 +38,7 @@ workflow MethBat_jointseg_merge_files {
                 files = combined_methyl_bedgraphs,
                 output_name = prefix + ".combined_methyl.bedgraph",
                 bgzip_and_index = bgzip_and_index,
+                unversioned_bedgraph_score_units = unversioned_bedgraph_score_units,
                 runtime_attr_override = runtime_attr_override
         }
     }
@@ -47,6 +49,7 @@ workflow MethBat_jointseg_merge_files {
                 files = asm_bedgraphs,
                 output_name = prefix + ".asm.bedgraph",
                 bgzip_and_index = bgzip_and_index,
+                unversioned_bedgraph_score_units = unversioned_bedgraph_score_units,
                 runtime_attr_override = runtime_attr_override
         }
     }
@@ -128,6 +131,7 @@ task MergeChromosomeFiles {
         String? regions_tsv_name
         Boolean is_profile_bed = false
         Boolean bgzip_and_index
+        String? unversioned_bedgraph_score_units
         RuntimeAttr? runtime_attr_override
     }
 
@@ -139,9 +143,16 @@ task MergeChromosomeFiles {
         output_name_list='~{write_lines([output_name])}'
         IFS= read -r output_name < "${output_name_list}"
         echo "[$(date -u +%FT%TZ)] merging chromosome files into ${output_name}.gz" >&2
+        score_args=()
+        if ~{true="true" false="false" defined(unversioned_bedgraph_score_units)}; then
+            IFS= read -r score_units < '~{write_lines(select_all([unversioned_bedgraph_score_units]))}'
+            score_args+=(--unversioned-bedgraph-score-units "$score_units")
+        fi
         python3 - "${output_name_list}" '~{write_lines([select_first([regions_tsv_name, ""])])}' \
-            '~{write_lines(files)}' '~{is_profile_bed}' <<'PYTHON' | bgzip -c > "${output_name}.gz"
+            '~{write_lines(files)}' '~{is_profile_bed}' "${score_args[@]}" <<'PYTHON' | bgzip -c > "${output_name}.gz"
+import argparse
 import gzip
+import re
 import sys
 from collections import Counter
 from itertools import chain
@@ -183,18 +194,50 @@ def header_value(lines, key):
     return next((line.rstrip("\n") for line in lines if line.startswith(key)), None)
 
 
-def read_shard(handle, path):
+def score_metadata(line):
+    fields = re.split(r"\s*[:=]\s*|\s+", line.lstrip("#").strip(), maxsplit=1)
+    return fields[0], fields[1] if len(fields) == 2 else ""
+
+
+def bedgraph_score_units(header, path, unversioned_units):
+    units = set()
+    for line in header:
+        key, value = score_metadata(line)
+        if key == "score_units":
+            if value not in {"fraction", "percent"}:
+                fail(f"{path}: expected score_units=fraction or score_units=percent")
+            units.add(value)
+        elif key == "methbat_version":
+            version = re.fullmatch(r"(?:methbat\s+)?v?(\d+)\.(\d+)\.\d+(?:[-+][\w.+-]+)?", value)
+            if version and version[1] == "1":
+                units.add("percent")
+            elif version and version.groups() == ("0", "17"):
+                units.add("fraction")
+            else:
+                fail(f"{path}: unsupported MethBat version for bedGraph score units: {value!r}")
+    if len(units) > 1:
+        fail(f"{path}: conflicting bedGraph score units in metadata")
+    if units:
+        return units.pop()
+    if unversioned_units is None:
+        fail(f"{path}: missing bedGraph score units, set unversioned_bedgraph_score_units")
+    return unversioned_units
+
+
+def read_shard(handle, path, *, bedgraph=False, unversioned_units=None):
     header = []
     lines = enumerate(handle, 1)
     for n, line in lines:
         if line.startswith("#"):
             header.append(line)
         elif line.strip():
-            return header, parse_rows(chain([(n, line)], lines), path)
-    return header, iter(())
+            units = bedgraph_score_units(header, path, unversioned_units) if bedgraph else None
+            return header, parse_rows(chain([(n, line)], lines), path, units), units
+    return header, iter(()), None
 
 
-def parse_rows(lines, path):
+def parse_rows(lines, path, score_units):
+    upper_score = {"fraction": 1, "percent": 100}.get(score_units)
     for n, line in lines:
         if line.startswith("#"):
             fail(f"{path}:{n}: header line after data rows")
@@ -210,12 +253,21 @@ def parse_rows(lines, path):
             start, end = int(fields[1]), int(fields[2])
         except ValueError:
             fail(f"{path}:{n}: non-integer start/end")
+        if upper_score is not None:
+            if len(fields) != 4 or "\t" in fields[3]:
+                fail(f"{path}:{n}: expected exactly four bedGraph columns")
+            try:
+                score = float(fields[3])
+            except ValueError:
+                fail(f"{path}:{n}: invalid bedGraph score")
+            if not 0 <= score <= upper_score:
+                fail(f"{path}:{n}: bedGraph score must be between 0 and {upper_score} ({score_units})")
         yield (rank(chrom), start, end, chrom, line.rstrip("\r\n") + "\n")
 
 
 def sorted_profile_rows(path, chrom):
     with open_local(path) as handle:
-        _, rows = read_shard(handle, path)
+        _, rows, _ = read_shard(handle, path)
         previous = None
         for _, start, end, row_chrom, line in rows:
             if row_chrom != chrom:
@@ -227,10 +279,19 @@ def sorted_profile_rows(path, chrom):
             yield line
 
 
-out_path = read_value(sys.argv[1]) + ".gz"
-tsv_path = read_value(sys.argv[2])
-is_profile_bed = sys.argv[4] == "true"
-with open_local(sys.argv[3]) as handle:
+parser = argparse.ArgumentParser()
+parser.add_argument("output_name_list")
+parser.add_argument("regions_tsv_name_list")
+parser.add_argument("shards_list")
+parser.add_argument("is_profile_bed", choices=("true", "false"))
+parser.add_argument("--unversioned-bedgraph-score-units", choices=("fraction", "percent"))
+args = parser.parse_args()
+output_name = read_value(args.output_name_list)
+out_path = output_name + ".gz"
+tsv_path = read_value(args.regions_tsv_name_list)
+is_profile_bed = args.is_profile_bed == "true"
+is_bedgraph = output_name.endswith(".bedgraph")
+with open_local(args.shards_list) as handle:
     paths = handle.read().splitlines()
 if not paths:
     fail("no input files to merge")
@@ -239,9 +300,16 @@ if repeated:
     fail(f"same file passed more than once: {repeated}")
 
 inputs, rows, owner = [], [], {}
+merged_score_units = None
 for path in paths:
     with open_local(path) as handle:
-        header, shard_rows = read_shard(handle, path)
+        header, shard_rows, units = read_shard(
+            handle, path, bedgraph=is_bedgraph, unversioned_units=args.unversioned_bedgraph_score_units
+        )
+        if units is not None:
+            if merged_score_units is not None and units != merged_score_units:
+                fail(f"{path}: mixed bedGraph score units ({units} and {merged_score_units})")
+            merged_score_units = units
         first = next(shard_rows, None)
         if is_profile_bed:
             columns = header_value(header, "columns")
@@ -275,6 +343,9 @@ else:
     rows.sort(key=lambda row: row[:3])
     data_lines = (row[4] for row in rows)
 
+if merged_score_units is not None:
+    sys.stdout.write(f"#score_units={merged_score_units}\n")
+    header = [line for line in header if score_metadata(line)[0] != "score_units"]
 sys.stdout.writelines(header)
 per_chrom = Counter()
 for line in data_lines:
