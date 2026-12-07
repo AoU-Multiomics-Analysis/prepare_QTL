@@ -15,6 +15,7 @@ workflow MethBat_profile_segments {
         Int samples_per_batch = 250
         Array[File] cohort_cpg_masks = []
         Boolean filter_variable_regions = false
+        Int min_variability_donor_call_percent = 95
 
         String? gcs_billing_project
         Boolean allow_full_file_fallback = false
@@ -36,7 +37,8 @@ workflow MethBat_profile_segments {
         chromosomes: "An empty array profiles all chromosomes present in the bedGraph."
         samples_per_batch: "Number of donors in each profiling task for one chromosome."
         cohort_cpg_masks: "Optional BED files of 0-based single-base CpG sites to keep. Supply the cohort masks from segmentation for all selected chromosomes."
-        filter_variable_regions: "Fit a MetaFORA variability trend across all selected chromosomes and report passing regions. Requires cohort_cpg_masks and weighted_profile_image."
+        filter_variable_regions: "Fit a scrapper mean-variance trend across all selected chromosomes and apply the MethBat variability cutoff. Requires cohort_cpg_masks and an updated weighted_profile_image."
+        min_variability_donor_call_percent: "Minimum percentage of manifest donors with a combined methylation value for a region to enter variable_regions_bed. This cutoff applies after the trend fit. Set to 0 to use the variability cutoff alone."
         allow_full_file_fallback: "Stream and filter a complete sample BED if the indexed chromosome query fails."
         weighted_profile_image: "Supply a MethBat image with methbat_weighted_profile to enable read-weighted combined and haplotype estimates with one methylated and one unmethylated pseudocount per qualifying CpG."
         min_combined_depth: "Minimum reads at each CpG for weighted combined methylation."
@@ -52,6 +54,7 @@ workflow MethBat_profile_segments {
             samples_per_batch = samples_per_batch,
             cohort_cpg_masks = cohort_cpg_masks,
             filter_variable_regions = filter_variable_regions,
+            min_variability_donor_call_percent = min_variability_donor_call_percent,
             use_weighted_profile = defined(weighted_profile_image),
             docker_image = if filter_variable_regions then select_first([weighted_profile_image, docker_image]) else docker_image
     }
@@ -106,6 +109,8 @@ workflow MethBat_profile_segments {
             input:
                 chromosome_moments = select_all(GatherSegmentProfiles.variability_moments),
                 chromosome_count = length(PrepareProfileInputs.selected_chromosomes),
+                donor_count = PrepareProfileInputs.donor_count,
+                min_variability_donor_call_percent = min_variability_donor_call_percent,
                 docker_image = select_first([weighted_profile_image]),
                 preemptible_tries = preemptible_tries
         }
@@ -141,6 +146,8 @@ task FitMethBatVariability {
     input {
         Array[File] chromosome_moments
         Int chromosome_count
+        Int donor_count
+        Int min_variability_donor_call_percent = 95
         String docker_image
         Int preemptible_tries
     }
@@ -148,8 +155,8 @@ task FitMethBatVariability {
     command <<<
         set -euo pipefail
         stage=fit_methbat_variability
-        printf 'stage=%s start_time=%s dimensions=chromosomes:%s outputs=variability.tsv.gz,variable_regions.bed.gz\n' \
-            "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}"
+        printf 'stage=%s start_time=%s dimensions=chromosomes:%s,donors:%s outputs=variability.tsv.gz,variable_regions.bed.gz\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}" "~{donor_count}"
         if [[ ~{length(chromosome_moments)} -ne ~{chromosome_count} || ~{chromosome_count} -lt 1 ]]; then
             printf 'ERROR: expected one variability statistics file per chromosome\n' >&2
             exit 1
@@ -157,7 +164,9 @@ task FitMethBatVariability {
         Rscript --vanilla /opt/conda/bin/methbat_filter_variability.R \
             --stats-list '~{write_lines(chromosome_moments)}' \
             --output variability.tsv.gz \
-            --retained-bed variable_regions.bed.gz
+            --retained-bed variable_regions.bed.gz \
+            --donor-count "~{donor_count}" \
+            --min-donor-call-percent "~{min_variability_donor_call_percent}"
         printf 'stage=%s completion_time=%s dimensions=chromosomes:%s outputs=variability.tsv.gz,variable_regions.bed.gz\n' \
             "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}"
     >>>
@@ -186,12 +195,13 @@ task PrepareProfileInputs {
         Array[File] cohort_cpg_masks = []
         Boolean use_weighted_profile = false
         Boolean filter_variable_regions = false
+        Int min_variability_donor_call_percent = 95
     }
 
     command <<<
         set -euo pipefail
         stage=prepare_profile_inputs
-        printf 'stage=%s start_time=%s dimensions=samples_per_batch:%s outputs=chromosomes.list,regions-*.tsv,samples-*.tsv,optional_mask-*.bed.gz\n' \
+        printf 'stage=%s start_time=%s dimensions=samples_per_batch:%s outputs=chromosomes.list,donor-count.txt,regions-*.tsv,samples-*.tsv,optional_mask-*.bed.gz\n' \
             "$stage" "$(date -u +%FT%TZ)" "~{samples_per_batch}"
         mask_args=()
         if [[ ~{length(cohort_cpg_masks)} -gt 0 ]]; then
@@ -203,6 +213,7 @@ task PrepareProfileInputs {
             --chromosomes-list '~{write_lines(chromosomes)}' \
             --chromosome-count "~{length(chromosomes)}" \
             --samples-per-batch "~{samples_per_batch}" \
+            --min-variability-donor-call-percent "~{min_variability_donor_call_percent}" \
             "${mask_args[@]}" \
             ~{true="--use-weighted-profile" false="" use_weighted_profile} \
             ~{true="--filter-variable-regions" false="" filter_variable_regions} <<'PYTHON_PREPARE'
@@ -405,6 +416,7 @@ def split_sample_batches(path, samples_per_batch):
     if not batch_count:
         raise ValueError(f"{path}: sample manifest has no samples")
     print(f"Prepared {n_samples:,} samples in {batch_count:,} batches", flush=True)
+    return n_samples
 
 
 def main():
@@ -415,6 +427,7 @@ def main():
     parser.add_argument("--chromosome-count", required=True, type=int)
     parser.add_argument("--samples-per-batch", required=True, type=int)
     parser.add_argument("--cpg-masks-list")
+    parser.add_argument("--min-variability-donor-call-percent", required=True, type=int)
     parser.add_argument("--use-weighted-profile", action="store_true")
     parser.add_argument("--filter-variable-regions", action="store_true")
     args = parser.parse_args()
@@ -422,6 +435,8 @@ def main():
         if args.samples_per_batch < 1:
             raise ValueError("--samples-per-batch must be positive")
         if args.filter_variable_regions:
+            if not 0 <= args.min_variability_donor_call_percent <= 100:
+                raise ValueError("min_variability_donor_call_percent must be between 0 and 100")
             if not args.use_weighted_profile:
                 raise ValueError("filter_variable_regions requires weighted_profile_image")
             if not args.cpg_masks_list:
@@ -435,7 +450,7 @@ def main():
             raise ValueError("--chromosomes-list must contain unique, nonempty chromosome names")
         manifest = read_input_path(args.manifest_list)
         bedgraph = read_input_path(args.bedgraph_list)
-        split_sample_batches(manifest, args.samples_per_batch)
+        n_samples = split_sample_batches(manifest, args.samples_per_batch)
         selected_chromosomes = split_regions(bedgraph, chromosomes)
         if args.cpg_masks_list:
             paths = read_list(args.cpg_masks_list)
@@ -443,6 +458,7 @@ def main():
                 raise ValueError("cohort_cpg_masks contains duplicate files")
             prepare_masks(paths, selected_chromosomes)
         Path("chromosomes.list").write_text("\n".join(selected_chromosomes) + "\n", encoding="utf-8")
+        Path("donor-count.txt").write_text(f"{n_samples}\n", encoding="utf-8")
     except (OSError, ValueError) as error:
         parser.exit(1, f"ERROR {error}\n")
 
@@ -450,11 +466,14 @@ def main():
 if __name__ == "__main__":
     main()
 PYTHON_PREPARE
-        if ~{true="true" false="false" filter_variable_regions} && ! command -v methbat_filter_variability.R >/dev/null; then
-            printf 'ERROR: weighted_profile_image must include methbat_filter_variability.R\n' >&2
-            exit 1
+        if ~{true="true" false="false" filter_variable_regions}; then
+            if ! command -v methbat_filter_variability.R >/dev/null ||
+                ! methbat_filter_variability.R --check-runtime; then
+                printf 'ERROR: weighted_profile_image must support scrapper variability fitting\n' >&2
+                exit 1
+            fi
         fi
-        printf 'stage=%s completion_time=%s dimensions=complete outputs=chromosomes.list,regions-*.tsv,samples-*.tsv,optional_mask-*.bed.gz\n' \
+        printf 'stage=%s completion_time=%s dimensions=complete outputs=chromosomes.list,donor-count.txt,regions-*.tsv,samples-*.tsv,optional_mask-*.bed.gz\n' \
             "$stage" "$(date -u +%FT%TZ)"
     >>>
 
@@ -463,6 +482,7 @@ PYTHON_PREPARE
         Array[File] region_files = glob("regions-*.tsv")
         Array[File] sample_batches = glob("samples-*.tsv")
         Array[String] selected_chromosomes = read_lines("chromosomes.list")
+        Int donor_count = read_int("donor-count.txt")
         Array[File] mask_files = glob("mask-*.bed.gz")
     }
 
