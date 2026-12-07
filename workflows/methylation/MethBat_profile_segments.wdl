@@ -14,6 +14,7 @@ workflow MethBat_profile_segments {
         String prefix
         Array[String] chromosomes = []
         Int samples_per_batch = 250
+        Array[File] segmentation_cpg_masks = []
         Array[File] cohort_cpg_masks = []
         Array[File] shared_cpg_masks = []
         Int min_shared_cpg_coverage_percent = 80
@@ -40,8 +41,9 @@ workflow MethBat_profile_segments {
         unversioned_bedgraph_score_units: "Set to fraction for an older bedGraph with scores on the 0 to 1 scale and no score-unit or MethBat version metadata."
         chromosomes: "An empty array profiles all chromosomes present in the bedGraph."
         samples_per_batch: "Number of donors in each profiling task for one chromosome."
-        cohort_cpg_masks: "Optional cohort median-depth BED masks from segmentation. With shared_cpg_masks, these masks apply only to the haplotype tracks."
-        shared_cpg_masks: "Optional shared CpG BED masks for all selected chromosomes. Use masks from the same donor manifest and combined depth cutoff. Enables equal CpG weights for combined methylation and requires weighted_profile_image."
+        segmentation_cpg_masks: "Use the final combined segmentation CpG BEDs for all selected chromosomes. Applies the same sites to the combined and haplotype tracks. Enables equal CpG weights for combined methylation and requires weighted_profile_image."
+        cohort_cpg_masks: "Legacy cohort median-depth BEDs. Use them as a fallback when neither segmentation_cpg_masks nor shared_cpg_masks is supplied."
+        shared_cpg_masks: "Legacy shared CpG BEDs for all selected chromosomes. Use them with the same donor manifest and combined depth cutoff. Applies the same sites to all three tracks and requires weighted_profile_image."
         min_shared_cpg_coverage_percent: "Minimum percentage of shared CpGs in a region that must meet min_combined_depth in a donor. Combined methylation is NA below this cutoff or when the region has no shared CpGs."
         filter_variable_regions: "Fit a scrapper mean-variance trend across all selected chromosomes and apply the MethBat variability cutoff. Requires a CpG mask and an updated weighted_profile_image."
         min_variability_donor_call_percent: "Minimum percentage of manifest donors with a combined methylation value for a region to enter variable_regions_bed. This cutoff applies after the trend fit. Set to 0 to use the variability cutoff alone."
@@ -52,7 +54,7 @@ workflow MethBat_profile_segments {
         min_profile_cpgs: "Minimum qualifying CpGs per donor and segment for each weighted estimate. ASM uses CpGs that pass the depth cutoff on both haplotypes."
     }
 
-    Boolean use_shared_cpgs = length(shared_cpg_masks) > 0
+    Boolean use_shared_cpgs = length(segmentation_cpg_masks) > 0 || length(shared_cpg_masks) > 0
 
     call PrepareProfileInputs {
         input:
@@ -61,7 +63,8 @@ workflow MethBat_profile_segments {
             unversioned_bedgraph_score_units = unversioned_bedgraph_score_units,
             chromosomes = chromosomes,
             samples_per_batch = samples_per_batch,
-            cohort_cpg_masks = cohort_cpg_masks,
+            segmentation_cpg_masks = segmentation_cpg_masks,
+            cohort_cpg_masks = if use_shared_cpgs then [] else cohort_cpg_masks,
             shared_cpg_masks = shared_cpg_masks,
             min_shared_cpg_coverage_percent = min_shared_cpg_coverage_percent,
             min_combined_depth = min_combined_depth,
@@ -218,6 +221,7 @@ task PrepareProfileInputs {
         Array[String] chromosomes
         Int samples_per_batch
         String docker_image
+        Array[File] segmentation_cpg_masks = []
         Array[File] cohort_cpg_masks = []
         Array[File] shared_cpg_masks = []
         Int min_shared_cpg_coverage_percent = 80
@@ -238,6 +242,9 @@ task PrepareProfileInputs {
         fi
         if [[ ~{length(shared_cpg_masks)} -gt 0 ]]; then
             mask_args+=(--shared-cpg-masks-list '~{write_lines(shared_cpg_masks)}')
+        fi
+        if [[ ~{length(segmentation_cpg_masks)} -gt 0 ]]; then
+            mask_args+=(--segmentation-cpg-masks-list '~{write_lines(segmentation_cpg_masks)}')
         fi
         score_args=()
         if ~{true="true" false="false" defined(unversioned_bedgraph_score_units)}; then
@@ -397,7 +404,7 @@ def split_regions(path, chromosomes, unversioned_units):
     return order
 
 
-def prepare_masks(paths, chromosomes, kind, mask_prefix, shared_checks=None):
+def prepare_masks(paths, chromosomes, kind, mask_prefix, expected_metadata=None):
     indices = {chrom: index for index, chrom in enumerate(chromosomes)}
     sources = {}
     counts = dict.fromkeys(chromosomes, 0)
@@ -418,6 +425,7 @@ def prepare_masks(paths, chromosomes, kind, mask_prefix, shared_checks=None):
         for path in paths:
             marker = None
             previous = {}
+            seen_metadata = set()
             with open_local(path) as handle:
                 for line_number, line in enumerate(handle, 1):
                     row = line.rstrip("\r\n")
@@ -427,12 +435,14 @@ def prepare_masks(paths, chromosomes, kind, mask_prefix, shared_checks=None):
                             raise ValueError(f"{where}: expected one chromosome marker before the BED rows")
                         marker = row[len("#chromosome="):]
                         register(marker, path)
-                    if shared_checks is not None and row.startswith("#"):
+                    if expected_metadata is not None and row.startswith("#"):
                         key, separator, value = row[1:].partition("=")
-                        if separator and key == "min_sample_percent":
+                        if separator and key == "min_sample_percent" and kind == "shared_cpg_masks":
                             raise ValueError(f"{where}: segmentation presence mask supplied as shared_cpg_masks")
-                        if separator and key in shared_checks and value != str(shared_checks[key]):
-                            raise ValueError(f"{where}: {key} is {value}, expected {shared_checks[key]}")
+                        if separator and key in expected_metadata:
+                            if value != str(expected_metadata[key]):
+                                raise ValueError(f"{where}: {key} is {value}, expected {expected_metadata[key]}")
+                            seen_metadata.add(key)
                     if not row or row.startswith("#"):
                         continue
                     fields = row.split("\t", 3)
@@ -453,6 +463,10 @@ def prepare_masks(paths, chromosomes, kind, mask_prefix, shared_checks=None):
                         counts[chrom] += 1
             if marker is None and not previous:
                 raise ValueError(f"{path}: an empty CpG mask requires a #chromosome= marker")
+            if kind == "segmentation_cpg_masks":
+                missing_metadata = expected_metadata.keys() - seen_metadata
+                if missing_metadata:
+                    raise ValueError(f"{path}: missing segmentation mask metadata: {', '.join(sorted(missing_metadata))}")
         missing = indices.keys() - outputs.keys()
         if missing:
             raise ValueError(f"{kind} missing a mask for {', '.join(sorted(missing))}")
@@ -541,6 +555,7 @@ def main():
     parser.add_argument("--samples-per-batch", required=True, type=int)
     parser.add_argument("--cpg-masks-list")
     parser.add_argument("--shared-cpg-masks-list")
+    parser.add_argument("--segmentation-cpg-masks-list")
     parser.add_argument("--min-shared-cpg-coverage-percent", required=True, type=int)
     parser.add_argument("--min-combined-depth", required=True, type=int)
     parser.add_argument("--min-variability-donor-call-percent", required=True, type=int)
@@ -552,15 +567,19 @@ def main():
             raise ValueError("--samples-per-batch must be positive")
         if not 1 <= args.min_shared_cpg_coverage_percent <= 100:
             raise ValueError("min_shared_cpg_coverage_percent must be between 1 and 100")
-        if args.shared_cpg_masks_list and not args.use_weighted_profile:
-            raise ValueError("shared_cpg_masks requires weighted_profile_image")
+        if args.segmentation_cpg_masks_list and args.shared_cpg_masks_list:
+            raise ValueError("provide segmentation_cpg_masks or shared_cpg_masks")
+        common_masks = args.segmentation_cpg_masks_list or args.shared_cpg_masks_list
+        if common_masks and not args.use_weighted_profile:
+            kind = "segmentation_cpg_masks" if args.segmentation_cpg_masks_list else "shared_cpg_masks"
+            raise ValueError(f"{kind} requires weighted_profile_image")
         if args.filter_variable_regions:
             if not 0 <= args.min_variability_donor_call_percent <= 100:
                 raise ValueError("min_variability_donor_call_percent must be between 0 and 100")
             if not args.use_weighted_profile:
                 raise ValueError("filter_variable_regions requires weighted_profile_image")
-            if not (args.cpg_masks_list or args.shared_cpg_masks_list):
-                raise ValueError("filter_variable_regions requires cohort_cpg_masks or shared_cpg_masks")
+            if not (args.cpg_masks_list or common_masks):
+                raise ValueError("filter_variable_regions requires cohort_cpg_masks, shared_cpg_masks, or segmentation_cpg_masks")
         # Cromwell writes a newline for write_lines([]). Use the typed count
         # to distinguish omitted chromosome selection from an explicit blank.
         chromosomes = read_list(args.chromosomes_list) if args.chromosome_count else []
@@ -573,9 +592,12 @@ def main():
         n_samples = split_sample_batches(manifest, args.samples_per_batch)
         selected_chromosomes = split_regions(bedgraph, chromosomes, args.unversioned_bedgraph_score_units)
         for files, kind, prefix, checks in (
-            (args.cpg_masks_list, "cohort_cpg_masks", "mask", None),
+            (None if common_masks else args.cpg_masks_list, "cohort_cpg_masks", "mask", None),
             (args.shared_cpg_masks_list, "shared_cpg_masks", "shared-mask", {
                 "shared_min_depth": args.min_combined_depth, "shared_donor_count": n_samples,
+            }),
+            (args.segmentation_cpg_masks_list, "segmentation_cpg_masks", "shared-mask", {
+                "min_sample_percent": 90, "donor_count": n_samples,
             }),
         ):
             if not files:
@@ -584,7 +606,7 @@ def main():
             if len(set(paths)) != len(paths):
                 raise ValueError(f"{kind} contains duplicate files")
             prepare_masks(paths, selected_chromosomes, kind, prefix, checks)
-        if args.shared_cpg_masks_list:
+        if common_masks:
             write_shared_counts(selected_chromosomes)
         Path("chromosomes.list").write_text("\n".join(selected_chromosomes) + "\n", encoding="utf-8")
         Path("donor-count.txt").write_text(f"{n_samples}\n", encoding="utf-8")
@@ -1014,16 +1036,15 @@ def weighted_measurements(kernel_args, source_regions, pileup, output, identifie
 
 
 def profile_sample(sample, native_regions, source_regions, region_ids, chrom, work, billing,
-                   token_cache, allow_fallback, kernel_args, keep_positions, shared_positions, fields):
+                   token_cache, allow_fallback, kernel_args, keep_positions, fields):
     identifier, source_prefix = sample
     with TemporaryDirectory(prefix="sample-", dir=work) as directory:
         directory = Path(directory)
         pileup = directory / "pileup"
         for kind in ("combined", "hap1", "hap2"):
             track = Path(f"{pileup}.{kind}.bed.gz")
-            positions = shared_positions if kind == "combined" and shared_positions is not None else keep_positions
             stage_track(f"{source_prefix}.{kind}.bed.gz", chrom, track, billing, token_cache,
-                        allow_fallback, positions, build_index=kernel_args is None)
+                        allow_fallback, keep_positions, build_index=kernel_args is None)
         if kernel_args is None:
             with gzip.open(f"{pileup}.combined.bed.gz", "rb") as handle:
                 if not any(line.strip() and not line.startswith(b"#") for line in handle):
@@ -1112,15 +1133,14 @@ def main():
 
     samples = read_samples(localized_input_path(args.samples_list))
     regions_path = localized_input_path(args.regions_list)
-    mask = localized_input_path(args.mask_list) if args.mask_list else None
-    shared_mask = localized_input_path(args.shared_mask_list) if use_shared else None
+    mask_list = args.shared_mask_list if use_shared else args.mask_list
+    mask = localized_input_path(mask_list) if mask_list else None
     billing = file_list_value(args.billing_project_list, allow_empty=True)
     with TemporaryDirectory(prefix="profile-batch-", dir=".") as directory:
         work = Path(directory).resolve()
         native_regions = work / "regions.tsv"
         chrom, region_order = read_regions(regions_path, native_regions)
         keep_positions = read_mask(mask, chrom) if mask is not None else None
-        shared_positions = read_mask(shared_mask, chrom) if use_shared else None
         region_ids = set(region_order)
         token_cache = GcsToken()
         workers = min(len(samples), args.threads)
@@ -1129,12 +1149,11 @@ def main():
             method = "equal CpG weights for combined methylation and matched CpGs for ASM"
         log(f"Profiling {len(samples)} samples at {len(region_order)} fitted intervals on {chrom} "
             f"with {workers} workers using {method}")
-        if keep_positions is not None:
-            tracks = "the haplotype tracks" if use_shared else "the combined and haplotype tracks"
-            log(f"Keeping {len(keep_positions):,} cohort CpG sites on {chrom} in {tracks}")
         if use_shared:
-            log(f"Using {len(shared_positions):,} shared CpG sites on {chrom} for combined methylation "
-                f"with a per-donor coverage cutoff of {args.min_shared_cpg_coverage_percent}%")
+            log(f"Keeping {len(keep_positions):,} shared CpG sites on {chrom} on the combined and haplotype tracks. "
+                f"Combined methylation requires coverage of {args.min_shared_cpg_coverage_percent}% of these sites per donor and region.")
+        elif keep_positions is not None:
+            log(f"Keeping {len(keep_positions):,} cohort CpG sites on {chrom} on the combined and haplotype tracks")
         if args.use_weighted_profile:
             log(f"Using {kernel_version} with raw methylation estimates. "
                 f"Depth cutoffs: combined={args.min_combined_depth}, each haplotype="
@@ -1143,7 +1162,7 @@ def main():
         def quantify(sample):
             return profile_sample(sample, native_regions, regions_path, region_ids, chrom, work,
                                   billing, token_cache, args.allow_full_file_fallback, kernel_args,
-                                  keep_positions, shared_positions, fields)
+                                  keep_positions, fields)
 
         unsorted = work / "profile.unsorted.tsv"
         with unsorted.open("w", newline="") as handle, ThreadPoolExecutor(max_workers=workers) as pool:

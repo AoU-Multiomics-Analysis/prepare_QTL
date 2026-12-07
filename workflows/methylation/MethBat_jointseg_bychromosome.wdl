@@ -41,24 +41,11 @@ workflow MethBat_jointseg {
         Int min_cpgs = 20
         # Optional median over all sample depths at a CpG. Missing BED rows count as zero.
         Int? min_cohort_median_depth
-        Boolean emit_shared_cpg_mask = false
-        Boolean emit_segmentation_presence_mask = emit_shared_cpg_mask
-        Int shared_cpg_min_depth = 4
-        Int shared_cpg_min_donor_percent = 95
         Float target_confidence = 0.99
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
-        Boolean profile_samples = false
-        Int profile_parallelism = 4
 
         RuntimeAttr? runtime_attr_override
-    }
-
-    parameter_meta {
-        emit_shared_cpg_mask: "Write the shared CpG BED for the separate profile workflow. Requires a Prepare QTL MethBat image with shared mask support. When a median-depth cutoff is set, the shared mask also meets that cutoff."
-        emit_segmentation_presence_mask: "Write a BED of combined CpGs that pass the MethBat v0.17 sample presence filter. Defaults to the value of emit_shared_cpg_mask. Requires an updated Prepare QTL MethBat image."
-        shared_cpg_min_depth: "Minimum reads at a CpG for a donor to count toward the shared mask. Use the same depth for the profile workflow."
-        shared_cpg_min_donor_percent: "Minimum percentage of all donors that must meet the read cutoff at a CpG to include it in the shared mask."
     }
 
     # CpG dinucleotides per primary contig in GCA_000001405.15_GRCh38_no_alt_analysis_set.
@@ -110,15 +97,9 @@ workflow MethBat_jointseg {
             gcs_billing_project = gcs_billing_project,
             min_cpgs = min_cpgs,
             min_cohort_median_depth = min_cohort_median_depth,
-            emit_shared_cpg_mask = emit_shared_cpg_mask,
-            emit_segmentation_presence_mask = emit_segmentation_presence_mask,
-            shared_cpg_min_depth = shared_cpg_min_depth,
-            shared_cpg_min_donor_percent = shared_cpg_min_donor_percent,
             target_confidence = target_confidence,
             condense_bed_labels = condense_bed_labels,
             enable_nodata_segments = enable_nodata_segments,
-            profile_samples = profile_samples,
-            profile_parallelism = profile_parallelism,
             runtime_attr_override = runtime_attr_override
     }
 
@@ -127,13 +108,7 @@ workflow MethBat_jointseg {
         File combined_methyl_bedgraph = MethBat_joint_segmentation.combined_methyl_bedgraph
         File asm_bedgraph = MethBat_joint_segmentation.asm_bedgraph
         File jointseg_log = MethBat_joint_segmentation.jointseg_log
-        File? cohort_cpg_mask = MethBat_joint_segmentation.cohort_cpg_mask
-        File? shared_cpg_mask = MethBat_joint_segmentation.shared_cpg_mask
-        File? segmentation_presence_cpg_mask = MethBat_joint_segmentation.segmentation_presence_cpg_mask
-        File? profile_bed = MethBat_joint_segmentation.profile_bed
-        File? asm_profile_bed = MethBat_joint_segmentation.asm_profile_bed
-        File? profile_table = MethBat_joint_segmentation.profile_table
-        File? region_summary = MethBat_joint_segmentation.region_summary
+        File segmentation_cpg_mask = MethBat_joint_segmentation.segmentation_cpg_mask
     }
 }
 
@@ -157,15 +132,9 @@ task MethBat_joint_segmentation {
         String? gcs_billing_project
         Int min_cpgs = 20
         Int? min_cohort_median_depth
-        Boolean emit_shared_cpg_mask = false
-        Boolean emit_segmentation_presence_mask = emit_shared_cpg_mask
-        Int shared_cpg_min_depth = 4
-        Int shared_cpg_min_donor_percent = 95
         Float target_confidence = 0.99
         Boolean condense_bed_labels
         Boolean enable_nodata_segments
-        Boolean profile_samples = false
-        Int profile_parallelism = 4
         RuntimeAttr? runtime_attr_override
     }
 
@@ -232,10 +201,6 @@ except (AttributeError, OSError):
             exit 1
         fi
         median_depth="~{default="0" min_cohort_median_depth}"
-        emit_shared_mask="~{emit_shared_cpg_mask}"
-        emit_presence_mask="~{emit_segmentation_presence_mask}"
-        shared_depth="~{shared_cpg_min_depth}"
-        shared_donor_percent="~{shared_cpg_min_donor_percent}"
         if (( median_depth < 0 )); then
             log "ERROR min_cohort_median_depth must be positive when enabled"
             exit 1
@@ -250,42 +215,11 @@ except (AttributeError, OSError):
         fi
         log "using ${methbat_bin}: ${methbat_version}"
 
-        if (( median_depth > 0 )) || [[ "${emit_shared_mask}" == true || "${emit_presence_mask}" == true ]]; then
-            if ! command -v methbat_cpg_mask >/dev/null; then
-                log "ERROR set runtime_attr_override.docker to a Prepare QTL MethBat image with the CpG mask selector"
-                exit 1
-            fi
+        selector_version="$(methbat_cpg_mask --version 2>/dev/null)" || selector_version=
+        if [[ ! "${selector_version}" =~ ^methbat_cpg_mask\ ([0-9]+)$ ]] || (( BASH_REMATCH[1] < 3 )); then
+            log "ERROR set runtime_attr_override.docker to a Prepare QTL MethBat image with CpG mask selector version 3 or later"
+            exit 1
         fi
-        minimum_selector_version=0
-        if [[ "${emit_shared_mask}" == true ]]; then
-            if (( shared_depth < 1 || shared_depth > 4294967295 || shared_donor_percent < 1 || shared_donor_percent > 100 )); then
-                log "ERROR shared_cpg_min_depth must be a positive read count and shared_cpg_min_donor_percent must be from 1 to 100"
-                exit 1
-            fi
-            minimum_selector_version=2
-        fi
-        if [[ "${emit_presence_mask}" == true ]]; then
-            minimum_selector_version=3
-        fi
-        if (( minimum_selector_version > 0 )); then
-            selector_version="$(methbat_cpg_mask --version 2>/dev/null)" || selector_version=
-            if [[ ! "${selector_version}" =~ ^methbat_cpg_mask\ ([0-9]+)$ ]] || (( BASH_REMATCH[1] < minimum_selector_version )); then
-                log "ERROR set runtime_attr_override.docker to a Prepare QTL MethBat image with CpG mask selector version ${minimum_selector_version} or later"
-                exit 1
-            fi
-        fi
-        export PROFILE_SAMPLES="~{profile_samples}"
-        if [[ "${PROFILE_SAMPLES}" == true ]]; then
-            if (( ~{profile_parallelism} < 1 )); then
-                log "ERROR profile_parallelism must be positive"
-                exit 1
-            fi
-            if ! command -v bgzip >/dev/null || ! command -v tabix >/dev/null; then
-                log "ERROR profiling requires bgzip and tabix in the task image"
-                exit 1
-            fi
-        fi
-
         # Validate the TSV before staging. AWK preserves empty tab-separated fields.
         if [[ "${manifest_path}" == gs://* || ! -r "${manifest_path}" ]]; then
             log "ERROR localization failed for manifest: ${manifest_path}"
@@ -436,14 +370,6 @@ set -euo pipefail
 identifier="$1"; src="$2"; out="$3"
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-compress_slice() {
-    if [[ "${PROFILE_SAMPLES}" == true ]]; then
-        bgzip -l 1 -c
-    else
-        gzip -1 -c
-    fi
-}
-
 if [[ "${src}" != gs://* && "${src}" != /* ]]; then
     src="${PWD}/${src}"
 fi
@@ -502,7 +428,7 @@ if [[ "${USE_TABIX}" == "1" ]]; then
             # An empty GCS_OAUTH_TOKEN would send a blank Authorization header.
             if [[ -n "${tok}" ]]; then export GCS_OAUTH_TOKEN="${tok}"; else unset GCS_OAUTH_TOKEN; fi
         fi
-        if ( cd "${work}" && tabix -h "${src}" "${CHROMO}" ) | compress_slice > "${tmp}" && check_index_slice; then
+        if ( cd "${work}" && tabix -h "${src}" "${CHROMO}" ) | gzip -1 -c > "${tmp}" && check_index_slice; then
             method=tabix
             break
         fi
@@ -536,7 +462,7 @@ if [[ "${method}" == none ]]; then
            NF && alternate == "" && contig_key($1) == key { alternate = $1 }
            END { if (!found && alternate != "") print alternate > report }
        ' \
-       | compress_slice > "${tmp}"
+       | gzip -1 -c > "${tmp}"
     if [[ -s "${work}/alternate" ]]; then
         IFS= read -r alternate < "${work}/alternate"
         fail_contig_mismatch "${alternate}"
@@ -545,10 +471,6 @@ if [[ "${method}" == none ]]; then
 fi
 
 mkdir -p "${out%/*}"
-if [[ "${PROFILE_SAMPLES}" == true ]]; then
-    tabix -p bed "${tmp}"
-    mv -f "${tmp}.tbi" "${out}.tbi"
-fi
 mv -f "${tmp}" "${out}"
 if [[ "${method}" == stream ]]; then
     printf 'stream\n' >> "${FETCH_TMP}/methods.txt"
@@ -592,7 +514,7 @@ FETCH
 
             local identifier src out retry_jobs="${FETCH_TMP}/retry_jobs.tsv"
             while IFS=$'\t' read -r identifier src out; do
-                if [[ ! -s "${out}" || ( "${PROFILE_SAMPLES}" == true && ! -s "${out}.tbi" ) ]]; then
+                if [[ ! -s "${out}" ]]; then
                     printf '%s\t%s\t%s\n' "${identifier}" "${src}" "${out}" || return 1
                 fi
             done < fetch_jobs.tsv > "${retry_jobs}" || return 1
@@ -602,7 +524,7 @@ FETCH
             fetch_pass "${retry_jobs}" 2
         }
 
-        # Each worker reports success after installing its BED and any required index.
+        # Each worker reports success after installing its BED.
         if ! stage_with_retry \
                 | TZ=UTC LC_ALL=C awk -F '\t' -v total_beds="${n_files}" '
                     BEGIN { total_samples = total_beds / 3 }
@@ -645,37 +567,23 @@ if not any(has_data(path) for path in Path("input_cpg").glob("*/pileup.combined.
     sys.exit(f"ERROR no staged combined CpG rows for {sys.argv[1]}. The contig may be absent. Check its spelling in the input BEDs.")
 CHECK_STAGED_CPGS
 
+        mask_start=${SECONDS}
+        tally_workers=$((download_workers < 8 ? download_workers : 8))
+        LC_ALL=C awk -F '\t' '$3 ~ /\.combined\.bed\.gz$/ { print $3 }' fetch_jobs.tsv > combined_slices.list
+        mask_args=(--segmentation-presence-output segmentation_cpg_mask.bed)
+        log "recording combined CpGs in ${chromo} with positive read depth in at least 90% of donors"
+        if (( median_depth > 0 )); then
+            log "screening CpGs in ${chromo}: cohort median depth >= ${median_depth}, missing depths counted as zero"
+            mask_args+=(--min-median-depth "${median_depth}" --output cohort_cpg_mask.bed --bitmap-output cohort_cpg_mask.bin)
+        fi
+        methbat_cpg_mask select --chromosome "${chromo}" --combined-list combined_slices.list \
+            --threads "${tally_workers}" "${mask_args[@]}"
+        gzip -c segmentation_cpg_mask.bed > "output/${run_prefix}.segmentation_cpg_mask.bed.gz"
+        log "segmentation_cpg_mask_selection_seconds=$((SECONDS - mask_start))"
+
         skip_segmentation=false
-        if (( median_depth > 0 )) || [[ "${emit_shared_mask}" == true || "${emit_presence_mask}" == true ]]; then
-            mask_start=${SECONDS}
-            tally_workers=$((download_workers < 8 ? download_workers : 8))
-            LC_ALL=C awk -F '\t' '$3 ~ /\.combined\.bed\.gz$/ { print $3 }' fetch_jobs.tsv > combined_slices.list
-            mask_args=()
-            if (( median_depth > 0 )); then
-                log "screening CpGs in ${chromo}: cohort median depth >= ${median_depth}, missing depths counted as zero"
-                mask_args+=(--min-median-depth "${median_depth}" --output cohort_cpg_mask.bed --bitmap-output cohort_cpg_mask.bin)
-            fi
-            if [[ "${emit_shared_mask}" == true ]]; then
-                log "selecting shared CpGs in ${chromo}: depth >= ${shared_depth} reads in at least ${shared_donor_percent}% of donors"
-                mask_args+=(--shared-output shared_cpg_mask.bed --shared-min-depth "${shared_depth}" --shared-min-donor-percent "${shared_donor_percent}")
-            fi
-            if [[ "${emit_presence_mask}" == true ]]; then
-                log "recording CpGs in ${chromo} that pass the MethBat joint-segment sample fraction cutoff of 0.9"
-                mask_args+=(--segmentation-presence-output segmentation_presence_cpg_mask.bed)
-            fi
-            methbat_cpg_mask select --chromosome "${chromo}" --combined-list combined_slices.list \
-                --threads "${tally_workers}" "${mask_args[@]}"
-            log "cohort_cpg_mask_selection_seconds=$((SECONDS - mask_start))"
-        fi
-        if [[ "${emit_shared_mask}" == true ]]; then
-            gzip -c shared_cpg_mask.bed > "output/${run_prefix}.shared_cpg_mask.bed.gz"
-        fi
-        if [[ "${emit_presence_mask}" == true ]]; then
-            gzip -c segmentation_presence_cpg_mask.bed > "output/${run_prefix}.segmentation_presence_cpg_mask.bed.gz"
-        fi
         if (( median_depth > 0 )); then
             retained_cpgs=$(awk '!/^#/ && NF { ++n } END { print n + 0 }' cohort_cpg_mask.bed)
-            gzip -c cohort_cpg_mask.bed > "output/${run_prefix}.cohort_cpg_mask.bed.gz"
             if (( retained_cpgs == 0 )); then
                 log "no CpGs passed the cohort median depth cutoff on ${chromo}; writing empty segmentation outputs"
                 skip_segmentation=true
@@ -689,16 +597,9 @@ CHECK_STAGED_CPGS
 set -euo pipefail
 bed="$1"
 temp=$(mktemp "${bed}.filtered.XXXXXX")
-trap 'rm -f "$temp" "$temp.tbi"' EXIT
-if [[ "${PROFILE_SAMPLES}" == true ]]; then
-    methbat_cpg_mask filter --chromosome "${CHROMO}" --bitmap-mask cohort_cpg_mask.bin --bed "${bed}" \
-        | bgzip -l 1 -c > "${temp}"
-    tabix -p bed "${temp}"
-    mv -f "${temp}.tbi" "${bed}.tbi"
-else
-    methbat_cpg_mask filter --chromosome "${CHROMO}" --bitmap-mask cohort_cpg_mask.bin --bed "${bed}" \
-        | gzip -1 -c > "${temp}"
-fi
+trap 'rm -f "$temp"' EXIT
+methbat_cpg_mask filter --chromosome "${CHROMO}" --bitmap-mask cohort_cpg_mask.bin --bed "${bed}" \
+    | gzip -1 -c > "${temp}"
 mv -f "${temp}" "${bed}"
 FILTER
                 if ! cut -f3 fetch_jobs.tsv | tr '\n' '\000' \
@@ -728,6 +629,7 @@ FILTER
                 -t ~{threads} \
                 --min-cpgs "~{min_cpgs}" \
                 --target-confidence "~{target_confidence}" \
+                --min-sample-frac 0.9 \
                 --input-collection "${cohort_tsv}" \
                 --output-prefix "output/${run_prefix}" \
                 ${extra_args[@]+"${extra_args[@]}"} <<'PYTHON'
@@ -765,253 +667,6 @@ PYTHON
 
             log "methbat joint-segment finished"
         fi
-        if [[ "${PROFILE_SAMPLES}" == true ]]; then
-            log "starting methbat profile"
-            python3 - "${cohort_tsv}" "output/${run_prefix}" "${chromo}" \
-                "~{profile_parallelism}" "~{threads}" "${methbat_bin}" <<'PYTHON_PROFILE'
-import csv
-from datetime import datetime, timezone
-import gzip
-from itertools import groupby
-from math import isfinite, nan
-from operator import itemgetter
-from pathlib import Path
-from statistics import fmean, stdev
-import os
-import re
-import subprocess
-import sys
-from concurrent.futures import ThreadPoolExecutor
-from tempfile import TemporaryDirectory
-
-
-NO_DATA = ("NoData", None, None, None, None, None, 0, 0, 0, None)
-PROFILE_ROUTINE_LOG = re.compile(r'^\[\S+\s+(?:INFO|DEBUG|TRACE)\s+methbat(?:::.*?)?\]')
-
-
-def write_regions(bed, output, chromosome):
-    regions = {}
-    with open(bed) as handle:
-        for line in handle:
-            if line.startswith("#") or not line.strip():
-                continue
-            chrom, start, end, label = line.rstrip("\r\n").split("\t")[:4]
-            start, end = int(start), int(end)
-            if chrom != chromosome or start < 0 or end <= start:
-                raise ValueError(f"Unexpected region in {bed}: {chrom}:{start}-{end}")
-            regions.setdefault((start, end), set()).add(label)
-    records = []
-    with open(output, "w", newline="") as handle:
-        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        writer.writerow(("chrom", "start", "end", "cpg_label"))
-        for (start, end), labels in sorted(regions.items()):
-            region_id = f"{chromosome}:{start}-{end}"
-            writer.writerow((chromosome, start, end, region_id))
-            records.append((region_id, chromosome, start, end, ";".join(sorted(labels))))
-    return records
-
-
-def number(row, key):
-    value = row[key].strip()
-    if value.upper() in ("", "NA", "NAN"):
-        return None
-    parsed = float(value)
-    if not isfinite(parsed):
-        raise ValueError(f"Nonfinite value in profile field {key}: {value}")
-    return parsed
-
-
-def has_coverage(prefix):
-    with gzip.open(prefix + ".combined.bed.gz", "rb") as handle:
-        return any(line.strip() and not line.startswith(b"#") for line in handle)
-
-
-def profile_sample(sample, regions_path, region_ids, scratch, methbat_bin):
-    identifier, prefix = sample["identifier"], sample["filename"]
-    if not region_ids or not has_coverage(prefix):
-        return {}
-    with TemporaryDirectory(dir=scratch) as work:
-        output = Path(work) / "profile.tsv"
-        try:
-            profile = subprocess.run(
-                [methbat_bin, "profile", "--input-prefix", prefix, "--input-regions",
-                 str(regions_path), "--output-region-profile", str(output)],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                text=True, errors="replace",
-            )
-        except subprocess.CalledProcessError as error:
-            if error.stderr:
-                print(error.stderr, end="", file=sys.stderr, flush=True)
-            raise RuntimeError(f"MethBat profile failed for sample {identifier}: exit {error.returncode}") from error
-        for line in profile.stderr.splitlines(keepends=True):
-            if not PROFILE_ROUTINE_LOG.match(line):
-                print(line, end="", file=sys.stderr, flush=True)
-        result = {}
-        with output.open(newline="") as handle:
-            rows = csv.DictReader((line for line in handle if not line.startswith("#")), delimiter="\t")
-            required = {
-                "chrom", "start", "end", "summary_label", "mean_combined_methyl", "mean_hap1_methyl",
-                "mean_hap2_methyl", "mean_meth_delta", "median_total_coverage",
-                "num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs",
-                "asm_fishers_pvalue",
-            }
-            if not required.issubset(rows.fieldnames or ()):
-                raise ValueError(f"Missing columns in the MethBat profile for sample {identifier}")
-            for row in rows:
-                region_id = f"{row['chrom']}:{int(row['start'])}-{int(row['end'])}"
-                if region_id not in region_ids or region_id in result:
-                    raise ValueError(f"Unexpected or repeated region {region_id} for sample {identifier}")
-                label = row["summary_label"]
-                if label == "NoData":
-                    result[region_id] = NO_DATA
-                    continue
-                combined, hap1, hap2, delta, coverage = (
-                    number(row, key) for key in (
-                        "mean_combined_methyl", "mean_hap1_methyl", "mean_hap2_methyl",
-                        "mean_meth_delta", "median_total_coverage",
-                    )
-                )
-                counts = tuple(int(row[key]) for key in ("num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs"))
-                if any(value is not None and not 0 <= value <= 1 for value in (combined, hap1, hap2)):
-                    raise ValueError(f"Expected MethBat v0.17 methylation fractions for {identifier}, {region_id}")
-                if delta is not None and not -1 <= delta <= 1:
-                    raise ValueError(f"Invalid haplotype delta for {identifier}, {region_id}")
-                if any(count < 0 for count in counts) or (coverage is not None and coverage < 0):
-                    raise ValueError(f"Invalid CpG count or coverage for {identifier}, {region_id}")
-                if not any(counts):
-                    result[region_id] = NO_DATA
-                    continue
-                paired = counts[0] > 0 and hap1 is not None and hap2 is not None
-                pvalue = number(row, "asm_fishers_pvalue") if paired else None
-                if pvalue is not None and not 0 <= pvalue <= 1:
-                    raise ValueError(f"Invalid ASM p-value for {identifier}, {region_id}")
-                if not paired:
-                    delta = None
-                result[region_id] = (label, combined, hap1, hap2, delta, coverage, *counts, pvalue)
-        return result
-
-
-def quantile(values, fraction):
-    if not values:
-        return None
-    position = fraction * (len(values) - 1)
-    lower = int(position)
-    upper = min(lower + 1, len(values) - 1)
-    return values[lower] + (position - lower) * (values[upper] - values[lower])
-
-
-def field(value):
-    return "NA" if value is None else value
-
-
-def summarize(group):
-    methyl, coverage, cpgs, delta, no_data = zip(*group)
-    valid_methyl = sorted(value for value in methyl if value is not None)
-    valid_coverage = sorted(value for value in coverage if value is not None)
-    valid_cpgs = sorted(count for count in cpgs if count > 0)
-    valid_deltas = [abs(value) for value in delta if value is not None]
-    mean = fmean(valid_methyl) if valid_methyl else None
-    sd = stdev(valid_methyl) if len(valid_methyl) > 1 else None
-    cv = sd / mean if sd is not None and mean else None
-    n_na = len(group) - len(valid_methyl)
-    iqr = quantile(valid_methyl, .75) - quantile(valid_methyl, .25) if valid_methyl else None
-    return (
-        len(group), len(valid_methyl), sum(no_data), n_na, n_na / len(group),
-        len(valid_coverage), fmean(valid_coverage) if valid_coverage else None,
-        quantile(valid_coverage, .50), quantile(valid_coverage, .10), quantile(valid_cpgs, .50),
-        mean, quantile(valid_methyl, .50), sd, iqr, cv,
-        len(valid_deltas), fmean(valid_deltas) if valid_deltas else None,
-    )
-
-
-def gzip_writer(path):
-    handle = gzip.open(path, "wt", encoding="utf-8", newline="", compresslevel=1)
-    return handle, csv.writer(handle, delimiter="\t", lineterminator="\n")
-
-
-def main():
-    cohort, prefix, chromosome, parallelism, threads, methbat_bin = sys.argv[1:]
-    with open(cohort, newline="") as handle:
-        samples = list(csv.DictReader(handle, delimiter="\t", quoting=csv.QUOTE_NONE))
-    workers = min(int(parallelism), int(threads), len(samples))
-    with TemporaryDirectory(prefix="profile-work-", dir=".") as directory:
-        scratch = Path(directory)
-        regions_path = scratch / "regions.tsv"
-        regions = write_regions(prefix + ".meth_regions.bed", regions_path, chromosome)
-        region_ids = {region[0] for region in regions}
-        stats_input = scratch / "values.unsorted.tsv"
-        stats_sorted = scratch / "values.sorted.tsv"
-        long_handle, long_writer = gzip_writer(prefix + ".sample_profiles.tsv.gz")
-        with long_handle, stats_input.open("w", newline="") as stats, ThreadPoolExecutor(workers) as pool:
-            stats_writer = csv.writer(stats, delimiter="\t", lineterminator="\n")
-            long_writer.writerow((
-                "sample_id", "region_id", "summary_label", "mean_combined_methyl", "mean_hap1_methyl",
-                "mean_hap2_methyl", "mean_meth_delta", "median_total_coverage",
-                "num_phased_cpgs", "num_partial_cpgs", "num_unphased_cpgs",
-                "asm_fishers_pvalue",
-            ))
-            for start in range(0, len(samples), workers):
-                batch = samples[start:start + workers]
-                jobs = pool.map(lambda sample: profile_sample(sample, regions_path, region_ids, scratch, methbat_bin),
-                                batch)
-                for sample_index, (sample, measurements) in enumerate(zip(batch, jobs), start):
-                    for region_index, (region_id, _, _, _, _) in enumerate(regions):
-                        metrics = measurements.get(region_id, NO_DATA)
-                        label, combined, _, _, delta, coverage, phased, partial, unphased, _ = metrics
-                        long_writer.writerow((sample["identifier"], region_id, *map(field, metrics)))
-                        stats_writer.writerow((region_index, sample_index, combined, coverage,
-                                               phased + partial + unphased, delta, int(label == "NoData")))
-                    processed = sample_index + 1
-                    if processed % 250 == 0 or processed == len(samples):
-                        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                        print(f"[{timestamp}] methbat profile samples_processed={processed}/{len(samples)}", flush=True)
-        subprocess.run(
-            ["sort", "-t", "\t", "-k1,1n", "-k2,2n", "-S", "64M", "-T", str(scratch),
-             "-o", str(stats_sorted), str(stats_input)], check=True, env=dict(os.environ, LC_ALL="C"),
-        )
-        stats_input.unlink()
-        bed_handle, bed_writer = gzip_writer(prefix + ".profile.bed.gz")
-        asm_handle, asm_writer = gzip_writer(prefix + ".asm_profile.bed.gz")
-        summary_handle, summary_writer = gzip_writer(prefix + ".region_summary.tsv.gz")
-        with bed_handle, asm_handle, summary_handle, stats_sorted.open(newline="") as stats:
-            bed_header = ("#chr", "start", "end", "phenotype_id", *(sample["identifier"] for sample in samples))
-            bed_writer.writerow(bed_header)
-            asm_writer.writerow(bed_header)
-            summary_writer.writerow((
-                "region_id", "chrom", "start", "end", "length_bp", "cohort_labels", "n_samples_expected",
-                "n_combined_observed", "n_no_data", "n_combined_na", "fraction_combined_na", "n_with_coverage",
-                "mean_sample_median_coverage", "median_sample_median_coverage", "p10_sample_median_coverage",
-                "median_observed_cpgs", "mean_combined_methyl", "median_combined_methyl", "sd_combined_methyl",
-                "iqr_combined_methyl", "cv_combined_methyl", "n_haplotype_delta", "mean_abs_haplotype_delta",
-            ))
-            groups = groupby(csv.reader(stats, delimiter="\t"), key=itemgetter(0))
-            for region_index, (region_id, chrom, start, end, labels) in enumerate(regions):
-                observed_index, rows = next(groups)
-                if int(observed_index) != region_index:
-                    raise ValueError(f"Missing profile data for region {region_id}")
-                group = []
-                for sample_index, row in enumerate(rows):
-                    _, index, methyl, coverage, cpgs, delta, no_data = row
-                    if int(index) != sample_index:
-                        raise ValueError(f"Missing or repeated sample for region {region_id}")
-                    group.append((float(methyl) if methyl else None, float(coverage) if coverage else None,
-                                  int(cpgs), float(delta) if delta else None, int(no_data)))
-                if len(group) != len(samples):
-                    raise ValueError(f"Incomplete sample group for region {region_id}")
-                region = (chrom, start, end, region_id)
-                bed_writer.writerow((*region, *(field(row[0]) for row in group)))
-                asm_writer.writerow((*region, *(abs(row[3]) if row[3] is not None else "NA" for row in group)))
-                summary_writer.writerow((region_id, chrom, start, end, end - start, labels, *map(field, summarize(group))))
-            if next(groups, None) is not None:
-                raise ValueError("Unexpected remaining profile groups")
-    print(f"profiled {len(samples)} samples across {len(regions)} regions", flush=True)
-
-
-if __name__ == "__main__":
-    main()
-PYTHON_PROFILE
-            log "methbat profiling finished"
-        fi
         log "output_disk_kib=$(du -sk output | cut -f 1)"
         ) 2>&1 | tee "${log_file}"
     >>>
@@ -1021,13 +676,7 @@ PYTHON_PROFILE
         File combined_methyl_bedgraph = "output/~{prefix}.combined_methyl.bedgraph"
         File asm_bedgraph = "output/~{prefix}.asm.bedgraph"
         File jointseg_log = "output/~{prefix}.jointseg.log"
-        File? cohort_cpg_mask = "output/~{prefix}.cohort_cpg_mask.bed.gz"
-        File? shared_cpg_mask = "output/~{prefix}.shared_cpg_mask.bed.gz"
-        File? segmentation_presence_cpg_mask = "output/~{prefix}.segmentation_presence_cpg_mask.bed.gz"
-        File? profile_bed = "output/~{prefix}.profile.bed.gz"
-        File? asm_profile_bed = "output/~{prefix}.asm_profile.bed.gz"
-        File? profile_table = "output/~{prefix}.sample_profiles.tsv.gz"
-        File? region_summary = "output/~{prefix}.region_summary.tsv.gz"
+        File segmentation_cpg_mask = "output/~{prefix}.segmentation_cpg_mask.bed.gz"
     }
 
     #########################
@@ -1039,7 +688,7 @@ PYTHON_PROFILE
         boot_disk_gb:       10,
         preemptible_tries:  preemptible_tries,
         max_retries:        0,
-        docker:             "us.gcr.io/broad-dsp-lrma/hangsuunc/methylationanalysis:v2"
+        docker:             "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b5fc28fb07b1c007505a30194f160f2bedfee4f63966b554de1e296a1844e51f"
     }
     RuntimeAttr runtime_attr = select_first([runtime_attr_override, default_attr])
     runtime {
