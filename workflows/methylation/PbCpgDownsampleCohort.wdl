@@ -6,7 +6,7 @@ import "PbCpgCoverageAnalysis.wdl" as analysis
 workflow PbCpgDownsampleCohort {
     input {
         File sample_manifest
-        String docker_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b96f4cc6d1113ba796f28ce0d543b14607a51b93cbd4bd6f130c8173831ee6be"
+        String docker_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:32ea198d1e76289906a0d7a592863393db77e2646e4c8e75d651d930d96cc350"
         File? numt_mask
         String contig = "chrM"
         Float fraction_max_methylation = 1.0
