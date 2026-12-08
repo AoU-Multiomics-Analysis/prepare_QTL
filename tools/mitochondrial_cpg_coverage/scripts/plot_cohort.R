@@ -91,22 +91,31 @@ make_circos <- function(sites, cohort_size, donor_means) {
     stop("Invalid full-depth CpG sites for circular plotting")
   }
 
-  max_score <- max(pretty(c(0, max(1, sites$mean_score_pct)), n = 3))
-  max_depth <- 20 * ceiling(max(sites$mean_observed_coverage) / 20)
+  # BED coordinates advance clockwise from the top of the plot.
+  angle_at <- function(position) pi / 2 - 2 * pi * position / contig_length
+  support_min <- numeric_setting("full_depth_donor_min_support_pct", 0, 100)
+  supported_sites <- numeric_setting("full_depth_donor_mean_eligible_sites", 0, nrow(sites))
+  shared_sites <- sites |>
+    filter(100 * donors >= support_min * cohort_size) |>
+    arrange(begin) |>
+    mutate(angle = angle_at((begin + end) / 2))
+  if (nrow(shared_sites) != supported_sites) {
+    stop("Shared CpG count does not match the recorded donor support cutoff")
+  }
+
+  max_score <- max(pretty(c(0, max(1, shared_sites$mean_score_pct)), n = 3))
+  max_depth <- 20 * ceiling(max(1, shared_sites$mean_observed_coverage) / 20)
   tracks <- tibble(
-    track = c("Score", "Donors", "Depth"),
-    inner_radius = c(0.76, 0.53, 0.27),
-    outer_radius = c(1, 0.69, 0.45),
-    band_color = c("#F6E4D9", "#E8EFF6", "#F0E9F4"),
-    trace_color = c(burnt, slate, "#705286"),
-    baseline_color = c("#C89373", "#9CB0C2", "#BAA4C9"),
+    track = c("Score", "Depth"),
+    inner_radius = c(0.74, 0.37),
+    outer_radius = c(1, 0.65),
+    band_color = c("#F6E4D9", "#F0E9F4"),
+    trace_color = c(burnt, "#705286"),
+    baseline_color = c("#C89373", "#BAA4C9"),
     label = c(paste0("Mean methylation score (0–", max_score, "%)"),
-              paste0("Scored donors (0–", cohort_size, ")"),
               paste0("Mean read depth (0–", max_depth, " reads)"))
   )
 
-  # BED coordinates advance clockwise from the top of the plot.
-  angle_at <- function(position) pi / 2 - 2 * pi * position / contig_length
   radius_at <- function(track, fraction) {
     index <- match(track, tracks$track)
     inner <- tracks$inner_radius[index]
@@ -140,19 +149,15 @@ make_circos <- function(sites, cohort_size, donor_means) {
     with_positions()
   start_mark <- transmute(tracks, x = 0, y = inner_radius, xend = 0, yend = outer_radius)
 
-  sites <- sites |>
-    arrange(begin) |>
-    mutate(angle = angle_at((begin + end) / 2),
-           score_radius = radius_at("Score", mean_score_pct / max_score),
+  scores <- shared_sites |>
+    mutate(score_radius = radius_at("Score", mean_score_pct / max_score),
            x = radius_at("Score", 0) * cos(angle), y = radius_at("Score", 0) * sin(angle),
            end_x = score_radius * cos(angle), end_y = score_radius * sin(angle),
            stem_color = if_else(excluded_boundary, "#697B89", burnt))
-  traces <- bind_rows(
-    transmute(sites, angle, track = "Donors", radius = radius_at("Donors", donors / cohort_size)),
-    transmute(sites, angle, track = "Depth", radius = radius_at("Depth", mean_observed_coverage / max_depth))
-  ) |>
-    left_join(select(tracks, track, trace_color), by = "track") |>
+  depth <- shared_sites |>
+    transmute(angle, radius = radius_at("Depth", mean_observed_coverage / max_depth)) |>
     with_positions()
+  depth_color <- tracks$trace_color[tracks$track == "Depth"]
 
   tick_positions <- pretty(c(0, contig_length), n = 8)
   tick_step <- diff(tick_positions)[[1]]
@@ -176,10 +181,11 @@ make_circos <- function(sites, cohort_size, donor_means) {
               linewidth = 0.37) +
     geom_segment(data = start_mark, aes(x, y, xend = xend, yend = yend),
                  color = "#9EA7AF", linewidth = 0.29, linetype = "dashed") +
-    geom_segment(data = sites, aes(x, y, xend = end_x, yend = end_y, color = stem_color),
+    geom_segment(data = scores, aes(x, y, xend = end_x, yend = end_y, color = stem_color),
                  alpha = 0.64, linewidth = 0.22) +
-    geom_point(data = sites, aes(end_x, end_y, color = stem_color), alpha = 0.66, size = 0.36) +
-    geom_path(data = traces, aes(x, y, group = track, color = trace_color), linewidth = 0.36) +
+    geom_point(data = scores, aes(end_x, end_y, color = stem_color), alpha = 0.66, size = 0.36) +
+    geom_path(data = depth, aes(x, y), color = depth_color, linewidth = 0.36) +
+    geom_point(data = depth, aes(x, y), color = depth_color, size = 0.28) +
     scale_color_identity() +
     geom_segment(data = ticks, aes(x, y, xend = end_x, yend = end_y), color = slate, linewidth = 0.3) +
     geom_text(data = ticks, aes(label_x, label_y, label = label, hjust = label_justify), size = 2.5, color = ink) +
@@ -189,9 +195,8 @@ make_circos <- function(sites, cohort_size, donor_means) {
                 expand = FALSE, clip = "off") +
     theme_void(base_family = "sans") +
     theme(plot.margin = margin(2, 7, 2, 7))
-  support_min <- numeric_setting("full_depth_donor_min_support_pct", 0, 100)
-  supported_sites <- numeric_setting("full_depth_donor_mean_eligible_sites", 0, nrow(sites))
   list(plot = plot, key = tracks,
+       support_label = paste0("Scored in at least ", support_min, "% of donors"),
        distribution = make_donor_error_histogram(donor_means, nrow(sites), supported_sites, support_min, cohort_size))
 }
 
@@ -230,7 +235,7 @@ make_donor_error_histogram <- function(rows, all_sites, supported_sites, support
     }
   }
 
-  site_labels <- c("All scored CpGs", paste0(support_min, "%+ support (", supported_sites, " eligible CpGs)"))
+  site_labels <- c("All scored CpGs", paste0(support_min, "%+ support"))
   ggplot(plot_rows, aes(plot_score_pct, color = site_set, linetype = site_set, linewidth = site_set)) +
     stat_bin(geom = "step", position = "identity", direction = "mid", binwidth = 0.1, boundary = 0, pad = TRUE,
              show.legend = TRUE) +
@@ -254,13 +259,15 @@ draw_circos <- function(circos) {
   pushViewport(viewport(layout.pos.row = 1))
   pushViewport(viewport(x = unit(1, "npc") - unit(2, "mm"), width = unit(52, "mm"),
                         just = c("right", "center")))
-  y <- c(0.79, 0.50, 0.21)
+  y <- c(0.82, 0.53)
   grid.rect(x = 0.071, y = y, width = 0.13, height = 0.18,
             gp = gpar(fill = circos$key$band_color, col = NA))
   grid.segments(x0 = 0.02, x1 = 0.122, y0 = y, y1 = y,
                 gp = gpar(col = circos$key$trace_color, lwd = 1.55))
   grid.text(circos$key$label, x = 0.17, y = y, just = "left",
             gp = gpar(col = ink, fontsize = 7.4))
+  grid.text(circos$support_label, x = 0.17, y = 0.20, just = "left",
+            gp = gpar(col = slate, fontsize = 7.0))
   popViewport(2)
   pushViewport(viewport(layout.pos.row = 2))
   print(circos$plot, vp = viewport())
