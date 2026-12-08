@@ -5,7 +5,7 @@ import "PbCpgDownsample.wdl" as single
 workflow PbCpgDownsampleCohort {
     input {
         File sample_manifest
-        String docker_image
+        String docker_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b96f4cc6d1113ba796f28ce0d543b14607a51b93cbd4bd6f130c8173831ee6be"
         File? numt_mask
         String contig = "chrM"
         Float fraction_max_methylation = 1.0
