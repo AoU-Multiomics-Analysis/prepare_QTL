@@ -77,7 +77,7 @@ files; the workflow does not infer them from the paths.
 | Input | Value |
 | --- | --- |
 | `bam`, `bai` | Source BAM and matching BAI, as GCS locations or local files |
-| `docker_image` | Immutable digest from the CpG downsampling image workflow. Use an image that supports the merged table. |
+| `docker_image` | Defaults to a published image pinned by digest that supports the merged table. Supply a different image digest to override the default. |
 | `bam_identity`, `bai_sha256` | Trusted source identity and BAI SHA-256 as described above |
 | `alignment_scope`, `sa_tags_preserved` | Must be `whole-genome` and `true` |
 | `sample_id` | Sample label in the merged table. Default `sample` for the single-sample workflow. |
@@ -140,7 +140,8 @@ Use the BEDs and the run manifest in the [separate coverage analysis](../../docs
 ### CpG calling for a cohort
 
 Use [PbCpgDownsampleCohort.wdl](PbCpgDownsampleCohort.wdl) to run the same
-workflow for each BAM/BAI pair in one manifest. The manifest must be a tab
+workflow for each BAM/BAI pair in one manifest. It uses the same default
+`docker_image` as the single-sample workflow. The manifest must be a tab
 separated file with this exact header and column order:
 
 ```text
