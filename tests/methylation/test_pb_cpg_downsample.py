@@ -3,6 +3,7 @@
 
 import csv
 import gzip
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -19,12 +20,20 @@ ROOT = Path(__file__).resolve().parents[2]
 IMAGE_CLI = "/opt/pb-cpg-downsample/pb_cpg_downsample.py"
 CLI = Path(os.environ.get("PB_CPG_SCRIPT", ROOT / "tools/pb_cpg_downsample/pb_cpg_downsample.py"))
 DESCRIPTOR = ROOT / "workflows/methylation/PbCpgDownsample.wdl"
-GCS_BAM = "gs://private-fixtures/subdir/reads.bam"
+COHORT_DESCRIPTOR = ROOT / "workflows/methylation/PbCpgDownsampleCohort.wdl"
+GCS_BAM = "gs://private-fixtures/subdir/reads%2Finput.bam"
 GCS_BAI = "gs://private-fixtures/indexes/reads.bam.bai"
+GCS_SAMPLE_MANIFEST = "gs://private-fixtures/sample_manifest.tsv"
+GCS_BAM_GENERATION = "1712345678901234"
+PINNED_GCS_BAM = f"gs://private-fixtures/subdir/reads%252Finput.bam?generation={GCS_BAM_GENERATION}"
 TRACK_SUFFIXES = (".combined.bed.gz", ".combined.bed.gz.tbi")
+EXCLUDED_PILEUP_FLAGS = "UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY"
+COHORT_FIELDS = [
+    "sample_id", "bam", "bai", "bam_identity", "bai_sha256", "alignment_scope", "sa_tags_preserved",
+]
 MANIFEST_FIELDS = [
-    "run_id", "target_depth", "seed", "sampling_fraction", "mean_aligned_depth",
-    "status", "combined_bed", "combined_index",
+    "run_id", "target_depth", "seed", "sampling_fraction", "median_cpg_coverage",
+    "status", "combined_bed", "combined_index", "himito_fraction_max_methylation",
 ]
 STUB_TOOLS = r"""
 import gzip
@@ -49,15 +58,27 @@ elif name == 'Himito':
     assert source.is_file() and Path(str(source) + '.bai').is_file(), args
     assert args[args.index('-c') + 1] == 'chrM', args
     assert source.read_text() == '32', args
-    retained.write_text('15' if os.environ.get('STUB_TRUNCATE_HIMITO_OUTPUT') else '16')
+    no_numts = os.environ.get('STUB_HIMITO_ZERO_NUMTS')
+    retained_count = 15 if os.environ.get('STUB_TRUNCATE_HIMITO_OUTPUT') else 16
+    retained.write_text(str(32 if no_numts else retained_count))
     if not os.environ.get('STUB_OMIT_HIMITO_NUMT_OUTPUT'):
-        excluded.write_text('16')
+        excluded.write_text('0' if no_numts else '16')
 elif name == 'aligned_bam_to_cpg_scores':
     prefix = Path(args[args.index('--output-prefix') + 1])
-    assert Path(args[args.index('--bam') + 1]).is_file(), args
+    bam = Path(args[args.index('--bam') + 1])
+    assert Path(str(bam) + '.bai').is_file(), args
     prefix.parent.mkdir(parents=True, exist_ok=True)
+    if prefix.name == 'full':
+        cov_values = () if os.environ.get('STUB_EMPTY_FULL_BED') else (4, 9, 11, 12)
+    elif os.environ.get('STUB_EMPTY_SUBSET_BED'):
+        cov_values = ()
+    else:
+        read_count = int(bam.read_text())
+        cov_values = (4, max(4, read_count - 4), max(4, read_count - 1), read_count)
     with gzip.open(f'{prefix}.combined.bed.gz', 'wt') as bed:
-        bed.write('chrM\t4\t5\t2.1\tTotal\t8\n')
+        bed.write('#chrom\tbegin\tend\tmod_score\ttype\tcov\n')
+        for start, cov in enumerate(cov_values, start=4):
+            bed.write(f'chrM\t{start}\t{start + 1}\t2.1\tTotal\t{cov}\n')
     Path(f'{prefix}.combined.bed.gz.tbi').write_text('index')
     for suffix in ('.combined.bw', '.hap1.bed.gz', '.hap1.bed.gz.tbi', '.hap1.bw'):
         Path(f'{prefix}{suffix}').write_text('incidental output')
@@ -65,6 +86,7 @@ elif args[0] == 'view' and '-X' in args:
     source, index, contig = args[args.index('-X') + 1:]
     assert contig == 'chrM' and Path(index).is_file(), args
     if source.startswith('gs://'):
+        assert source == 'gs://private-fixtures/subdir/reads%252Finput.bam?generation=1712345678901234', args
         assert os.environ.get('GCS_OAUTH_TOKEN') == 'fixture-token'
         assert os.environ.get('GCS_REQUESTER_PAYS_PROJECT') == 'fixture-billing-project'
     else:
@@ -78,15 +100,19 @@ elif args[0] == 'view' and '-c' in args:
     print(int(float(source.read_text())))
 elif args[0] == 'view' and '--subsample' in args:
     fraction = float(args[args.index('--subsample') + 1])
-    Path(args[args.index('-o') + 1]).write_text(str(float(Path(args[-1]).read_text()) * fraction))
-elif args[0] == 'coverage':
-    depth = Path(args[-1]).read_text()
-    print('#rname\tstartpos\tendpos\tnumreads\tcovbases\tcoverage\tmeandepth\tmeanbaseq\tmeanmapq')
-    print(f'chrM\t1\t100\t16\t100\t100\t{depth}\t40\t60')
+    read_count = 0 if os.environ.get('STUB_EMPTY_DRAW') else int(int(Path(args[-1]).read_text()) * fraction)
+    Path(args[args.index('-o') + 1]).write_text(str(read_count))
+elif args[0] == 'view' and '-b' in args and '-F' in args:
+    assert Path(args[-1]).read_text() in ('16', '32'), args
+    Path(args[args.index('-o') + 1]).write_text('12')
 elif args[0] == 'index':
     Path(next(arg for arg in args[1:] if arg.endswith('.bam')) + '.bai').touch()
 elif args[0] == 'view' and any(flag in args for flag in ('-H', '--header-only')):
-    print('@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chrM\tLN:100')
+    assert Path(args[-1]).is_file(), args
+    print('@HD\tVN:1.6\tSO:coordinate')
+    if not os.environ.get('STUB_CHRM_ONLY_HEADER'):
+        print('@SQ\tSN:chr1\tLN:500')
+    print('@SQ\tSN:chrM\tLN:100')
 elif args[0] == 'quickcheck':
     for path in [Path(arg) for arg in args[1:] if arg.endswith('.bam')]:
         assert path.is_file(), f'missing BAM: {path}'
@@ -101,6 +127,9 @@ class CloudOutputFiles(WDL.StdLib.TaskOutputs):
         self.directory = directory
         file_array = WDL.Type.Array(WDL.Type.File())
         self.glob = WDL.StdLib.StaticFunction("glob", [WDL.Type.String()], file_array, self.discover)
+
+    def _devirtualize_filename(self, filename):
+        return str(self.directory / filename)
 
     def discover(self, pattern):
         return WDL.Value.Array(WDL.Type.File(), [
@@ -118,12 +147,24 @@ class WorkflowTest(unittest.TestCase):
         self.bai = self.directory / "explicit index ' $.bai"
         self.call_log = self.directory / "commands.jsonl"
 
-    def run_cli(self, bam, bai, *args, env=None):
+    def run_cli(self, bam, bai, *args, env=None, bam_identity=None, bai_sha256=None,
+                alignment_scope="whole-genome", sa_tags_preserved="true"):
+        bam_identity = bam_identity or f"sha256:{self.file_digest(bam)}"
+        bai_sha256 = bai_sha256 or self.file_digest(bai)
+        provenance = ["--bam-identity", bam_identity, "--bai-sha256", bai_sha256,
+                      "--alignment-scope", alignment_scope]
+        if sa_tags_preserved is not None:
+            provenance.extend(("--sa-tags-preserved", sa_tags_preserved))
         return subprocess.run(
             [sys.executable, str(CLI), "--bam", str(bam), "--bai", str(bai),
-             "--contig", "chrM", "--threads", "1", *args],
+             "--contig", "chrM", "--threads", "1", *provenance, *args],
             cwd=self.directory, env=env, capture_output=True, text=True,
         )
+
+    @staticmethod
+    def file_digest(file):
+        file = Path(file)
+        return sha256(file.read_bytes() if file.is_file() else b"").hexdigest()
 
     def test_rejects_index_that_terra_did_not_localize(self):
         self.bam.touch()
@@ -131,6 +172,168 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("localization", result.stderr.lower())
         self.assertIn("BAI", result.stderr)
+
+    def test_index_digest_mismatch_fails_before_native_open(self):
+        self.bam.touch()
+        self.bai.write_bytes(b"localized index bytes")
+        env = self.install_stub_tools()
+        result = self.run_cli(
+            self.bam, self.bai, "--target-depth", "4", "--seed", "1",
+            bai_sha256=sha256(b"other index bytes").hexdigest(), env=env,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("bai", result.stderr.lower())
+        self.assertIn("does not match", result.stderr.lower())
+        self.assertFalse(self.call_log.exists())
+
+    def test_bam_digest_mismatch_fails_before_native_open(self):
+        self.bam.write_bytes(b"localized bam bytes")
+        self.bai.touch()
+        env = self.install_stub_tools()
+        result = self.run_cli(
+            self.bam, self.bai, "--target-depth", "4", "--seed", "1",
+            bam_identity=f"sha256:{sha256(b'other bam bytes').hexdigest()}", env=env,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("bam", result.stderr.lower())
+        self.assertIn("does not match", result.stderr.lower())
+        self.assertFalse(self.call_log.exists())
+
+    def test_missing_sa_attestation_fails_before_native_open(self):
+        self.bam.touch()
+        self.bai.touch()
+        env = self.install_stub_tools()
+        result = self.run_cli(
+            self.bam, self.bai, "--target-depth", "4", "--seed", "1", sa_tags_preserved=None, env=env,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("sa-tags-preserved", result.stderr)
+        self.assertFalse(self.call_log.exists())
+
+    def test_chrm_only_header_stops_before_himito(self):
+        self.bam.touch()
+        self.bai.touch()
+        env = self.install_stub_tools()
+        env["STUB_CHRM_ONLY_HEADER"] = "1"
+        result = self.run_cli(self.bam, self.bai, "--target-depth", "4", "--seed", "1", env=env)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("whole-genome", result.stderr.lower())
+        self.assertTrue(any("-H" in args or "--header-only" in args for args in self.commands()))
+        self.assertFalse(any(args[0] == "Himito" for args in self.commands()))
+        self.assertFalse((self.directory / "output").exists())
+
+    def test_attested_whole_genome_input_can_have_zero_numt_candidates(self):
+        self.bam.touch()
+        self.bai.touch()
+        env = self.install_stub_tools()
+        env["STUB_HIMITO_ZERO_NUMTS"] = "1"
+        result = self.run_cli(self.bam, self.bai, "--target-depth", "10", "--seed", "1", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with (self.directory / "output/filter_summary.tsv").open() as handle:
+            row, = csv.DictReader(handle, delimiter="\t")
+        self.assertEqual(int(row["numt_alignments"]), 0)
+        self.assertEqual(row["bam_identity"], f"sha256:{self.file_digest(self.bam)}")
+        self.assertEqual(row["bai_sha256"], self.file_digest(self.bai))
+        self.assertEqual(row["alignment_scope"], "whole-genome")
+        self.assertEqual(row["sa_tags_preserved"].lower(), "true")
+
+    def write_sample_manifest(self, rows):
+        manifest = self.directory / "sample manifest ' $.tsv"
+        with manifest.open("w", newline="") as stream:
+            writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+            writer.writerow(COHORT_FIELDS)
+            writer.writerows(rows)
+        return manifest
+
+    def run_manifest_validation(self, rows):
+        manifest = self.write_sample_manifest(rows)
+        return subprocess.run(
+            [sys.executable, str(CLI), "--validate-manifest", str(manifest)],
+            cwd=self.directory, capture_output=True, text=True,
+        )
+
+    def test_cohort_manifest_rejects_invalid_input_provenance(self):
+        valid = ["sample_01", GCS_BAM, GCS_BAI, f"generation:{GCS_BAM_GENERATION}", "a" * 64,
+                 "whole-genome", "true"]
+        for field, value in (
+            ("bam", "/tmp/local.bam"),
+            ("bai", "/tmp/local.bai"),
+            ("bam_identity", "generation:0"),
+            ("bai_sha256", "not-a-digest"),
+            ("alignment_scope", "chrM-only"),
+            ("sa_tags_preserved", "false"),
+        ):
+            with self.subTest(field=field):
+                row = valid.copy()
+                row[COHORT_FIELDS.index(field)] = value
+                result = self.run_manifest_validation([row])
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("unrecognized arguments", result.stderr)
+                self.assertFalse((self.directory / "validated_samples.tsv").exists())
+
+    def test_cohort_localizes_manifest_and_passes_paired_cloud_files(self):
+        rows = [
+            ("sample_02", "gs://fixture-data/reads02.bam", "gs://fixture-index/reads02.bai",
+             "generation:42", "b" * 64, "whole-genome", "true"),
+            ("sample_01", GCS_BAM, GCS_BAI, f"generation:{GCS_BAM_GENERATION}", "a" * 64,
+             "whole-genome", "true"),
+        ]
+        manifest = self.write_sample_manifest(rows)
+        document = WDL.load(str(COHORT_DESCRIPTOR))
+        workflow = document.workflow
+        task, = document.tasks
+        self.assertEqual(task.name, "ValidateCohortSampleManifest")
+        self.assertIsInstance(workflow.available_inputs["sample_manifest"].type, WDL.Type.File)
+        self.assertIsInstance(task.available_inputs["sample_manifest"].type, WDL.Type.File)
+        self.assertEqual({decl.name: str(decl.type) for decl in workflow.outputs}, {
+            "sample_ids": "Array[String]", "run_manifests": "Array[File]",
+            "filter_summaries": "Array[File]", "combined_beds": "Array[Array[File]]",
+            "combined_indexes": "Array[Array[File]]",
+        })
+
+        library = CloudOutputFiles(self.directory)
+        values = WDL.values_from_json(
+            {"sample_manifest": GCS_SAMPLE_MANIFEST, "docker_image": "fixture:latest"},
+            workflow.available_inputs,
+        )
+        for decl in workflow.inputs:
+            if not values.has_binding(decl.name):
+                value = decl.expr.eval(values, library) if decl.expr is not None else WDL.Value.Null()
+                values = values.bind(decl.name, value)
+        validation = next(node for node in workflow.body if isinstance(node, WDL.Tree.Call))
+        task_inputs = WDL.Env.Bindings()
+        for name, expression in validation.inputs.items():
+            task_inputs = task_inputs.bind(name, expression.eval(values, library))
+        localized = WDL.Value.rewrite_env_paths(
+            task_inputs, lambda file: str(manifest) if file.value == GCS_SAMPLE_MANIFEST else file.value,
+        )
+        command = task.command.eval(localized, library).value
+        self.assertNotIn(GCS_SAMPLE_MANIFEST, command)
+        result = subprocess.run(["bash", "-c", command], cwd=self.directory,
+                                env=self.install_stub_tools(), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        for decl in task.outputs:
+            values = values.bind(f"{validation.name}.{decl.name}", decl.expr.eval(localized, library).coerce(decl.type))
+        scatter = next(node for node in workflow.body if isinstance(node, WDL.Tree.Scatter))
+        scatter_rows = scatter.expr.eval(values, library)
+        child = next(node for node in scatter.body if isinstance(node, WDL.Tree.Call))
+        self.assertIsInstance(child.callee.available_inputs["bam"].type, WDL.Type.File)
+        self.assertIsInstance(child.callee.available_inputs["bai"].type, WDL.Type.File)
+        self.assertEqual(scatter_rows.json, [list(row) for row in rows])
+        for row, expected in zip(scatter_rows.value, rows, strict=True):
+            with self.subTest(sample=expected[0]):
+                row_bindings = values.bind(scatter.variable, row)
+                for decl in scatter.body:
+                    if isinstance(decl, WDL.Tree.Decl):
+                        value = decl.expr.eval(row_bindings, library).coerce(decl.type)
+                        row_bindings = row_bindings.bind(decl.name, value)
+                self.assertEqual(row_bindings["sample_id"].value, expected[0])
+                for field in ("bam", "bai"):
+                    self.assertIsInstance(child.inputs[field].eval(row_bindings, library), WDL.Value.File)
+                for field, value in zip(COHORT_FIELDS[1:], expected[1:], strict=True):
+                    expected_value = value == "true" if field == "sa_tags_preserved" else value
+                    self.assertEqual(child.inputs[field].eval(row_bindings, library).value, expected_value)
 
     def test_himito_cutoff_defaults_to_alignment_only(self):
         workflow = WDL.load(str(DESCRIPTOR)).workflow
@@ -175,6 +378,47 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(any(args[:2] == ["samtools", "quickcheck"] for args in calls))
         self.assertFalse(any(args[0] == "aligned_bam_to_cpg_scores" for args in calls))
         self.assertFalse((self.directory / "output").exists())
+
+    def test_header_only_full_pileup_stops_sampling_and_publication(self):
+        self.bam.touch()
+        self.bai.touch()
+        env = self.install_stub_tools()
+        env["STUB_EMPTY_FULL_BED"] = "1"
+        result = self.run_cli(self.bam, self.bai, "--target-depth", "4", "--seed", "1", env=env)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("full", result.stderr.lower())
+        self.assertIn("cpg", result.stderr.lower())
+        calls = self.commands()
+        self.assertEqual(sum(args[0] == "aligned_bam_to_cpg_scores" for args in calls), 1)
+        self.assertFalse(any("--subsample" in args for args in calls))
+        self.assertFalse((self.directory / "output").exists())
+
+    def test_header_only_downsample_has_a_track_and_no_median(self):
+        self.bam.touch()
+        self.bai.touch()
+        env = self.install_stub_tools()
+        env["STUB_EMPTY_SUBSET_BED"] = "1"
+        result = self.run_cli(self.bam, self.bai, "--target-depth", "4", "--seed", "1", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        runs = self.read_manifest()
+        self.assert_published_outputs(runs, ("full", "depth_4_seed_1"))
+        self.assertEqual(runs["depth_4_seed_1"]["median_cpg_coverage"], "")
+
+    def test_empty_draw_has_no_tracks_or_median(self):
+        self.bam.touch()
+        self.bai.touch()
+        env = self.install_stub_tools()
+        env["STUB_EMPTY_DRAW"] = "1"
+        result = self.run_cli(self.bam, self.bai, "--target-depth", "4", "--seed", "1", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        runs = self.read_manifest()
+        self.assert_published_outputs(runs, ("full",))
+        row = runs["depth_4_seed_1"]
+        self.assertEqual(row["status"], "no_eligible_reads")
+        self.assertAlmostEqual(float(row["sampling_fraction"]), 0.4)
+        self.assertEqual(float(row["himito_fraction_max_methylation"]), 1.0)
+        self.assertEqual((row["median_cpg_coverage"], row["combined_bed"], row["combined_index"]), ("", "", ""))
+        self.assertEqual(sum(args[0] == "aligned_bam_to_cpg_scores" for args in self.commands()), 1)
 
     def install_stub_tools(self):
         binary_directory = self.directory / "bin"
@@ -245,7 +489,9 @@ class WorkflowTest(unittest.TestCase):
 
         self.bai.touch()
         values = WDL.values_from_json(
-            {"bam": GCS_BAM, "bai": GCS_BAI, "target_depths": [4, 8, 16, 32], "seeds": [3, 11],
+            {"bam": GCS_BAM, "bai": GCS_BAI, "bam_identity": f"generation:{GCS_BAM_GENERATION}",
+             "bai_sha256": self.file_digest(self.bai), "alignment_scope": "whole-genome",
+             "sa_tags_preserved": True, "target_depths": [4, 8, 10, 32], "seeds": [3, 11],
              "threads": 1, "min_mapq": 30, "docker_image": "fixture:latest",
              "billing_project": "fixture-billing-project", "fraction_max_methylation": 0.35},
             available_inputs,
@@ -270,51 +516,63 @@ class WorkflowTest(unittest.TestCase):
 
         calls = self.commands()
         extraction, = [args for args in calls if args[:2] == ["samtools", "view"] and "-X" in args]
-        self.assertEqual(extraction[-3:], [GCS_BAM, str(self.bai), "chrM"])
+        self.assertEqual(extraction[-3:], [PINNED_GCS_BAM, str(self.bai), "chrM"])
         partition, = [args for args in calls if args[:2] == ["Himito", "filter"]]
         self.assertGreater(calls.index(partition), calls.index(extraction))
         self.assertEqual(partition[partition.index("-i") + 1], extraction[extraction.index("-o") + 1])
         self.assertAlmostEqual(float(partition[partition.index("--fraction-max-methylation") + 1]), 0.35)
         retained = partition[partition.index("-m") + 1]
-        count_calls = [args for args in calls if args[:2] == ["samtools", "view"] and "-c" in args and "-d" not in args]
-        self.assertEqual(len(count_calls), 3)
-        self.assertEqual({args[args.index("-F") + 1] for args in count_calls}, {"UNMAP,SECONDARY"})
+        partition_counts = [args for args in calls if args[:2] == ["samtools", "view"]
+                            and "-c" in args and "-F" in args and "-d" not in args
+                            and args[args.index("-F") + 1] == "UNMAP,SECONDARY"]
+        self.assertEqual(len(partition_counts), 3)
+        eligibility_filter, = [args for args in calls if args[:2] == ["samtools", "view"]
+                               and "-b" in args and "-F" in args and "-c" not in args]
+        eligible = eligibility_filter[eligibility_filter.index("-o") + 1]
+        self.assertEqual(eligibility_filter[-1], retained)
+        self.assertEqual(eligibility_filter[eligibility_filter.index("-q") + 1], "30")
+        self.assertEqual(eligibility_filter[eligibility_filter.index("-F") + 1], EXCLUDED_PILEUP_FLAGS)
+        self.assertGreater(calls.index(eligibility_filter), calls.index(partition))
         samplings = [args for args in calls if args[:2] == ["samtools", "view"] and "--subsample" in args]
         self.assertCountEqual([
             (float(args[args.index("--subsample") + 1]), int(args[args.index("--subsample-seed") + 1]))
             for args in samplings
-        ], [(0.25, 3), (0.25, 11), (0.5, 3), (0.5, 11)])
-        self.assertEqual({args[-1] for args in samplings}, {retained})
-        depth_calls = [args for args in calls if args[:2] == ["samtools", "coverage"]]
-        self.assertEqual(len(depth_calls), 5)
-        self.assertEqual(depth_calls[0][-1], retained)
-        self.assertGreater(calls.index(depth_calls[0]), calls.index(partition))
-        self.assertTrue(any(args[:2] == ["samtools", "index"] and retained in args
-                            for args in calls[calls.index(partition) + 1:calls.index(depth_calls[0])]))
-        self.assertEqual({args[args.index("--min-MQ") + 1] for args in depth_calls}, {"30"})
+        ], [(0.4, 3), (0.4, 11), (0.8, 3), (0.8, 11)])
+        self.assertEqual({args[-1] for args in samplings}, {eligible})
+        self.assertFalse(any(args[:2] == ["samtools", "coverage"] for args in calls))
         pileups = [args for args in calls if args[0] == "aligned_bam_to_cpg_scores" and "--bam" in args]
         self.assertEqual(len(pileups), 5)
-        full_pileup, = [args for args in pileups if Path(args[args.index("--output-prefix") + 1]).name == "full"]
-        self.assertEqual(full_pileup[full_pileup.index("--bam") + 1], retained)
-        self.assertGreater(calls.index(full_pileup), calls.index(partition))
+        full_pileup, *subset_pileups = pileups
+        self.assertEqual(Path(full_pileup[full_pileup.index("--output-prefix") + 1]).name, "full")
+        self.assertEqual(full_pileup[full_pileup.index("--bam") + 1], eligible)
+        self.assertGreater(calls.index(full_pileup), calls.index(eligibility_filter))
+        self.assertLess(calls.index(full_pileup), calls.index(samplings[0]))
+        for sampling, pileup in zip(samplings, subset_pileups, strict=True):
+            self.assertEqual(pileup[pileup.index("--bam") + 1], sampling[sampling.index("-o") + 1])
+            self.assertLess(calls.index(sampling), calls.index(pileup))
         for args in pileups:
             self.assertEqual(args[args.index("--pileup-mode") + 1], "model")
             self.assertEqual(args[args.index("--modsites-mode") + 1], "denovo")
             self.assertEqual(args[args.index("--min-coverage") + 1], "4")
             self.assertEqual(args[args.index("--min-mapq") + 1], "30")
             self.assertNotIn(GCS_BAM, args)
+            self.assertNotIn(PINNED_GCS_BAM, args)
 
         runs = self.read_manifest()
         complete = ["full", "depth_4_seed_3", "depth_4_seed_11", "depth_8_seed_3", "depth_8_seed_11"]
         self.assert_published_outputs(runs, complete)
-        self.assertEqual(float(runs["full"]["mean_aligned_depth"]), 16)
-        self.assertEqual(float(runs["depth_4_seed_3"]["sampling_fraction"]), 0.25)
-        self.assertEqual(float(runs["depth_8_seed_11"]["sampling_fraction"]), 0.50)
-        for depth in (16, 32):
+        self.assertEqual({float(row["himito_fraction_max_methylation"]) for row in runs.values()}, {0.35})
+        self.assertEqual(float(runs["full"]["median_cpg_coverage"]), 10)
+        self.assertEqual(float(runs["depth_4_seed_3"]["sampling_fraction"]), 0.4)
+        self.assertEqual(float(runs["depth_4_seed_3"]["median_cpg_coverage"]), 4)
+        self.assertEqual(float(runs["depth_8_seed_11"]["sampling_fraction"]), 0.8)
+        self.assertEqual(float(runs["depth_8_seed_11"]["median_cpg_coverage"]), 6.5)
+        for depth in (10, 32):
             for seed in (3, 11):
                 skipped = runs[f"depth_{depth}_seed_{seed}"]
                 self.assertEqual(skipped["status"], "skipped_insufficient_depth")
-                self.assertEqual((skipped["combined_bed"], skipped["combined_index"]), ("", ""))
+                self.assertEqual((skipped["median_cpg_coverage"], skipped["combined_bed"],
+                                  skipped["combined_index"]), ("", "", ""))
 
         cloud = CloudOutputFiles(self.directory)
         summary = next(decl for decl in task.outputs if decl.name == "filter_summary")
@@ -329,6 +587,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([int(filter_row[key]) for key in (
             "input_alignments", "retained_alignments", "numt_alignments",
         )], [32, 16, 16])
+        self.assertEqual(filter_row["bam_identity"], f"generation:{GCS_BAM_GENERATION}")
+        self.assertEqual(filter_row["bai_sha256"], self.file_digest(self.bai))
+        self.assertEqual(filter_row["alignment_scope"], "whole-genome")
+        self.assertEqual(filter_row["sa_tags_preserved"].lower(), "true")
         for output_name, suffix in zip(("combined_beds", "combined_indexes"), TRACK_SUFFIXES):
             decl = next(decl for decl in task.outputs if decl.name == output_name)
             self.assertIsInstance(decl.type, WDL.Type.Array)
@@ -339,13 +601,15 @@ class WorkflowTest(unittest.TestCase):
             ])
 
     def test_no_file_writes_at_workflow_scope(self):
-        document = WDL.load(str(DESCRIPTOR))
-        pending = [document.workflow]
-        while pending:
-            node = pending.pop()
-            if isinstance(node, WDL.Expr.Apply):
-                self.assertFalse(node.function_name.startswith("write_"), node.pos)
-            pending.extend(node.children)
+        for descriptor in (DESCRIPTOR, COHORT_DESCRIPTOR):
+            with self.subTest(descriptor=descriptor.name):
+                document = WDL.load(str(descriptor))
+                pending = [document.workflow]
+                while pending:
+                    node = pending.pop()
+                    if isinstance(node, WDL.Expr.Apply):
+                        self.assertFalse(node.function_name.startswith("write_"), node.pos)
+                    pending.extend(node.children)
 
     @unittest.skipUnless(os.environ.get("PB_CPG_REAL") == "1", "requires the published tool image")
     def test_real_tools_replay_methylation_on_seeded_reads(self):
@@ -373,33 +637,49 @@ class WorkflowTest(unittest.TestCase):
                 f"numt_candidate\t0\tchrM\t1\t60\t{len(sequence)}M\t*\t0\t0\t"
                 f"{sequence}\t{quality}\t{mm}\t{ml}\tSA:Z:chr1,20,+,120M120S,60,0;\n"
             )
+            # A retained QNAME can still have overlapping secondary and supplementary
+            # records. These and the other excluded records must add no CpG support.
+            flagged = [
+                ("chrM_1", 256, 60),
+                ("chrM_1", 2048, 60),
+                ("duplicate", 1024, 60),
+                ("failed_qc", 512, 60),
+                ("low_mapq", 0, 0),
+            ]
+            high_ml = "ML:B:C," + ",".join(["230"] * cpg_count)
+            for qname, flag, mapq in flagged:
+                handle.write(
+                    f"{qname}\t{flag}\tchrM\t1\t{mapq}\t{len(sequence)}M\t*\t0\t0\t"
+                    f"{sequence}\t{quality}\t{mm}\t{high_ml}\n"
+                )
         subprocess.run(["samtools", "view", "-b", "-o", self.bam, sam], check=True)
         subprocess.run(["samtools", "index", "-o", self.bai, self.bam], check=True)
 
-        def sparse_read_count(seed):
+        def sampled_read_count(seed, target):
             return int(subprocess.check_output([
-                "samtools", "view", "-c", "--subsample", str(1 / read_count),
-                "--subsample-seed", str(seed), "-e", 'qname != "numt_candidate"',
+                "samtools", "view", "-c", "--subsample", str(target / read_count),
+                "--subsample-seed", str(seed), "-q", "1", "-F", EXCLUDED_PILEUP_FLAGS,
+                "-e", 'qname != "numt_candidate"',
                 "-X", self.bam, self.bai, "chrM",
             ], text=True))
 
         # Nonzero seeds can hash differently on different C libraries. Find a draw
         # with one to three reads so the model has no sites at its four-read floor.
-        seed = next(seed for seed in range(32) if 0 < sparse_read_count(seed) < 4)
+        seed = next(seed for seed in range(32) if 0 < sampled_read_count(seed, 1) < 4)
         args = ("--target-depth", "24", "--target-depth", "1", "--seed", str(seed))
         result = self.run_cli(self.bam, self.bai, *args)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         full, sampled, sparse = "full", f"depth_24_seed_{seed}", f"depth_1_seed_{seed}"
         runs = self.read_manifest()
         self.assert_published_outputs(runs, (full, sampled, sparse))
-        self.assertEqual(float(runs[full]["mean_aligned_depth"]), read_count)
+        self.assertEqual(float(runs[full]["median_cpg_coverage"]), read_count)
         with (self.directory / "output/filter_summary.tsv").open() as handle:
             filter_row, = csv.DictReader(handle, delimiter="\t")
         self.assertEqual(float(filter_row["fraction_max_methylation"]), 1.0)
         self.assertEqual(int(filter_row["numt_alignments"]), 1)
-        self.assertEqual(int(filter_row["retained_alignments"]), read_count)
+        self.assertEqual(int(filter_row["retained_alignments"]), read_count + 4)
         self.assertAlmostEqual(float(runs[sampled]["sampling_fraction"]), 24 / read_count)
-        self.assertEqual(float(runs[sparse]["mean_aligned_depth"]), sparse_read_count(seed))
+        self.assertEqual(runs[sparse]["median_cpg_coverage"], "")
 
         def bed_rows(run_id):
             with gzip.open(self.directory / "output" / runs[run_id]["combined_bed"], "rt") as bed:
@@ -412,7 +692,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([row[:3] for row in sampled_rows], [row[:3] for row in full_rows])
         self.assertEqual({row[0] for row in full_rows}, {"chrM"})
         self.assertEqual({int(row[5]) for row in full_rows}, {read_count})
-        self.assertEqual({int(row[5]) for row in sampled_rows}, {float(runs[sampled]["mean_aligned_depth"])})
+        sampled_coverage = sampled_read_count(seed, 24)
+        self.assertEqual({int(row[5]) for row in sampled_rows}, {sampled_coverage})
+        self.assertEqual(float(runs[sampled]["median_cpg_coverage"]), sampled_coverage)
         self.assertLess(int(sampled_rows[0][5]), read_count)
 
         shutil.rmtree(self.directory / "output")
@@ -429,7 +711,8 @@ class WorkflowTest(unittest.TestCase):
         # The lower cutoff discards the high-scoring half of the chrM reads as well as the SA read.
         stricter_runs = self.read_manifest()
         self.assert_published_outputs(stricter_runs, (full,))
-        self.assertEqual(float(stricter_runs[full]["mean_aligned_depth"]), read_count / 2)
+        self.assertEqual(float(stricter_runs[full]["median_cpg_coverage"]), read_count / 2)
+        self.assertEqual(float(stricter_runs[full]["himito_fraction_max_methylation"]), 0.5)
 
 
 if __name__ == "__main__":

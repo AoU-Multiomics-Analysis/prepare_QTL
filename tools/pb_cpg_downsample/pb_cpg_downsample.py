@@ -3,8 +3,9 @@
 
 import argparse
 import csv
+import gzip
+import hashlib
 import json
-import math
 import os
 import re
 import subprocess
@@ -12,9 +13,11 @@ import sys
 import tempfile
 import urllib.request
 from pathlib import Path
+from statistics import median
+from urllib.parse import quote, urlsplit
 
 
-EXCLUDED_DEPTH_FLAGS = "UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY"
+EXCLUDED_ALIGNMENT_FLAGS = "UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY"
 MIN_CPG_COVERAGE = 4
 HIMITO_READ_CAP = 50_000
 CPG_MODIFICATION_FILTER = '[MM]=~"(^|;)C[+]m[.?]?(,|;)"'
@@ -23,9 +26,15 @@ GCS_TOKEN_URL = (
     "service-accounts/default/token"
 )
 MANIFEST_FIELDS = (
-    "run_id", "target_depth", "seed", "sampling_fraction", "mean_aligned_depth",
-    "status", "combined_bed", "combined_index",
+    "run_id", "target_depth", "seed", "sampling_fraction", "median_cpg_coverage",
+    "status", "combined_bed", "combined_index", "himito_fraction_max_methylation",
 )
+SAMPLE_MANIFEST_FIELDS = (
+    "sample_id", "bam", "bai", "bam_identity", "bai_sha256", "alignment_scope", "sa_tags_preserved",
+)
+GCS_PATH = re.compile(r"gs://[a-z0-9][a-z0-9._-]*/[^?#\t\r\n]+")
+GCS_IDENTITY = re.compile(r"generation:([1-9][0-9]*)")
+SHA256 = re.compile(r"[a-fA-F0-9]{64}")
 
 
 def log(message):
@@ -46,6 +55,58 @@ def local_input(path, label):
     if not local_path.is_file() or not os.access(local_path, os.R_OK):
         raise ValueError(f"Cannot read the local {label}")
     return local_path
+
+
+def validate_alignment_provenance(scope, sa_tags_preserved):
+    if scope != "whole-genome" or sa_tags_preserved != "true":
+        raise ValueError("NUMT filtering requires whole-genome alignment provenance and preserved SA tags")
+
+
+def verify_sha256(path, expected, label):
+    if not SHA256.fullmatch(expected):
+        raise ValueError(f"The {label} SHA-256 must contain 64 hexadecimal characters")
+    with path.open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual != expected.lower():
+        raise ValueError(f"The {label} SHA-256 does not match the recorded input provenance")
+
+
+def validate_sample_manifest(path, output):
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.reader(stream, delimiter="\t", quoting=csv.QUOTE_NONE)
+        if tuple(next(rows, ())) != SAMPLE_MANIFEST_FIELDS:
+            raise ValueError("Sample manifest header must be: " + ", ".join(SAMPLE_MANIFEST_FIELDS))
+        samples = []
+        sample_ids = set()
+        bam_versions = set()
+        for number, row in enumerate(rows, start=2):
+            if len(row) != len(SAMPLE_MANIFEST_FIELDS):
+                raise ValueError(f"Sample manifest row {number} must contain {len(SAMPLE_MANIFEST_FIELDS)} fields")
+            sample_id, bam, bai, identity, bai_sha256, alignment_scope, sa_tags_preserved = row
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sample_id) or sample_id in sample_ids:
+                raise ValueError(
+                    f"Sample manifest row {number} must have a unique sample_id "
+                    "with letters, numbers, dots, underscores, or hyphens"
+                )
+            if not GCS_PATH.fullmatch(bam) or not GCS_PATH.fullmatch(bai) or bam == bai:
+                raise ValueError(f"Sample manifest row {number} must provide distinct gs:// paths for BAM and BAI")
+            if not GCS_IDENTITY.fullmatch(identity) or not SHA256.fullmatch(bai_sha256):
+                raise ValueError(f"Sample manifest row {number} must provide a BAM generation and a BAI SHA-256")
+            try:
+                validate_alignment_provenance(alignment_scope, sa_tags_preserved)
+            except ValueError as error:
+                raise ValueError(f"Sample manifest row {number}: {error}") from error
+            if (bam, identity) in bam_versions:
+                raise ValueError(f"Sample manifest row {number} repeats a BAM generation")
+            sample_ids.add(sample_id)
+            bam_versions.add((bam, identity))
+            samples.append(row)
+    if not samples:
+        raise ValueError("Sample manifest has no samples")
+    with output.open("w", encoding="utf-8", newline="") as stream:
+        for row in samples:
+            stream.write("\t".join(row) + "\n")
+    log(f"Validated sample manifest rows={len(samples)}")
 
 
 def gcs_environment(billing_project):
@@ -69,12 +130,32 @@ def gcs_environment(billing_project):
 
 def extract_contig(args, bai, output_bam):
     if args.bam.startswith("gs://"):
+        generation = GCS_IDENTITY.fullmatch(args.bam_identity)
+        if not GCS_PATH.fullmatch(args.bam) or not generation:
+            raise ValueError("A GCS BAM requires a gs:// object path and a generation:<number> identity")
+        parts = urlsplit(args.bam)
+        source = f"gs://{parts.netloc}{quote(parts.path, safe='/')}?generation={generation[1]}"
+        env = gcs_environment(args.billing_project)
         log(f"Reading {args.contig} from GCS with the localized BAI")
-        source, env = args.bam, gcs_environment(args.billing_project)
     else:
-        log(f"Reading {args.contig} from a local BAM")
+        if not args.bam_identity.startswith("sha256:"):
+            raise ValueError(
+                "A local BAM requires a sha256:<digest> identity. Keep a generation-pinned GCS BAM remote."
+            )
         source, env = local_input(args.bam, "BAM"), None
+        verify_sha256(source, args.bam_identity.removeprefix("sha256:"), "BAM")
+        log(f"Reading {args.contig} from a local BAM")
     run("samtools", "view", "-b", "-o", output_bam, "-X", source, bai, args.contig, env=env)
+    header = run("samtools", "view", "-H", output_bam, capture=True)
+    references = {
+        field[3:] for line in header.splitlines() if line.startswith("@SQ\t")
+        for field in line.split("\t")[1:] if field.startswith("SN:")
+    }
+    if args.contig not in references or len(references) < 2:
+        raise ValueError(
+            "NUMT filtering requires the selected contig and other references "
+            "in the original whole-genome BAM header"
+        )
     run("samtools", "index", output_bam)
 
 
@@ -100,25 +181,40 @@ def filter_contig(args, input_bam, retained_bam, numt_bam, summary_path):
     log(f"Himito alignment counts: input={input_count} retained={retained_count} NUMT={numt_count}")
     with summary_path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
-        writer.writerow(("fraction_max_methylation", "input_alignments", "retained_alignments", "numt_alignments"))
-        writer.writerow((args.fraction_max_methylation, input_count, retained_count, numt_count))
+        writer.writerow((
+            "fraction_max_methylation", "input_alignments", "retained_alignments", "numt_alignments",
+            "bam_identity", "bai_sha256", "alignment_scope", "sa_tags_preserved",
+        ))
+        writer.writerow((
+            args.fraction_max_methylation, input_count, retained_count, numt_count,
+            args.bam_identity, args.bai_sha256.lower(), args.alignment_scope, args.sa_tags_preserved,
+        ))
 
 
-def mean_depth(bam, args):
-    report = run(
-        "samtools", "coverage", "-r", args.contig, "--min-MQ", str(args.min_mapq),
-        "--ff", EXCLUDED_DEPTH_FLAGS, "--depth", "0", bam, capture=True,
-    )
-    rows = csv.DictReader(report.splitlines(), delimiter="\t")
-    if not {"#rname", "meandepth"}.issubset(rows.fieldnames or ()):
-        raise ValueError("samtools coverage did not return a contig and a mean depth")
-    records = list(rows)
-    if len(records) != 1 or records[0]["#rname"] != args.contig:
-        raise ValueError(f"samtools coverage did not return exactly one row for {args.contig}")
-    depth = float(records[0]["meandepth"])
-    if not math.isfinite(depth) or depth < 0:
-        raise ValueError(f"Invalid mean aligned depth for {args.contig}")
-    return depth
+def median_cpg_coverage(bed):
+    coverage_column = None
+    coverages = []
+    with gzip.open(bed, "rt", encoding="utf-8") as stream:
+        for number, line in enumerate(stream, start=1):
+            line = line.rstrip("\r\n")
+            if line.startswith("#chrom\t"):
+                columns = line.split("\t")
+                if coverage_column is not None or columns.count("cov") != 1:
+                    raise ValueError(f"{bed.name}:{number} must declare one cov column")
+                coverage_column = columns.index("cov")
+            elif line and not line.startswith("#"):
+                if coverage_column is None:
+                    raise ValueError(f"{bed.name}:{number} is missing a cov column header")
+                try:
+                    coverage = int(line.split("\t")[coverage_column])
+                except (ValueError, IndexError) as error:
+                    raise ValueError(f"{bed.name}:{number} has an invalid cov value") from error
+                if coverage < MIN_CPG_COVERAGE:
+                    raise ValueError(f"{bed.name}:{number} has cov below the caller minimum")
+                coverages.append(coverage)
+    if coverage_column is None:
+        raise ValueError(f"{bed.name} is missing a cov column header")
+    return median(coverages) if coverages else None
 
 
 def pileup(bam, results, run_id, args):
@@ -141,7 +237,9 @@ def pileup(bam, results, run_id, args):
 
 
 def downsample(args):
+    validate_alignment_provenance(args.alignment_scope, args.sa_tags_preserved)
     bai = local_input(args.bai, "BAI")
+    verify_sha256(bai, args.bai_sha256, "BAI")
     output = Path("output")
     if output.exists():
         raise ValueError("The output directory already exists. Run from a fresh task directory.")
@@ -151,57 +249,72 @@ def downsample(args):
         results = scratch / "output"
         results.mkdir()
         input_bam = scratch / "input_slice.bam"
-        full_bam = scratch / "full.bam"
+        retained_bam = scratch / "retained.bam"
         extract_contig(args, bai, input_bam)
-        filter_contig(args, input_bam, full_bam, scratch / "numt.bam", results / "filter_summary.tsv")
-        baseline_depth = mean_depth(full_bam, args)
-        if baseline_depth == 0:
+        filter_contig(args, input_bam, retained_bam, scratch / "numt.bam", results / "filter_summary.tsv")
+        eligible_bam = scratch / "eligible.bam"
+        log("Selecting alignments for coverage planning and CpG calling")
+        run(
+            "samtools", "view", "-b", "-q", str(args.min_mapq), "-F", EXCLUDED_ALIGNMENT_FLAGS,
+            "-o", eligible_bam, retained_bam,
+        )
+        eligible_count = int(run("samtools", "view", "-c", eligible_bam, capture=True))
+        if eligible_count == 0:
             raise ValueError(f"No eligible alignments remain on {args.contig} after Himito and alignment filters")
         # HTSlib's expression evaluator does not support array-valued ML. Use -d for that tag.
         tagged_count = int(run(
-            "samtools", "view", "-c", "-q", str(args.min_mapq), "-F", EXCLUDED_DEPTH_FLAGS,
-            "-d", "ML", "-e", CPG_MODIFICATION_FILTER, full_bam, capture=True,
+            "samtools", "view", "-c", "-d", "ML", "-e", CPG_MODIFICATION_FILTER, eligible_bam, capture=True,
         ))
         if tagged_count == 0:
             raise ValueError(f"No eligible alignments on {args.contig} have C+m in MM and an ML tag")
-        log(f"Retained mean aligned depth={baseline_depth:g}; eligible C+m-tagged reads={tagged_count}")
+        log(f"Eligible alignments={eligible_count}; eligible C+m-tagged alignments={tagged_count}")
+        run("samtools", "index", eligible_bam)
+        full_bed, full_index = pileup(eligible_bam, results, "full", args)
+        baseline_coverage = median_cpg_coverage(results / full_bed)
+        if baseline_coverage is None:
+            raise ValueError("The full-depth BED has no CpG calls to plan downsampling")
+        log(f"Full-depth median CpG coverage={baseline_coverage:g}")
+        cutoff = args.fraction_max_methylation
 
         with (results / "run_manifest.tsv").open("w", encoding="utf-8", newline="") as stream:
             manifest = csv.writer(stream, delimiter="\t", lineterminator="\n")
             manifest.writerow(MANIFEST_FIELDS)
-            full_files = pileup(full_bam, results, "full", args)
-            manifest.writerow(("full", "", "", 1, baseline_depth, "complete", *full_files))
+            manifest.writerow(("full", "", "", 1, baseline_coverage, "complete", full_bed, full_index, cutoff))
 
             subset = scratch / "subset.bam"
             for depth in args.target_depth:
                 for seed in args.seed:
                     run_id = f"depth_{depth}_seed_{seed}"
-                    if depth >= baseline_depth:
-                        log(f"Skipping {run_id}: target is at or above the full-depth value")
-                        manifest.writerow((run_id, depth, seed, "", "", "skipped_insufficient_depth", "", ""))
+                    if depth >= baseline_coverage:
+                        log(f"Skipping {run_id}: target is at or above the full-depth median CpG coverage")
+                        manifest.writerow((run_id, depth, seed, "", "", "skipped_insufficient_depth", "", "", cutoff))
                         continue
-                    fraction = depth / baseline_depth
+                    fraction = depth / baseline_coverage
                     log(f"Sampling whole reads for {run_id} at fraction {fraction:.12g}")
                     run(
                         "samtools", "view", "--subsample", str(fraction),
-                        "--subsample-seed", str(seed), "-b", "-o", subset, full_bam,
+                        "--subsample-seed", str(seed), "-b", "-o", subset, eligible_bam,
                     )
-                    run("samtools", "index", subset)
-                    observed_depth = mean_depth(subset, args)
-                    if observed_depth == 0:
+                    if int(run("samtools", "view", "-c", subset, capture=True)) == 0:
                         log(f"No eligible alignments remain for {run_id}")
-                        manifest.writerow((run_id, depth, seed, fraction, 0, "no_eligible_reads", "", ""))
+                        manifest.writerow((run_id, depth, seed, fraction, "", "no_eligible_reads", "", "", cutoff))
                         continue
-                    files = pileup(subset, results, run_id, args)
-                    manifest.writerow((run_id, depth, seed, fraction, observed_depth, "complete", *files))
+                    run("samtools", "index", subset)
+                    bed, index = pileup(subset, results, run_id, args)
+                    observed_coverage = median_cpg_coverage(results / bed)
+                    manifest.writerow((run_id, depth, seed, fraction, observed_coverage, "complete", bed, index, cutoff))
         results.rename(output)
     log("Wrote the Himito summary, run manifest, and combined CpG BEDs and indexes")
 
 
-def main():
+def parse_downsampling_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bam", required=True)
     parser.add_argument("--bai", required=True)
+    parser.add_argument("--bam-identity", required=True)
+    parser.add_argument("--bai-sha256", required=True)
+    parser.add_argument("--alignment-scope", required=True)
+    parser.add_argument("--sa-tags-preserved", choices=("true", "false"), required=True)
     parser.add_argument("--contig", default="chrM")
     parser.add_argument("--fraction-max-methylation", type=float, default=1.0)
     parser.add_argument("--target-depth", action="append", type=int, required=True)
@@ -221,13 +334,22 @@ def main():
         parser.error("--seed values must be unique integers between 0 and 2147483647")
     if not 0 <= args.min_mapq <= 255 or args.threads < 1:
         parser.error("--min-mapq must be between 0 and 255 and --threads must be positive")
+    return args
 
+
+def main():
     try:
-        downsample(args)
+        if sys.argv[1:2] == ["--validate-manifest"]:
+            parser = argparse.ArgumentParser(description="Validate the sample manifest for the cohort workflow.")
+            parser.add_argument("--validate-manifest", required=True)
+            args = parser.parse_args()
+            validate_sample_manifest(local_input(args.validate_manifest, "sample manifest"), Path("validated_samples.tsv"))
+        else:
+            downsample(parse_downsampling_args())
     except subprocess.CalledProcessError as error:
         print(f"Error: {error.cmd[0]} exited with status {error.returncode}", file=sys.stderr)
         return 1
-    except (OSError, ValueError) as error:
+    except (EOFError, OSError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0
