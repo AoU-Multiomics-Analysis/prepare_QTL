@@ -70,7 +70,7 @@ def read_mask(path, contig, length, reference):
     return starts, ends
 
 
-def read_bed(path, contig, mask, length, reference):
+def read_bed(path, contig, mask, length, reference, *, allow_multiple_sources=False):
     metadata = None
     caller = defaultdict(set)
     seen = set()
@@ -124,12 +124,13 @@ def read_bed(path, contig, mask, length, reference):
     for key in CALLER_KEYS:
         if len(caller[key]) != 1 or "" in caller[key]:
             raise ValueError(f"BED {path} requires exactly one nonempty {key} header value")
-    if caller["pileup-mode"] != {"model"} or len(caller["basemod-source"]) > 1:
+    sources = caller["basemod-source"]
+    if caller["pileup-mode"] != {"model"} or (len(sources) > 1 and not allow_multiple_sources):
         raise ValueError(f"BED {path} must use model mode and at most one base-modification caller")
     if reference is not None and caller["reference"] and caller["reference"] != {reference}:
         raise ValueError(f"BED {path} reference metadata disagrees with --bed-reference")
     profile = {key: next(iter(caller[key])) for key in CALLER_KEYS}
-    profile["basemod-source"] = next(iter(caller["basemod-source"]), "unrecorded")
+    profile["basemod-source"] = "; ".join(sorted(sources)) if sources else "unrecorded"
     min_coverage = integer(profile["min-coverage"], 1, f"BED {path} minimum coverage")
     if any(coverage < min_coverage for coverage, _ in panel.values()):
         raise ValueError(f"BED {path} has calls below its declared minimum coverage")

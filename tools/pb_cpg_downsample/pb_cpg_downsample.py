@@ -279,7 +279,9 @@ def downsample(args):
         log(f"Eligible alignments={eligible_count}; eligible C+m-tagged alignments={tagged_count}")
         run("samtools", "index", eligible_bam)
         full_bed, full_index = pileup(eligible_bam, results, "full", args)
-        full_calls, _, _ = read_bed(results / full_bed, args.contig, no_mask, contig_length, None)
+        full_calls, _, _ = read_bed(
+            results / full_bed, args.contig, no_mask, contig_length, None, allow_multiple_sources=True,
+        )
         if not full_calls:
             raise ValueError("The full-depth BED has no CpG calls to plan downsampling")
         baseline_coverage = median(coverage for coverage, _ in full_calls.values())
@@ -321,7 +323,9 @@ def downsample(args):
                         continue
                     run("samtools", "index", subset)
                     bed, index = pileup(subset, results, run_id, args)
-                    pileup_calls, _, _ = read_bed(results / bed, args.contig, no_mask, contig_length, None)
+                    pileup_calls, _, _ = read_bed(
+                        results / bed, args.contig, no_mask, contig_length, None, allow_multiple_sources=True,
+                    )
                     observed_coverage = median(coverage for coverage, _ in pileup_calls.values()) if pileup_calls else None
                     manifest.writerow((run_id, depth, seed, fraction, observed_coverage, "complete", bed, index, cutoff))
                     write_panel_calls(calls, args, run_id, depth, seed, panel, pileup_calls)

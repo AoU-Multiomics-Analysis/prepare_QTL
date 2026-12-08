@@ -85,6 +85,8 @@ elif name == 'aligned_bam_to_cpg_scores':
         bed.write('##pb-cpg-tools-version=3.0.0\n##pileup-mode=model\n')
         bed.write('##modsites-mode=denovo\n##min-coverage=4\n')
         bed.write(f"##min-mapq={args[args.index('--min-mapq') + 1]}\n")
+        if os.environ.get('STUB_MULTIPLE_BASEMOD_SOURCES'):
+            bed.write('##basemod-source=primrose 1.2.0\n##basemod-source=primrose 1.3.0\n')
         bed.write('#chrom\tbegin\tend\tmod_score\ttype\tcov\n')
         for start, cov in enumerate(cov_values, start=4):
             if prefix.name != 'full' and start == 7 and os.environ.get('STUB_OFF_PANEL_CPG'):
@@ -487,6 +489,16 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(sum(args[0] == "aligned_bam_to_cpg_scores" for args in calls), 1)
         self.assertFalse(any("--subsample" in args for args in calls))
         self.assertFalse((self.directory / "output").exists())
+
+    def test_export_accepts_more_than_one_base_modification_source(self):
+        self.bam.touch()
+        self.bai.touch()
+        env = self.install_stub_tools()
+        env["STUB_MULTIPLE_BASEMOD_SOURCES"] = "1"
+        result = self.run_cli(self.bam, self.bai, "--target-depth", "4", "--seed", "1", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with gzip.open(self.directory / "output/cpg_calls.tsv.gz", "rt", encoding="utf-8") as stream:
+            self.assertEqual(len(list(csv.DictReader(stream, delimiter="\t"))), 8)
 
     def test_header_only_downsample_has_a_track_and_no_median(self):
         self.bam.touch()
