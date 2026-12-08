@@ -37,7 +37,6 @@ workflow PbCpgDownsample {
         File filter_summary = DownsampleAndPileup.filter_summary
         Array[File] combined_beds = DownsampleAndPileup.combined_beds
         Array[File] combined_indexes = DownsampleAndPileup.combined_indexes
-        Array[File] combined_bigwigs = DownsampleAndPileup.combined_bigwigs
     }
 }
 
@@ -89,7 +88,7 @@ task DownsampleAndPileup {
             --seed ~{sep=" --seed " seeds} --threads '~{threads}' --min-mapq '~{min_mapq}' \
             "${extra_args[@]}"
 
-        printf 'stage=pb_cpg_downsample completion_time=%s outputs=output/filter_summary.tsv,output/run_manifest.tsv,combined_tracks\n' \
+        printf 'stage=pb_cpg_downsample completion_time=%s outputs=output/filter_summary.tsv,output/run_manifest.tsv,combined_beds,combined_indexes\n' \
             "$(date -u +%FT%TZ)"
     >>>
 
@@ -98,7 +97,6 @@ task DownsampleAndPileup {
         File filter_summary = "output/filter_summary.tsv"
         Array[File] combined_beds = glob("output/*.combined.bed.gz")
         Array[File] combined_indexes = glob("output/*.combined.bed.gz.tbi")
-        Array[File] combined_bigwigs = glob("output/*.combined.bw")
     }
 
     runtime {

@@ -91,7 +91,8 @@ reads. Runs with the same seed use nested read sets. The achieved aligned depth
 can differ from the target. Use the BED `cov` column for actual per-CpG depth.
 
 The task runs pb-CpG-tools 3.0.0 in model and de novo modes with a minimum CpG
-coverage of four reads. It returns combined BEDs, Tabix indexes, and BigWigs.
+coverage of four reads. It returns one combined BED and its Tabix index for the
+full retained read set and each completed target and seed.
 `filter_summary.tsv` gives the fraction limit and the number of mapped,
 nonsecondary alignment records in the extracted, retained, and possible-NUMT
 BAMs. The two output counts can sum to less than the input count when Himito

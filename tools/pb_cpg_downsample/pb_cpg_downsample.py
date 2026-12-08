@@ -24,7 +24,7 @@ GCS_TOKEN_URL = (
 )
 MANIFEST_FIELDS = (
     "run_id", "target_depth", "seed", "sampling_fraction", "mean_aligned_depth",
-    "status", "combined_bed", "combined_index", "combined_bigwig",
+    "status", "combined_bed", "combined_index",
 )
 
 
@@ -121,18 +121,23 @@ def mean_depth(bam, args):
     return depth
 
 
-def pileup(bam, prefix, args):
-    log(f"Running pb-CpG-tools for {prefix.name}")
-    run(
-        "aligned_bam_to_cpg_scores", "--bam", bam, "--output-prefix", prefix,
-        "--pileup-mode", "model", "--modsites-mode", "denovo",
-        "--min-coverage", str(MIN_CPG_COVERAGE), "--min-mapq", str(args.min_mapq),
-        "--threads", str(args.threads),
-    )
-    files = [prefix.with_suffix(suffix) for suffix in (".combined.bed.gz", ".combined.bed.gz.tbi", ".combined.bw")]
-    if any(not path.is_file() or path.stat().st_size == 0 for path in files):
-        raise ValueError(f"pb-CpG-tools did not produce the combined tracks for {prefix.name}")
-    return tuple(path.name for path in files)
+def pileup(bam, results, run_id, args):
+    log(f"Running pb-CpG-tools for {run_id}")
+    # The caller writes extra tracks. Collect only the combined BED and its index.
+    with tempfile.TemporaryDirectory(prefix="pileup-", dir=results.parent) as directory:
+        prefix = Path(directory) / run_id
+        run(
+            "aligned_bam_to_cpg_scores", "--bam", bam, "--output-prefix", prefix,
+            "--pileup-mode", "model", "--modsites-mode", "denovo",
+            "--min-coverage", str(MIN_CPG_COVERAGE), "--min-mapq", str(args.min_mapq),
+            "--threads", str(args.threads),
+        )
+        files = [prefix.with_suffix(suffix) for suffix in (".combined.bed.gz", ".combined.bed.gz.tbi")]
+        if any(not path.is_file() or path.stat().st_size == 0 for path in files):
+            raise ValueError(f"pb-CpG-tools did not produce the combined BED and index for {run_id}")
+        for path in files:
+            path.rename(results / path.name)
+        return tuple(path.name for path in files)
 
 
 def downsample(args):
@@ -164,7 +169,7 @@ def downsample(args):
         with (results / "run_manifest.tsv").open("w", encoding="utf-8", newline="") as stream:
             manifest = csv.writer(stream, delimiter="\t", lineterminator="\n")
             manifest.writerow(MANIFEST_FIELDS)
-            full_files = pileup(full_bam, results / "full", args)
+            full_files = pileup(full_bam, results, "full", args)
             manifest.writerow(("full", "", "", 1, baseline_depth, "complete", *full_files))
 
             subset = scratch / "subset.bam"
@@ -173,7 +178,7 @@ def downsample(args):
                     run_id = f"depth_{depth}_seed_{seed}"
                     if depth >= baseline_depth:
                         log(f"Skipping {run_id}: target is at or above the full-depth value")
-                        manifest.writerow((run_id, depth, seed, "", "", "skipped_insufficient_depth", "", "", ""))
+                        manifest.writerow((run_id, depth, seed, "", "", "skipped_insufficient_depth", "", ""))
                         continue
                     fraction = depth / baseline_depth
                     log(f"Sampling whole reads for {run_id} at fraction {fraction:.12g}")
@@ -185,12 +190,12 @@ def downsample(args):
                     observed_depth = mean_depth(subset, args)
                     if observed_depth == 0:
                         log(f"No eligible alignments remain for {run_id}")
-                        manifest.writerow((run_id, depth, seed, fraction, 0, "no_eligible_reads", "", "", ""))
+                        manifest.writerow((run_id, depth, seed, fraction, 0, "no_eligible_reads", "", ""))
                         continue
-                    files = pileup(subset, results / run_id, args)
+                    files = pileup(subset, results, run_id, args)
                     manifest.writerow((run_id, depth, seed, fraction, observed_depth, "complete", *files))
         results.rename(output)
-    log("Wrote the Himito summary, run manifest, and combined CpG tracks")
+    log("Wrote the Himito summary, run manifest, and combined CpG BEDs and indexes")
 
 
 def main():

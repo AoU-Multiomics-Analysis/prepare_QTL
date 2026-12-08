@@ -21,7 +21,11 @@ CLI = Path(os.environ.get("PB_CPG_SCRIPT", ROOT / "tools/pb_cpg_downsample/pb_cp
 DESCRIPTOR = ROOT / "workflows/methylation/PbCpgDownsample.wdl"
 GCS_BAM = "gs://private-fixtures/subdir/reads.bam"
 GCS_BAI = "gs://private-fixtures/indexes/reads.bam.bai"
-TRACK_SUFFIXES = (".combined.bed.gz", ".combined.bed.gz.tbi", ".combined.bw")
+TRACK_SUFFIXES = (".combined.bed.gz", ".combined.bed.gz.tbi")
+MANIFEST_FIELDS = [
+    "run_id", "target_depth", "seed", "sampling_fraction", "mean_aligned_depth",
+    "status", "combined_bed", "combined_index",
+]
 STUB_TOOLS = r"""
 import gzip
 import json
@@ -55,7 +59,8 @@ elif name == 'aligned_bam_to_cpg_scores':
     with gzip.open(f'{prefix}.combined.bed.gz', 'wt') as bed:
         bed.write('chrM\t4\t5\t2.1\tTotal\t8\n')
     Path(f'{prefix}.combined.bed.gz.tbi').write_text('index')
-    Path(f'{prefix}.combined.bw').write_text('track')
+    for suffix in ('.combined.bw', '.hap1.bed.gz', '.hap1.bed.gz.tbi', '.hap1.bw'):
+        Path(f'{prefix}{suffix}').write_text('incidental output')
 elif args[0] == 'view' and '-X' in args:
     source, index, contig = args[args.index('-X') + 1:]
     assert contig == 'chrM' and Path(index).is_file(), args
@@ -195,16 +200,28 @@ class WorkflowTest(unittest.TestCase):
 
     def read_manifest(self):
         with (self.directory / "output/run_manifest.tsv").open() as handle:
-            return {row["run_id"]: row for row in csv.DictReader(handle, delimiter="\t")}
+            reader = csv.DictReader(handle, delimiter="\t")
+            self.assertEqual(reader.fieldnames, MANIFEST_FIELDS)
+            rows = list(reader)
+        for row in rows:
+            self.assertEqual(set(row), set(MANIFEST_FIELDS))
+            self.assertNotIn(None, row.values())
+        runs = {row["run_id"]: row for row in rows}
+        self.assertEqual(len(runs), len(rows), "run_manifest.tsv contains duplicate run IDs")
+        return runs
 
     def assert_published_outputs(self, runs, run_ids):
+        output = self.directory / "output"
+        expected_files = {"run_manifest.tsv", "filter_summary.tsv"}
+        self.assertEqual({run_id for run_id, row in runs.items() if row["status"] == "complete"}, set(run_ids))
         for run_id in run_ids:
             row = runs[run_id]
-            self.assertEqual(row["status"], "complete")
-            manifest_files = tuple(row[key] for key in ("combined_bed", "combined_index", "combined_bigwig"))
+            manifest_files = (row["combined_bed"], row["combined_index"])
             self.assertEqual(manifest_files, tuple(run_id + suffix for suffix in TRACK_SUFFIXES))
-            for filename in manifest_files:
-                self.assertTrue((self.directory / "output" / filename).is_file(), filename)
+            expected_files.update(manifest_files)
+        self.assertEqual({item.name for item in output.iterdir()}, expected_files)
+        for filename in expected_files:
+            self.assertTrue((output / filename).is_file(), filename)
 
     def test_terra_command_maps_index_and_streams_one_region(self):
         document = WDL.load(str(DESCRIPTOR))
@@ -212,6 +229,9 @@ class WorkflowTest(unittest.TestCase):
         workflow = document.workflow
         task, = document.tasks
         self.assertEqual(task.name, "DownsampleAndPileup")
+        expected_outputs = {"run_manifest", "filter_summary", "combined_beds", "combined_indexes"}
+        self.assertEqual({decl.name for decl in task.outputs}, expected_outputs)
+        self.assertEqual({decl.name for decl in workflow.outputs}, expected_outputs)
         self.assertTrue(task.parameter_meta["bam"]["localization_optional"])
         self.assertNotIn("localization_optional", task.parameter_meta["bai"])
         self.assertIsInstance(task.available_inputs["bam"].type, WDL.Type.File)
@@ -294,9 +314,7 @@ class WorkflowTest(unittest.TestCase):
             for seed in (3, 11):
                 skipped = runs[f"depth_{depth}_seed_{seed}"]
                 self.assertEqual(skipped["status"], "skipped_insufficient_depth")
-                self.assertEqual(skipped["combined_bed"], "")
-        self.assertEqual({path.name for path in (self.directory / "output").glob("*.bed.gz")},
-                         {run_id + TRACK_SUFFIXES[0] for run_id in complete})
+                self.assertEqual((skipped["combined_bed"], skipped["combined_index"]), ("", ""))
 
         cloud = CloudOutputFiles(self.directory)
         summary = next(decl for decl in task.outputs if decl.name == "filter_summary")
@@ -311,14 +329,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([int(filter_row[key]) for key in (
             "input_alignments", "retained_alignments", "numt_alignments",
         )], [32, 16, 16])
-        discovered = set()
-        for decl in task.outputs:
-            if isinstance(decl.type, WDL.Type.Array) and isinstance(decl.type.item_type, WDL.Type.File):
-                discovered.update(decl.expr.eval(values, cloud).coerce(decl.type).json)
-        self.assertEqual(discovered, {
-            f"gs://execution-outputs/glob-files/{run_id}{suffix}"
-            for run_id in complete for suffix in TRACK_SUFFIXES
-        })
+        for output_name, suffix in zip(("combined_beds", "combined_indexes"), TRACK_SUFFIXES):
+            decl = next(decl for decl in task.outputs if decl.name == output_name)
+            self.assertIsInstance(decl.type, WDL.Type.Array)
+            self.assertIsInstance(decl.type.item_type, WDL.Type.File)
+            discovered = decl.expr.eval(values, cloud).coerce(decl.type).json
+            self.assertCountEqual(discovered, [
+                f"gs://execution-outputs/glob-files/{run_id}{suffix}" for run_id in complete
+            ])
 
     def test_no_file_writes_at_workflow_scope(self):
         document = WDL.load(str(DESCRIPTOR))
@@ -409,7 +427,9 @@ class WorkflowTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         # The lower cutoff discards the high-scoring half of the chrM reads as well as the SA read.
-        self.assertEqual(float(self.read_manifest()[full]["mean_aligned_depth"]), read_count / 2)
+        stricter_runs = self.read_manifest()
+        self.assert_published_outputs(stricter_runs, (full,))
+        self.assertEqual(float(stricter_runs[full]["mean_aligned_depth"]), read_count / 2)
 
 
 if __name__ == "__main__":
