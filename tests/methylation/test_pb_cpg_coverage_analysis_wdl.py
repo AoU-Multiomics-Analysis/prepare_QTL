@@ -55,10 +55,15 @@ class CoverageAnalysisWdlTest(unittest.TestCase):
         for declaration_list in (task.outputs, descriptor.workflow.outputs):
             self.assertEqual({decl.name for decl in declaration_list}, OUTPUTS)
             self.assertTrue(all(isinstance(decl.type, WDL.Type.File) for decl in declaration_list))
+        for scope in (descriptor.workflow, task):
+            boundary = scope.available_inputs["boundary_exclude_bp"]
+            self.assertIsInstance(boundary.type, WDL.Type.Int)
+            self.assertEqual(boundary.expr.literal.value, 500)
         calls = [node for node in descriptor.workflow.body if isinstance(node, WDL.Tree.Call)]
         call, = calls
         self.assertEqual(str(call.inputs["cpg_calls"]), "cpg_calls")
         self.assertEqual(str(call.inputs["run_manifests"]), "run_manifests")
+        self.assertEqual(str(call.inputs["boundary_exclude_bp"]), "boundary_exclude_bp")
 
     def test_cohort_analysis_is_optional_and_uses_the_merged_calls(self):
         self.load_descriptor()
@@ -69,6 +74,12 @@ class CoverageAnalysisWdlTest(unittest.TestCase):
         self.assertEqual(str(analysis.inputs["cpg_calls"]), "MergeCpGCalls.cpg_calls")
         self.assertEqual(str(analysis.inputs["run_manifests"]), "downsample.run_manifest")
         self.assertEqual(str(analysis.inputs["sample_ids"]), "sample_id")
+        boundary = workflow.available_inputs["coverage_analysis_boundary_exclude_bp"]
+        self.assertIsInstance(boundary.type, WDL.Type.Int)
+        self.assertEqual(boundary.expr.literal.value, 500)
+        self.assertEqual(
+            str(analysis.inputs["boundary_exclude_bp"]), "coverage_analysis_boundary_exclude_bp",
+        )
         analysis_outputs = [output for output in workflow.outputs if output.name.startswith("analysis_")]
         self.assertEqual({output.name for output in analysis_outputs}, {
             "analysis_" + name for name in OUTPUTS
@@ -84,13 +95,16 @@ class CoverageAnalysisWdlTest(unittest.TestCase):
                            for index in range(len(manifest_uris))]
         for manifest in local_manifests:
             manifest.touch()
-        incoming = WDL.values_from_json({
+        values = {
             "cpg_calls": call_uri,
             "sample_ids": sample_ids,
             "run_manifests": manifest_uris,
             "docker_image": "fixture:1",
             "target_depth": 8,
-        }, task.available_inputs)
+        }
+        if sample_ids:
+            values["boundary_exclude_bp"] = 0
+        incoming = WDL.values_from_json(values, task.available_inputs)
         writer = LocalWriter("1.0", write_dir=str(root))
         for decl in task.inputs:
             if not incoming.has_binding(decl.name) and decl.expr is not None:
@@ -148,6 +162,8 @@ Rscript() {{ printf '%s\\n' "$@" > r_args.txt; }}
                 args = captured["args"]
                 self.assertEqual(args[args.index("--calls") + 1], str(local_calls))
                 self.assertEqual(args[args.index("--target-depth") + 1], "8")
+                boundary_index = args.index("--boundary-exclude-bp")
+                self.assertEqual(args[boundary_index + 1], "0" if sample_ids else "500")
                 self.assertNotIn("gs://", json.dumps(captured))
                 if sample_ids:
                     self.assertEqual(captured["--sample-ids-file"], sample_ids)

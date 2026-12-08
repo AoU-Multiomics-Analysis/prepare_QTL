@@ -19,7 +19,12 @@ workflow PbCpgDownsampleCohort {
         String? billing_project
         String? coverage_analysis_image
         Int coverage_analysis_target_depth = 10
+        Int coverage_analysis_boundary_exclude_bp = 500
         Int coverage_analysis_memory_gib = 8
+    }
+
+    parameter_meta {
+        coverage_analysis_boundary_exclude_bp: "Number of bases to exclude from each side of the linear mitochondrial reference for the optional coverage analysis. Set to 0 to disable."
     }
 
     call ValidateCohortSampleManifest {
@@ -75,6 +80,7 @@ workflow PbCpgDownsampleCohort {
                 run_manifests = downsample.run_manifest,
                 docker_image = select_first([coverage_analysis_image]),
                 target_depth = coverage_analysis_target_depth,
+                boundary_exclude_bp = coverage_analysis_boundary_exclude_bp,
                 memory_gib = coverage_analysis_memory_gib
         }
     }

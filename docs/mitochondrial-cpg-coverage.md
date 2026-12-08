@@ -61,7 +61,8 @@ For a local run with Python, NumPy, R, dplyr, ggplot2, readr, scales, and tidyr,
 
 ```bash
 python3 tools/mitochondrial_cpg_coverage/analyze_cohort.py \
-  --calls cpg_calls.tsv.gz --target-depth 10 --score-cutoff 41.7 --output-dir results
+  --calls cpg_calls.tsv.gz --target-depth 10 --score-cutoff 41.7 \
+  --boundary-exclude-bp 500 --output-dir results
 Rscript --vanilla tools/mitochondrial_cpg_coverage/scripts/plot_cohort.R results
 ```
 
@@ -71,6 +72,8 @@ The paired manifest lists are optional when only the merged table is available. 
 - **B. Retention versus score exceedance.** Labels mark the minimum observed read depth at each point. Both axes use pooled counts after averaging counts across available seeds within each donor. Bootstrap standard errors resample donors. The dashed guides show fractions equivalent to 0.5, 1, 1.5, and 2 high-scoring CpGs per donor. The default score threshold uses a strict greater-than comparison. Himito Figure 5c used a site modification rate greater than 0.417 for PacBio. The approximate two-CpG guide comes from its age-group means and serves as a reference for the pb-CpG-tools scores. [Himito Figure 5](https://pmc.ncbi.nlm.nih.gov/articles/PMC13655166/#Fig5)
 - **C. Apparent specificity.** The curves show one minus the pooled fraction of calls above each score threshold of 20%, 30%, 40%, and 50%. Minimum and exact observed depth have separate views. The panels beneath them give the number of donors with a scored CpG.
 - **Achieved depth.** A standalone figure groups the draws by the requested target and plots apparent specificity and support by achieved median and achieved mean CpG coverage.
+
+The grey sector in A marks a sensitivity window at the join in the linear mitochondrial reference. By default, it covers 500 bases at each end. A shows all measured CpGs. B, C, and the achieved-depth figure exclude a site if either base of its CpG overlaps the window. These summaries use the same exclusion for the full-depth retention denominator and the downsampled calls. Set `boundary_exclude_bp` in the standalone WDL, `coverage_analysis_boundary_exclude_bp` in the cohort WDL, or `--boundary-exclude-bp` locally. Use zero to include every site in the input panel. The full-depth site table records which CpGs intersect the window. [Mitochondrial reference boundary and alignment](https://gnomad.broadinstitute.org/news/2020-11-gnomad-v3-1-mitochondrial-dna-variants/)
 
 The composite places A, B, and C side by side. The workflow returns the composite PDF and PNG, the three panel PDFs, the achieved-depth PDF, and the TSV tables used to render them. The plots have no generated captions.
 

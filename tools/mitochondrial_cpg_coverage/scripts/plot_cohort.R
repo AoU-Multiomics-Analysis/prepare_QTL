@@ -21,8 +21,9 @@ read_output <- function(filename, ...) {
 }
 
 settings <- read_output("settings.tsv", col_types = cols(.default = col_character()))
-numeric_setting <- function(name, lower, upper = Inf) {
-  value <- as.numeric(settings$value[settings$setting == name])
+numeric_setting <- function(name, lower, upper = Inf, default = NULL) {
+  stored_value <- settings$value[settings$setting == name]
+  value <- if (length(stored_value)) as.numeric(stored_value) else default
   if (length(value) != 1L || !is.finite(value) || value < lower || value > upper) {
     stop("Invalid plot setting ", name)
   }
@@ -32,6 +33,11 @@ numeric_setting <- function(name, lower, upper = Inf) {
 score_cutoff <- numeric_setting("score_cutoff_pct", 0, 100)
 contig_length <- numeric_setting("contig_length", 1)
 min_donors <- numeric_setting("min_donors", 1)
+boundary_exclude_bp <- numeric_setting("boundary_exclude_bp", 0, floor((contig_length - 1) / 2),
+                                       default = 0)
+if (boundary_exclude_bp != floor(boundary_exclude_bp)) {
+  stop("The boundary exclusion must be a whole number of base pairs")
+}
 score_colors <- c("20%" = "#2A63A0", "30%" = "#138075", "40%" = "#98702B", "50%" = "#8B343A")
 score_values <- as.numeric(sub("%", "", names(score_colors)))
 ink <- "#263039"
@@ -88,11 +94,26 @@ make_circos <- function(sites) {
   ring_scores <- seq(0, max_ring_score, length.out = 3)
   radius_at <- function(score) inner + (outer - inner) * score / max_ring_score
 
+  boundary_layer <- if (boundary_exclude_bp > 0) {
+    # Negative coordinates continue around the origin from the end of chrM.
+    arc <- angle_at(seq(-boundary_exclude_bp, boundary_exclude_bp, length.out = 121))
+    sector <- tibble(angle = c(arc, rev(arc)), radius = rep(c(outer, inner), each = length(arc))) |>
+      mutate(x = radius * cos(angle), y = radius * sin(angle))
+    boundary_label <- paste0("±", format(boundary_exclude_bp, trim = TRUE, scientific = FALSE), " bp excluded")
+    list(
+      geom_polygon(data = sector, aes(x, y), fill = "#DEE4E8"),
+      annotate("text", x = 0, y = 1.32, label = boundary_label, color = slate, size = 2.4)
+    )
+  }
+
   stems <- sites |>
     mutate(angle = angle_at((begin + end) / 2),
            x = inner * cos(angle), y = inner * sin(angle),
            end_x = radius_at(mean_score_pct) * cos(angle),
-           end_y = radius_at(mean_score_pct) * sin(angle))
+           end_y = radius_at(mean_score_pct) * sin(angle),
+           excluded = boundary_exclude_bp > 0 &
+             (begin < boundary_exclude_bp | begin + 2 > contig_length - boundary_exclude_bp),
+           stem_color = if_else(excluded, "#697B89", burnt))
   rings <- crossing(score = ring_scores, angle = seq(0, 2 * pi, length.out = 361)) |>
     mutate(x = radius_at(score) * cos(angle), y = radius_at(score) * sin(angle))
   tick_positions <- pretty(c(0, contig_length), n = 8)
@@ -114,10 +135,12 @@ make_circos <- function(sites) {
            label = paste0(format(score, trim = TRUE), "%"))
 
   ggplot() +
+    boundary_layer +
     geom_path(data = rings, aes(x, y, group = score), color = "#CCD5DC", linewidth = 0.27) +
-    geom_segment(data = stems, aes(x, y, xend = end_x, yend = end_y),
-                 color = burnt, alpha = 0.58, linewidth = 0.18) +
-    geom_point(data = stems, aes(end_x, end_y), color = burnt, alpha = 0.70, size = 0.34) +
+    geom_segment(data = stems, aes(x, y, xend = end_x, yend = end_y, color = stem_color),
+                 alpha = 0.58, linewidth = 0.18) +
+    geom_point(data = stems, aes(end_x, end_y, color = stem_color), alpha = 0.70, size = 0.34) +
+    scale_color_identity() +
     geom_segment(data = ticks, aes(x, y, xend = end_x, yend = end_y),
                  color = slate, linewidth = 0.31) +
     geom_text(data = ticks, aes(label_x, label_y, label = label, hjust = label_justify),
@@ -128,7 +151,8 @@ make_circos <- function(sites) {
              fontface = "bold", size = 4.9) +
     annotate("text", x = 0, y = -0.14, label = "Full-depth mean\nmethylation",
              color = slate, size = 2.55, lineheight = 0.9) +
-    coord_fixed(xlim = c(-1.40, 1.40), ylim = c(-1.29, 1.29), expand = FALSE, clip = "off") +
+    coord_fixed(xlim = c(-1.40, 1.40), ylim = c(-1.29, if (boundary_exclude_bp > 0) 1.39 else 1.29),
+                expand = FALSE, clip = "off") +
     labs(tag = "A") +
     theme_void(base_family = "sans") +
     theme(plot.tag = element_text(size = 12, face = "bold", color = ink),

@@ -13,8 +13,13 @@ workflow PbCpgCoverageAnalysis {
         Int bootstrap = 4000
         Int bootstrap_seed = 2026
         Int contig_length = 16569
+        Int boundary_exclude_bp = 500
         Int memory_gib = 8
         Int disk_gib = 20
+    }
+
+    parameter_meta {
+        boundary_exclude_bp: "Number of bases to exclude from each side of the linear mitochondrial reference. Set to 0 to disable."
     }
 
     call AnalyzeCpGCoverage {
@@ -30,6 +35,7 @@ workflow PbCpgCoverageAnalysis {
             bootstrap = bootstrap,
             bootstrap_seed = bootstrap_seed,
             contig_length = contig_length,
+            boundary_exclude_bp = boundary_exclude_bp,
             memory_gib = memory_gib,
             disk_gib = disk_gib
     }
@@ -64,6 +70,7 @@ task AnalyzeCpGCoverage {
         Int bootstrap = 4000
         Int bootstrap_seed = 2026
         Int contig_length = 16569
+        Int boundary_exclude_bp = 500
         Int memory_gib = 8
         Int disk_gib = 20
     }
@@ -110,6 +117,7 @@ task AnalyzeCpGCoverage {
             --score-cutoff '~{score_cutoff}' --max-coverage '~{max_coverage}' \
             --min-donors '~{min_donors}' --bootstrap '~{bootstrap}' \
             --bootstrap-seed '~{bootstrap_seed}' --contig-length '~{contig_length}' \
+            --boundary-exclude-bp '~{boundary_exclude_bp}' \
             "${metadata_args[@]}"
         Rscript --vanilla /opt/mitochondrial-cpg-coverage/scripts/plot_cohort.R analysis
 

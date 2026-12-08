@@ -19,6 +19,7 @@ SCORE_CUTOFFS = (20.0, 30.0, 40.0, 50.0)
 RUN_FIELDS = ("run_id", "target_depth", "seed")
 HIMITO_CUTOFF_FIELD = "himito_fraction_max_methylation"
 DEPTH_FIELDS = {"mean_aligned_depth", "median_cpg_coverage"}
+BOUNDARY_EXCLUDE_BP = 500
 COMPLETE = "complete"
 EMPTY = "no_eligible_reads"
 SKIPPED = "skipped_insufficient_depth"
@@ -140,12 +141,21 @@ def manifest_statuses(sample_ids, manifest_list, calls, panels):
     return statuses, next(iter(depth_bases)), "unrecorded" if cutoff is None else cutoff
 
 
-def available_arms(calls, statuses):
+def boundary_sites(panels, width, contig_length):
+    # CpG BED rows are one base, but eligibility requires the entire two-base motif.
+    return {
+        begin for sites in panels.values() for begin in sites
+        if begin < width or begin + 2 > contig_length - width
+    }
+
+
+def available_arms(calls, statuses, panels, excluded):
     arms = defaultdict(lambda: defaultdict(list))
     for key, status in statuses.items():
         donor, target, _ = key
-        if target is not None and status in AVAILABLE:
-            arms[target][donor].append(tuple(calls.get(key, {}).values()))
+        if target is not None and status in AVAILABLE and panels[donor]:
+            sites = calls.get(key, {})
+            arms[target][donor].append(tuple(call for begin, call in sites.items() if begin not in excluded))
     return arms
 
 
@@ -201,7 +211,7 @@ def bootstrap_errors(full, retained, high, supported, reps, seed):
 
 def panel_tables(draws, panels, thresholds, args):
     if not any(draw for per_donor in draws.values() for draw in per_donor):
-        raise ValueError("The selected target-depth arm has no exported CpG calls")
+        raise ValueError("The selected target-depth arm has no CpG calls to score after boundary exclusion")
     start = min(depth for per_donor in draws.values() for draw in per_donor for depth, _ in draw)
     stop = args.max_coverage
     if stop < start:
@@ -255,12 +265,15 @@ def panel_tables(draws, panels, thresholds, args):
     return panel_a, panel_b
 
 
-def full_depth_sites(contig, panels):
+def full_depth_sites(contig, panels, excluded):
     scores = defaultdict(list)
     for panel in panels.values():
         for begin, (_, score) in panel.items():
             scores[begin].append(score)
-    return [(contig, begin, begin + 1, len(values), float(np.mean(values))) for begin, values in sorted(scores.items())]
+    return [
+        (contig, begin, begin + 1, len(values), float(np.mean(values)), str(begin in excluded).lower())
+        for begin, values in sorted(scores.items())
+    ]
 
 
 def depth_statistics(depths, method):
@@ -311,19 +324,21 @@ def arm_tables(arms, panels, thresholds):
     return coverage_rows, specificity_rows
 
 
-def run_status_rows(calls, statuses, using_manifests):
+def run_status_rows(calls, statuses, using_manifests, excluded):
     counts = defaultdict(list)
     for key, status in statuses.items():
         donor, target, _ = key
-        site_count = len(calls.get(key, {}))
+        sites = calls.get(key, {})
+        site_count = len(sites)
         if not using_manifests:
             category = "observed_calls_only"
         else:
             category = "complete_empty" if status == COMPLETE and not site_count else status
-        counts[(target if target is not None else 0, category)].append((donor, site_count))
+        retained_count = site_count - len(sites.keys() & excluded)
+        counts[(target if target is not None else 0, category)].append((donor, site_count, retained_count))
     return [
-        (target or "full", status, len({donor for donor, _ in entries}), len(entries),
-         sum(site_count for _, site_count in entries))
+        (target or "full", status, len({donor for donor, _, _ in entries}), len(entries),
+         sum(site_count for _, site_count, _ in entries), sum(retained for _, _, retained in entries))
         for (target, status), entries in sorted(counts.items())
     ]
 
@@ -346,6 +361,8 @@ def analyze(args):
         raise ValueError("The score cutoff must be a percent between 0 and 100")
     if min(args.target_depth, args.max_coverage, args.min_donors) < 1 or args.contig_length < 2:
         raise ValueError("Target, coverage, support, and contig length must be positive")
+    if args.boundary_exclude_bp < 0 or args.boundary_exclude_bp * 2 >= args.contig_length:
+        raise ValueError("Boundary exclusion must be nonnegative and leave an interior between the two windows")
     if args.bootstrap < 0 or args.bootstrap == 1 or args.bootstrap_seed < 0:
         raise ValueError("Use zero or at least two bootstrap replicates and a nonnegative seed")
 
@@ -355,12 +372,19 @@ def analyze(args):
     else:
         statuses = dict.fromkeys(calls, COMPLETE)
         depth_basis = cutoff = "unrecorded"
-    arms = available_arms(calls, statuses)
+    excluded = boundary_sites(panels, args.boundary_exclude_bp, args.contig_length)
+    masked_panels = {
+        donor: {begin: call for begin, call in sites.items() if begin not in excluded}
+        for donor, sites in panels.items()
+    }
+    if not any(masked_panels.values()):
+        raise ValueError("Boundary exclusion removes every full-depth CpG")
+    arms = available_arms(calls, statuses, masked_panels, excluded)
     if args.target_depth not in arms:
-        raise ValueError("The selected target-depth arm has no available draws")
+        raise ValueError("The selected target-depth arm has no available draws with a retained full-depth panel")
     thresholds = sorted(set((*SCORE_CUTOFFS, args.score_cutoff)))
-    panel_a, panel_b = panel_tables(arms[args.target_depth], panels, thresholds, args)
-    arm_coverage, arm_specificity = arm_tables(arms, panels, thresholds)
+    panel_a, panel_b = panel_tables(arms[args.target_depth], masked_panels, thresholds, args)
+    arm_coverage, arm_specificity = arm_tables(arms, masked_panels, thresholds)
     args.output_dir.mkdir(parents=True, exist_ok=False)
     tables = {
         "panel_a.tsv": (
@@ -373,7 +397,9 @@ def analyze(args):
             "depth_kind coverage score_cutoff_pct exceedance_donors sites high_sites specificity "
             "specificity_donor_weighted raw_calls raw_high_calls", panel_b,
         ),
-        "full_depth_sites.tsv": ("chrom begin end donors mean_score_pct", full_depth_sites(contig, panels)),
+        "full_depth_sites.tsv": (
+            "chrom begin end donors mean_score_pct excluded_boundary", full_depth_sites(contig, panels, excluded),
+        ),
         "arm_coverage.tsv": (
             "cohort target_depth donors draws reference_donors retention median_depth_p10 median_depth_center "
             "median_depth_p90 mean_depth_p10 mean_depth_center mean_depth_p90 median_depth_min median_depth_max "
@@ -385,13 +411,21 @@ def analyze(args):
             arm_specificity,
         ),
         "run_status.tsv": (
-            "target_depth status donors draws calls", run_status_rows(calls, statuses, bool(args.sample_ids_file)),
+            "target_depth status donors draws calls calls_after_boundary_exclusion",
+            run_status_rows(calls, statuses, bool(args.sample_ids_file), excluded),
         ),
         "settings.tsv": (
             "setting value", (
                 ("contig", contig), ("contig_length", args.contig_length), ("target_depth", args.target_depth),
                 ("score_cutoff_pct", args.score_cutoff), ("score_comparison", "strictly_greater"),
                 ("max_coverage", args.max_coverage), ("min_donors", args.min_donors),
+                ("boundary_exclude_bp", args.boundary_exclude_bp), ("boundary_excluded_sites", len(excluded)),
+                ("boundary_excluded_full_depth_calls",
+                 sum(len(sites.keys() & excluded) for sites in panels.values())),
+                ("boundary_excluded_downsample_calls", sum(
+                    len(sites.keys() & excluded) for (_, target, _), sites in calls.items() if target is not None
+                )),
+                ("boundary_excluded_donors", sum(not sites for sites in masked_panels.values())),
                 ("bootstrap", args.bootstrap), ("bootstrap_seed", args.bootstrap_seed),
                 ("run_status_source", "run_manifests" if args.sample_ids_file else "observed_calls_only"),
                 ("sampling_depth_basis", depth_basis), (HIMITO_CUTOFF_FIELD, cutoff), ("donors", len(panels)),
@@ -414,6 +448,8 @@ def main():
     parser.add_argument("--bootstrap", type=int, default=4000)
     parser.add_argument("--bootstrap-seed", type=int, default=2026)
     parser.add_argument("--contig-length", type=int, default=16569)
+    parser.add_argument("--boundary-exclude-bp", type=int, default=BOUNDARY_EXCLUDE_BP,
+                        help="Exclude CpGs touching this many reference bases at either end; use 0 to disable")
     parser.add_argument("--sample-ids-file", type=Path)
     parser.add_argument("--run-manifests-file", type=Path)
     try:

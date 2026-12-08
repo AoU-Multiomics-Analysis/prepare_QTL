@@ -53,7 +53,7 @@ def write_fixture(fixtures):
         rows = []
         for (target, seed), sites in draws.items():
             run = run_id(target, seed)
-            calls.extend((donor, run, target, seed, "chrM", begin, begin + 1, depth, score)
+            calls.extend((donor, run, target, seed, "chrM", begin + 1000, begin + 1001, depth, score)
                          for begin, depth, score in sites)
             # The analysis consumes the manifest as metadata. It never opens its embedded BED paths.
             rows.append((run, target, seed, "complete", f"gs://test/{run}.bed.gz", target or 45, 0.2))
@@ -79,10 +79,10 @@ class CohortFiguresTest(unittest.TestCase):
         self.directory = Path(scratch.name)
         write_fixture(self.directory)
 
-    def run_summary(self, use_manifests=True):
+    def run_summary(self, *options, use_manifests=True, output="results"):
         command = [
             sys.executable, str(SCRIPT), "--calls", str(self.directory / "calls.tsv"),
-            "--output-dir", str(self.directory / "results"), "--bootstrap", "40", "--min-donors", "2",
+            "--output-dir", str(self.directory / output), "--bootstrap", "40", "--min-donors", "2", *options,
         ]
         if use_manifests:
             command.extend(("--sample-ids-file", str(self.directory / "sample_ids.txt"),
@@ -107,10 +107,10 @@ class CohortFiguresTest(unittest.TestCase):
         self.assertEqual(float(exact["sites"]), 0.5)
         self.assertEqual(float(exact["specificity"]), 1)
         circos = {int(row["begin"]): row for row in read_rows(output / "full_depth_sites.tsv")}
-        self.assertEqual(float(circos[10]["mean_score_pct"]), 40)
-        self.assertEqual(int(circos[10]["donors"]), 2)
-        self.assertEqual(float(circos[60]["mean_score_pct"]), 95)
-        self.assertEqual(int(circos[60]["donors"]), 1)
+        self.assertEqual(float(circos[1010]["mean_score_pct"]), 40)
+        self.assertEqual(int(circos[1010]["donors"]), 2)
+        self.assertEqual(float(circos[1060]["mean_score_pct"]), 95)
+        self.assertEqual(int(circos[1060]["donors"]), 1)
 
     def test_run_manifests_distinguish_unavailable_draws(self):
         result = self.run_summary()
@@ -135,6 +135,75 @@ class CohortFiguresTest(unittest.TestCase):
         self.assertEqual(float(first["retention"]), 4 / 6)
         settings = {row["setting"]: row["value"] for row in read_rows(output / "settings.tsv")}
         self.assertEqual(settings["run_status_source"], "observed_calls_only")
+
+    def test_boundary_exclusion_applies_to_the_whole_cpg_and_preserves_scores(self):
+        # At a width of 500 the retained interior is [500, 16069).
+        edge_sites = (499, 500, 16067, 16068)
+        with (self.directory / "calls.tsv").open("a", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+            for run, target, seed, depth in (("full", None, None, 50), ("depth_10_seed_1", 10, 1, 8)):
+                writer.writerows(("one", run, target, seed, "chrM", begin, begin + 1, depth, 80)
+                                 for begin in edge_sites)
+                writer.writerow(("edge", run, target, seed, "chrM", 499, 500, depth, 80))
+        edge_manifest = self.directory / "edge run manifest.tsv"
+        write_tsv(edge_manifest, MANIFEST_HEADER, (
+            ("full", "", "", "complete", "gs://test/full.bed.gz", 50, 0.2),
+            ("depth_10_seed_1", 10, 1, "complete", "gs://test/draw.bed.gz", 8, 0.2),
+        ))
+        for name, entry in (("sample_ids.txt", "edge"), ("run_manifests.txt", str(edge_manifest))):
+            with (self.directory / name).open("a", encoding="utf-8") as stream:
+                stream.write(entry + "\n")
+
+        result = self.run_summary()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.directory / "results"
+        circos = {int(row["begin"]): row for row in read_rows(output / "full_depth_sites.tsv")}
+        self.assertEqual([circos[begin]["excluded_boundary"] for begin in edge_sites],
+                         ["true", "false", "false", "true"])
+        self.assertEqual(float(circos[499]["mean_score_pct"]), 80)
+        self.assertEqual(int(circos[499]["donors"]), 2)
+        tradeoff = read_rows(output / "panel_a.tsv")[0]
+        self.assertEqual(int(tradeoff["donors"]), 2)
+        self.assertEqual(float(tradeoff["full_depth_sites"]), 8)
+        self.assertEqual(float(tradeoff["retained_sites"]), 4)
+        self.assertEqual(float(tradeoff["high_sites"]), 2.5)
+        specificity = next(row for row in read_rows(output / "panel_b.tsv")
+                           if (row["depth_kind"], row["coverage"], row["score_cutoff_pct"])
+                           == ("Minimum", "4", "41.7"))
+        self.assertEqual(float(specificity["sites"]), 4)
+        self.assertEqual(float(specificity["specificity"]), 1 - 2.5 / 4)
+        achieved = next(row for row in read_rows(output / "arm_coverage.tsv")
+                        if (row["cohort"], row["target_depth"]) == ("available", "10"))
+        self.assertEqual(float(achieved["retained_sites"]), 4)
+        self.assertEqual(int(achieved["reference_donors"]), 3)
+        status = next(row for row in read_rows(output / "run_status.tsv")
+                      if (row["target_depth"], row["status"]) == ("10", "complete"))
+        self.assertEqual(int(status["draws"]), 3)
+        self.assertEqual(int(status["calls"]), 9)
+        self.assertEqual(int(status["calls_after_boundary_exclusion"]), 6)
+        settings = {row["setting"]: row["value"] for row in read_rows(output / "settings.tsv")}
+        self.assertEqual(settings["boundary_exclude_bp"], "500")
+        self.assertEqual(settings["boundary_excluded_sites"], "2")
+        self.assertEqual(settings["boundary_excluded_full_depth_calls"], "3")
+        self.assertEqual(settings["boundary_excluded_downsample_calls"], "3")
+        self.assertEqual(settings["boundary_excluded_donors"], "1")
+
+        unmasked = self.run_summary("--boundary-exclude-bp", "0", output="unmasked")
+        self.assertEqual(unmasked.returncode, 0, unmasked.stderr)
+        row = read_rows(self.directory / "unmasked" / "panel_a.tsv")[0]
+        self.assertEqual(int(row["donors"]), 3)
+        self.assertEqual(float(row["full_depth_sites"]), 11)
+        self.assertEqual(float(row["retained_sites"]), 6)
+        self.assertEqual(float(row["high_sites"]), 4.5)
+
+    def test_rejects_invalid_boundary_windows_and_all_empty_panels(self):
+        for width, expected_error in ((-1, "leave an interior"), (8285, "leave an interior"),
+                                      (1200, "removes every full-depth CpG")):
+            with self.subTest(width=width):
+                result = self.run_summary("--boundary-exclude-bp", str(width))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected_error, result.stderr)
+                self.assertFalse((self.directory / "results").exists())
 
     def test_rejects_mixed_manifests_and_localization_failures(self):
         path = self.directory / "two run manifest.tsv"

@@ -11,5 +11,5 @@ RUN micromamba install --yes --name base --strict-channel-priority \
 
 COPY --chmod=0755 tools/mitochondrial_cpg_coverage/analyze_cohort.py /opt/mitochondrial-cpg-coverage/
 COPY --chmod=0644 tools/pb_cpg_downsample/cpg_calls.py /opt/mitochondrial-cpg-coverage/
-COPY --chmod=0644 tools/mitochondrial_cpg_coverage/scripts/plot_cohort.R /opt/mitochondrial-cpg-coverage/scripts/
+COPY --chmod=0755 tools/mitochondrial_cpg_coverage/scripts/plot_cohort.R /opt/mitochondrial-cpg-coverage/scripts/
 CMD ["python3", "/opt/mitochondrial-cpg-coverage/analyze_cohort.py", "--help"]
