@@ -667,6 +667,7 @@ workflow_groups:
   - workflows/methylation/MethBat_profile_segments.wdl
   - workflows/methylation/PbCpgDownsample.wdl
   - workflows/methylation/PbCpgDownsampleCohort.wdl
+  - workflows/methylation/PbCpgCoverageAnalysis.wdl
   stages: []
   policy: external_images_manual
 - paths:

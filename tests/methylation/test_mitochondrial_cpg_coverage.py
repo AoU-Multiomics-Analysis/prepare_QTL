@@ -13,6 +13,7 @@ import unittest
 
 MODULE = Path(__file__).resolve().parents[2] / "tools" / "mitochondrial_cpg_coverage"
 HEADER = "#chrom\tbegin\tend\tmod_score\ttype\tcov\n"
+HEADER_WITH_DISCRETIZED = "#chrom\tbegin\tend\tdiscretized_mod_score\tmod_score\ttype\tcov\n"
 BED_ROWS = {
     "one_full": [(10, 99, 40), (20, 2, 40), (30, 2, 40), (40, 2, 40)],
     "two_full": [(10, 99, 40), (20, 3, 40), (30, 3, 40), (40, 3, 40), (50, 3, 40)],
@@ -48,9 +49,14 @@ def write_fixture(directory):
         with gzip.open(directory / f"{name}.combined.bed.gz", "wt", encoding="utf-8") as bed:
             bed.write("##pb-cpg-tools-version=3.0.0\n##pileup-mode=model\n##modsites-mode=denovo\n")
             bed.write("##min-coverage=4\n##min-mapq=1\n##basemod-source=synthetic\n")
-            bed.write(HEADER)
-            for begin, score, coverage in rows:
-                bed.write(f"chrM\t{begin}\t{begin + 1}\t{score}\tTotal\t{coverage}\n")
+            if name == "one_full":
+                bed.write(HEADER_WITH_DISCRETIZED)
+                for begin, score, coverage in rows:
+                    bed.write(f"chrM\t{begin}\t{begin + 1}\t2.50\t{score}\tTotal\t{coverage}\n")
+            else:
+                bed.write(HEADER)
+                for begin, score, coverage in rows:
+                    bed.write(f"chrM\t{begin}\t{begin + 1}\t{score}\tTotal\t{coverage}\n")
 
     with (directory / "runs.tsv").open("w", newline="", encoding="utf-8") as stream:
         manifest = csv.writer(stream, delimiter="\t", lineterminator="\n")
@@ -95,6 +101,7 @@ class CalibrationTest(unittest.TestCase):
         for failure, expected in (("reuse", "reuses a completed BED"),
                                   ("contig", "unexpected contig"),
                                   ("caller", "caller settings differ"),
+                                  ("score", "discretized_mod_score must be between 0 and 100"),
                                   ("mask", "contig length")):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as scratch:
                 directory = Path(scratch)
@@ -108,6 +115,12 @@ class CalibrationTest(unittest.TestCase):
                     with gzip.open(bed, "rt", encoding="utf-8") as source:
                         content = source.read()
                     content = content.replace("chrM\t", "chr1\t") if failure == "contig" else content.replace("##min-mapq=1", "##min-mapq=20")
+                    with gzip.open(bed, "wt", encoding="utf-8") as target:
+                        target.write(content)
+                if failure == "score":
+                    bed = directory / "one_full.combined.bed.gz"
+                    with gzip.open(bed, "rt", encoding="utf-8") as source:
+                        content = source.read().replace("\t2.50\t", "\t101\t")
                     with gzip.open(bed, "wt", encoding="utf-8") as target:
                         target.write(content)
                 if failure == "mask":
@@ -177,9 +190,11 @@ class CalibrationTest(unittest.TestCase):
             self.assertEqual(keyed_calls[("one", "depth_8_seed_1", "30")], {
                 "donor_id": "one", "run_id": "depth_8_seed_1", "target_depth": "8", "seed": "1",
                 "chrom": "chrM", "begin": "30", "end": "31", "coverage": "10", "mod_score": "8.0",
+                "discretized_mod_score": "",
             })
             full = keyed_calls[("one", "full", "30")]
             self.assertEqual((full["target_depth"], full["seed"], full["coverage"]), ("", "", "40"))
+            self.assertEqual((full["mod_score"], full["discretized_mod_score"]), ("2.0", "2.50"))
             (summary,) = [row for row in rows(output / "tail.tsv") if int(row["coverage"]) == 8]
             self.assertEqual(float(summary["p95"]), 17)
             self.assertEqual(float(summary["p99"]), 17)

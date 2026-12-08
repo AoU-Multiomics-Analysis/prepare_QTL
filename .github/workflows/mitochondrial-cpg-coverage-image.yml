@@ -1,0 +1,168 @@
+name: Build and test the mitochondrial CpG coverage image
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/mitochondrial_cpg_coverage/Dockerfile
+      - tools/mitochondrial_cpg_coverage/analyze_cohort.py
+      - tools/mitochondrial_cpg_coverage/scripts/plot_cohort.R
+      - tools/pb_cpg_downsample/cpg_calls.py
+  push:
+    branches: [main]
+    paths:
+      - tools/mitochondrial_cpg_coverage/Dockerfile
+      - tools/mitochondrial_cpg_coverage/analyze_cohort.py
+      - tools/mitochondrial_cpg_coverage/scripts/plot_cohort.R
+      - tools/pb_cpg_downsample/cpg_calls.py
+
+permissions:
+  contents: read
+
+jobs:
+  smoke_mitochondrial_cpg_coverage_image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the coverage analysis image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: tools/mitochondrial_cpg_coverage/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: mitochondrial-cpg-coverage:test
+      - name: Generate the figures and tables inside the image
+        run: |
+          set -euo pipefail
+          container=$(docker create -v "$GITHUB_WORKSPACE:/work:ro" -w /work mitochondrial-cpg-coverage:test \
+            bash -euc '
+              python3 tests/methylation/test_mitochondrial_cohort_figures.py
+              python3 tests/methylation/test_mitochondrial_cohort_figures.py \
+                --fixture-dir /tmp/fixture --with-discretized-scores
+              python3 /opt/mitochondrial-cpg-coverage/analyze_cohort.py \
+                --calls /tmp/fixture/calls.tsv --output-dir /tmp/analysis \
+                --target-depth 10 --min-donors 1 --bootstrap 8 \
+                --sample-ids-file /tmp/fixture/sample_ids.txt \
+                --run-manifests-file /tmp/fixture/run_manifests.txt
+              Rscript --vanilla /opt/mitochondrial-cpg-coverage/scripts/plot_cohort.R /tmp/analysis
+              cd /tmp/analysis
+              for output in coverage_calibration.pdf coverage_calibration.png methylation_circos.pdf \
+                donor_score_histogram.pdf retention_tradeoff.pdf specificity.pdf achieved_depth.pdf \
+                panel_a.tsv panel_b.tsv full_depth_sites.tsv full_depth_donor_means.tsv donor_score_histogram.tsv \
+                pooled_specificity.tsv arm_coverage.tsv arm_specificity.tsv run_status.tsv settings.tsv; do
+                test -s "$output"
+              done
+            ')
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker start --attach "$container"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+          mkdir "$RUNNER_TEMP/cpg-coverage-results"
+          docker cp "$container:/tmp/analysis/." "$RUNNER_TEMP/cpg-coverage-results/"
+      - name: Check the rendered PDFs and pooled source data
+        run: |
+          set -euo pipefail
+          if ! command -v pdfinfo >/dev/null || ! command -v pdftotext >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends poppler-utils
+          fi
+          cd "$RUNNER_TEMP/cpg-coverage-results"
+          for pdf in coverage_calibration.pdf methylation_circos.pdf donor_score_histogram.pdf specificity.pdf; do
+            pdfinfo "$pdf" | awk '$1 == "Pages:" && $2 == 1 { single = 1 } END { exit !single }'
+          done
+          pdftotext -layout specificity.pdf specificity.txt
+          for label in 'Exact (pooled)' 'Minimum (pooled)' '99%'; do
+            grep -Fq "$label" specificity.txt
+          done
+          pdftotext -layout methylation_circos.pdf circos.txt
+          for label in 'METAFORA' 'chrM error estimate (%)' 'All scored CpGs' '95%+ support'; do
+            grep -Fq "$label" circos.txt
+          done
+          python3 - <<'PY'
+          import csv
+          import math
+
+          with open("full_depth_donor_means.tsv", encoding="utf-8", newline="") as handle:
+              reader = csv.DictReader(handle, delimiter="\t")
+              assert reader.fieldnames == ["site_set", "scored_cpgs", "mean_score_pct",
+                                            "metafora_scored_cpgs", "metafora_error_pct"], reader.fieldnames
+              donor_means = list(reader)
+          assert {row["site_set"] for row in donor_means} == {"all", "supported"}, donor_means
+          supported = sorted((int(row["scored_cpgs"]), float(row["mean_score_pct"]))
+                             for row in donor_means if row["site_set"] == "supported")
+          assert supported == [(2, 30.0), (2, 50.5)], supported
+          all_sites = sorted((int(row["scored_cpgs"]), float(row["mean_score_pct"]))
+                             for row in donor_means if row["site_set"] == "all")
+          assert [count for count, _ in all_sites] == [3, 3], all_sites
+          assert math.isclose(all_sites[0][1], 121 / 3) and math.isclose(all_sites[1][1], 155 / 3), all_sites
+          expected_errors = {
+              ("all", 155 / 3): (3, (25 * 50 / 52 + 50 * 80 / 82) / 3),
+              ("all", 121 / 3): (3, (10 * 42 / 44 + 30 * 50 / 52) / 3),
+              ("supported", 30.0): (2, 25 * 50 / 52 / 2),
+              ("supported", 50.5): (2, 10 * 42 / 44 / 2),
+          }
+          for row in donor_means:
+              count, error = expected_errors[(row["site_set"], float(row["mean_score_pct"]))]
+              assert int(row["metafora_scored_cpgs"]) == count, row
+              assert math.isclose(float(row["metafora_error_pct"]), error), row
+
+          with open("donor_score_histogram.tsv", encoding="utf-8", newline="") as handle:
+              histogram = list(csv.DictReader(handle, delimiter="\t"))
+          assert {row["target_depth"] for row in histogram} == {"", "10", "12"}, histogram
+          with open("pooled_specificity.tsv", encoding="utf-8", newline="") as handle:
+              pooled = list(csv.DictReader(handle, delimiter="\t"))
+          minimum = next(row for row in pooled if row["depth_kind"] == "Minimum"
+                         and int(row["coverage"]) == 8 and float(row["score_cutoff_pct"]) == 40)
+          assert float(minimum["sites"]) == 5.5 and int(minimum["raw_calls"]) == 7, minimum
+          assert int(minimum["exceedance_donors"]) == 2, minimum
+          PY
+      - name: Save the tested image for publishing
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          docker save mitochondrial-cpg-coverage:test | gzip -1 > "$RUNNER_TEMP/mitochondrial-cpg-coverage-image.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: mitochondrial-cpg-coverage-image
+          path: ${{ runner.temp }}/mitochondrial-cpg-coverage-image.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  publish_mitochondrial_cpg_coverage_image:
+    if: github.event_name == 'push'
+    needs: smoke_mitochondrial_cpg_coverage_image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mitochondrial-cpg-coverage-image
+          path: ${{ runner.temp }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the tested image and record its immutable reference
+        run: |
+          set -euo pipefail
+          docker load -i "$RUNNER_TEMP/mitochondrial-cpg-coverage-image.tar.gz"
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$repository:mitochondrial-cpg-coverage-${GITHUB_SHA}"
+          docker tag mitochondrial-cpg-coverage:test "$tag"
+          docker push "$tag"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'GHCR returned an invalid manifest digest for %s\n' "$tag" >&2
+            exit 1
+          fi
+          printf 'CpG coverage analysis WDL image input: %s@%s\n' "$repository" "$digest" >> "$GITHUB_STEP_SUMMARY"

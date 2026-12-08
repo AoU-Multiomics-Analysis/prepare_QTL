@@ -1,6 +1,7 @@
 version 1.0
 
 import "PbCpgDownsample.wdl" as single
+import "PbCpgCoverageAnalysis.wdl" as analysis
 
 workflow PbCpgDownsampleCohort {
     input {
@@ -16,6 +17,14 @@ workflow PbCpgDownsampleCohort {
         Int memory_gib = 8
         Int disk_gib = 20
         String? billing_project
+        String? coverage_analysis_image
+        Int coverage_analysis_target_depth = 10
+        Int coverage_analysis_boundary_exclude_bp = 500
+        Int coverage_analysis_memory_gib = 8
+    }
+
+    parameter_meta {
+        coverage_analysis_boundary_exclude_bp: "Number of bases to exclude from each side of the linear mitochondrial reference for the optional coverage analysis. Set to 0 to disable."
     }
 
     call ValidateCohortSampleManifest {
@@ -63,6 +72,19 @@ workflow PbCpgDownsampleCohort {
             disk_gib = disk_gib
     }
 
+    if (defined(coverage_analysis_image)) {
+        call analysis.AnalyzeCpGCoverage {
+            input:
+                cpg_calls = MergeCpGCalls.cpg_calls,
+                sample_ids = sample_id,
+                run_manifests = downsample.run_manifest,
+                docker_image = select_first([coverage_analysis_image]),
+                target_depth = coverage_analysis_target_depth,
+                boundary_exclude_bp = coverage_analysis_boundary_exclude_bp,
+                memory_gib = coverage_analysis_memory_gib
+        }
+    }
+
     output {
         Array[String] sample_ids = sample_id
         Array[File] run_manifests = downsample.run_manifest
@@ -70,6 +92,23 @@ workflow PbCpgDownsampleCohort {
         Array[Array[File]] combined_beds = downsample.combined_beds
         Array[Array[File]] combined_indexes = downsample.combined_indexes
         File cpg_calls = MergeCpGCalls.cpg_calls
+        File? analysis_coverage_calibration_pdf = AnalyzeCpGCoverage.coverage_calibration_pdf
+        File? analysis_coverage_calibration_png = AnalyzeCpGCoverage.coverage_calibration_png
+        File? analysis_methylation_circos_pdf = AnalyzeCpGCoverage.methylation_circos_pdf
+        File? analysis_donor_score_histogram_pdf = AnalyzeCpGCoverage.donor_score_histogram_pdf
+        File? analysis_retention_tradeoff_pdf = AnalyzeCpGCoverage.retention_tradeoff_pdf
+        File? analysis_specificity_pdf = AnalyzeCpGCoverage.specificity_pdf
+        File? analysis_achieved_depth_pdf = AnalyzeCpGCoverage.achieved_depth_pdf
+        File? analysis_panel_a = AnalyzeCpGCoverage.panel_a
+        File? analysis_panel_b = AnalyzeCpGCoverage.panel_b
+        File? analysis_full_depth_sites = AnalyzeCpGCoverage.full_depth_sites
+        File? analysis_full_depth_donor_means = AnalyzeCpGCoverage.full_depth_donor_means
+        File? analysis_donor_score_histogram = AnalyzeCpGCoverage.donor_score_histogram
+        File? analysis_pooled_specificity = AnalyzeCpGCoverage.pooled_specificity
+        File? analysis_arm_coverage = AnalyzeCpGCoverage.arm_coverage
+        File? analysis_arm_specificity = AnalyzeCpGCoverage.arm_specificity
+        File? analysis_run_status = AnalyzeCpGCoverage.run_status
+        File? analysis_settings = AnalyzeCpGCoverage.settings
     }
 }
 

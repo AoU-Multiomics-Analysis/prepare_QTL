@@ -47,11 +47,37 @@ The Terra workflow runs Himito before downsampling and defaults to `fraction_max
 
 ## Merged CpG table
 
-`cpg_calls.tsv.gz` has one row for each observed call on the donor's NUMT-masked full-depth panel. It includes the full-depth calls and the calls from each completed draw. The columns are `donor_id`, `run_id`, `target_depth`, `seed`, `chrom`, `begin`, `end`, `coverage`, and `mod_score`.
+`cpg_calls.tsv.gz` has one row for each observed call on the donor's NUMT-masked full-depth panel. It includes the full-depth calls and the calls from each completed draw. The columns are `donor_id`, `run_id`, `target_depth`, `seed`, `chrom`, `begin`, `end`, `coverage`, `mod_score`, and `discretized_mod_score`.
 
-`begin` and `end` preserve the zero-based, half-open one-base span in the source BED. `coverage` is the observed BED `cov`. `mod_score` is the methylation score in percent. The full-depth rows have `run_id=full` and blank values for `target_depth` and `seed`. Use the input run manifest with this table to account for runs or sites with missing calls.
+`begin` and `end` preserve the zero-based, half-open one-base span in the source BED. `coverage` is the observed BED `cov`. Both score fields are percentages. `mod_score` is the model score. `discretized_mod_score` preserves the score from the combined BED and is blank when the source does not include it. The full-depth rows have `run_id=full` and blank values for `target_depth` and `seed`. Use the input run manifest with this table to account for runs or sites with missing calls.
 
 The Terra downsampling workflow also emits the table directly. Supply its `numt_mask` input to apply the same position mask during export. The standalone analysis uses the BEDs and manifests to calculate the summary statistics and plots.
+
+## Figures from the cohort call table
+
+Run [PbCpgCoverageAnalysis](../workflows/methylation/PbCpgCoverageAnalysis.wdl) with `cpg_calls` from the cohort workflow and a published mitochondrial analysis image in `docker_image`. Pass the corresponding `sample_ids` and `run_manifests` arrays in the same order so the analysis can verify the Himito filter and count eligible draws with no emitted sites. To generate figures at the end of a new cohort run, set its optional `coverage_analysis_image` input. The analysis uses the existing merged table and requires no BAM inputs. Set `fraction_max_methylation=0.2` in the downsampling workflow to reproduce the filter setting of the 100-donor example.
+
+For a local run with Python, NumPy, R, dplyr, ggplot2, readr, scales, and tidyr, use the merged table directly.
+
+```bash
+python3 tools/mitochondrial_cpg_coverage/analyze_cohort.py \
+  --calls cpg_calls.tsv.gz --target-depth 10 --score-cutoff 41.7 \
+  --boundary-exclude-bp 500 --output-dir results
+Rscript --vanilla tools/mitochondrial_cpg_coverage/scripts/plot_cohort.R results
+```
+
+The paired manifest lists are optional when only the merged table is available. In that case, the analysis uses the draws represented by emitted calls and records that availability was inferred. The merged table already applies any configured NUMT interval mask. The reporting workflow calculates its full-depth panel from that table.
+
+- **A. Full-depth CpG tracks and background estimates.** `methylation_circos.pdf` shows three tracks at each CpG. The outer orange band shows the mean pb-CpG-tools `mod_score`. The middle blue band shows the number of donors with a scored call. The inner purple band shows mean read depth among those donors. Each track starts at zero along its inner edge. The histogram shows one METAFORA-style chrM error estimate per donor for each site set. One set uses all CpGs scored for the donor. The other uses their calls at CpGs scored in at least 95% of full-depth donors. Both sets include eligible sites in the grey window. [METAFORA Figure 3C calculation](https://github.com/tjense25/METAFORA/blob/d0d72aaf16a2ac2945b3a4a8e1a41fd77c8dfcd6/paper_scripts/Mitochondria_error_rate_analysis.R#L8-L16)
+- **B. Donor score distributions.** `donor_score_histogram.pdf` shows the percentage of scored donors in each bin, by target and at full depth. For each donor and draw, divide the count of CpGs above the score cutoff by the count of scored CpGs. The score comparison is strict (`>`). Give each scored donor equal weight within a target by averaging across that donor's scored draws. The upper tick labels show percentages of scored CpGs. For the approximate counts below, take the median number of scored CpGs within each donor, then the median across donors in that target. `donor_score_histogram.tsv` keeps the full set of nonempty bins. The plot groups values of 3% or more into one bin.
+- **C. Observed specificity.** `specificity.pdf` shows the percentage of scored CpG calls at or below each plotted cutoff (20%, 30%, 40%, and 50%). Pool all downsampling targets by actual per-CpG read depth. Exact includes calls at that depth. Minimum includes calls at that depth or higher. Average counts across available seeds within each donor and target before pooling. Both views label 99% and set their other y-axis ticks independently. `pooled_specificity.tsv` includes the weighted and raw counts. The lower plots count distinct donors at each coverage. Open points indicate fewer than `min_donors` scored donors. The rate describes the filtered native chrM background. An assay false-positive estimate requires independently verified unmethylated material.
+- **Companion figures.** `retention_tradeoff.pdf` uses the selected `target_depth` and `score_cutoff`. `achieved_depth.pdf` groups draws by target and shows support and rates by achieved median and mean CpG coverage. The retained source tables `panel_a.tsv` and `panel_b.tsv` describe the selected arm. `arm_coverage.tsv` and `arm_specificity.tsv` describe the target groups. The pooled C table includes every observed depth. The `max_coverage` input bounds the selected-arm summaries.
+
+For each donor and set in A, calculate `discretized_mod_score × coverage / (coverage + 2)` for each call with a discretized score. Take the arithmetic mean of those values. This applies the METAFORA formula to the workflow's de novo CpG calls. The estimate describes the background signal after the configured read and site filters. `full_depth_donor_means.tsv` records both the raw mean and the METAFORA-style estimate, with each contributing CpG count and without donor identifiers. When a donor has no discretized calls in a set, leave their estimate blank. If the entire full-depth table lacks discretized scores, the histogram displays the unadjusted means and labels the axis accordingly.
+
+The grey sector in A marks a sensitivity window at the join in the linear mitochondrial reference. By default, it covers 500 bases at each end. A shows all measured CpGs. B, C, and the achieved-depth figure exclude a site if either base of its CpG overlaps the window. These summaries use the same exclusion for the full-depth retention denominator and the downsampled calls. Set `boundary_exclude_bp` in the standalone WDL, `coverage_analysis_boundary_exclude_bp` in the cohort WDL, or `--boundary-exclude-bp` locally. Use zero to include every site in the input panel. `full_depth_sites.tsv` records the per-site scores, donor counts, mean observed coverage, and boundary flags. [Mitochondrial reference boundary and alignment](https://gnomad.broadinstitute.org/news/2020-11-gnomad-v3-1-mitochondrial-dna-variants/)
+
+The composite places A, B, and C side by side. The workflow returns `coverage_calibration.pdf` and `coverage_calibration.png`, the individual and companion PDFs, and the source TSVs. The optional cohort step exposes the same outputs with an `analysis_` prefix.
 
 ## Synthetic verification
 

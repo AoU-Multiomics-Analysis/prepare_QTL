@@ -259,9 +259,10 @@ def summarize(args):
             panel_calls = panel.intersection(pileup)
             mask_counts[run.arm]["calls_on_full_panel"] += len(panel_calls)
             for site in sorted(panel_calls):
-                coverage, score = pileup[site]
+                coverage, score, discretized_score = pileup[site]
                 calls.writerow((
                     run.donor, run.run_id, run.target, run.seed, args.contig, site, site + 1, coverage, score,
+                    discretized_score,
                 ))
                 caps[min(coverage, args.max_cutoff)] += 1
                 if run.target is not None:
