@@ -6,11 +6,13 @@ on:
     paths:
       - tools/pb_cpg_downsample/Dockerfile
       - tools/pb_cpg_downsample/pb_cpg_downsample.py
+      - tools/pb_cpg_downsample/cpg_calls.py
   push:
     branches: [main]
     paths:
       - tools/pb_cpg_downsample/Dockerfile
       - tools/pb_cpg_downsample/pb_cpg_downsample.py
+      - tools/pb_cpg_downsample/cpg_calls.py
 
 permissions:
   contents: read

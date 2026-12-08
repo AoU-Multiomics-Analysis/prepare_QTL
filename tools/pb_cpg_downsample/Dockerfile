@@ -54,4 +54,5 @@ FROM pb-cpg-runtime
 COPY --from=himito-builder /tmp/himito/target/release/Himito /opt/conda/bin/Himito
 RUN Himito --version
 COPY --chmod=0755 pb_cpg_downsample.py /opt/pb-cpg-downsample/pb_cpg_downsample.py
+COPY --chmod=0644 cpg_calls.py /opt/pb-cpg-downsample/cpg_calls.py
 CMD ["python", "/opt/pb-cpg-downsample/pb_cpg_downsample.py", "--help"]

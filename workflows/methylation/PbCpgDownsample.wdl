@@ -9,6 +9,8 @@ workflow PbCpgDownsample {
         String bai_sha256
         String alignment_scope
         Boolean sa_tags_preserved
+        String sample_id = "sample"
+        File? numt_mask
         String contig = "chrM"
         Float fraction_max_methylation = 1.0
         Array[Int]+ target_depths = [4, 6, 8, 10, 12, 15, 20, 30]
@@ -29,6 +31,8 @@ workflow PbCpgDownsample {
             bai_sha256 = bai_sha256,
             alignment_scope = alignment_scope,
             sa_tags_preserved = sa_tags_preserved,
+            sample_id = sample_id,
+            numt_mask = numt_mask,
             contig = contig,
             fraction_max_methylation = fraction_max_methylation,
             target_depths = target_depths,
@@ -43,6 +47,7 @@ workflow PbCpgDownsample {
     output {
         File run_manifest = DownsampleAndPileup.run_manifest
         File filter_summary = DownsampleAndPileup.filter_summary
+        File cpg_calls = DownsampleAndPileup.cpg_calls
         Array[File] combined_beds = DownsampleAndPileup.combined_beds
         Array[File] combined_indexes = DownsampleAndPileup.combined_indexes
     }
@@ -57,6 +62,8 @@ task DownsampleAndPileup {
         String bai_sha256
         String alignment_scope
         Boolean sa_tags_preserved
+        String sample_id
+        File? numt_mask
         String contig
         Float fraction_max_methylation
         Array[Int]+ target_depths
@@ -75,6 +82,8 @@ task DownsampleAndPileup {
         bai_sha256: "SHA-256 of the supplied BAI bytes"
         alignment_scope: "Must be whole-genome so Himito can use nuclear supplementary alignments"
         sa_tags_preserved: "Must be true when the source BAM's original SA tags were preserved, including when no nuclear SA tag entries are present"
+        sample_id: "Sample identifier in the merged CpG call table"
+        numt_mask: "Optional BED of NUMT intervals in the mitochondrial reference coordinates, applied to the merged CpG call table"
         contig: "Exact sequence name in the BAM header"
         fraction_max_methylation: "Maximum methylated fraction for Himito Filter, from 0 to 1. At 1, the methylation rule removes no reads."
         target_depths: "Approximate target median CpG coverage values; the read fraction is target divided by median cov in the full eligible BED"
@@ -93,30 +102,36 @@ task DownsampleAndPileup {
         bam_identity='~{sub(bam_identity, "'", "'\"'\"'")}'
         bai_sha256='~{sub(bai_sha256, "'", "'\"'\"'")}'
         alignment_scope='~{sub(alignment_scope, "'", "'\"'\"'")}'
+        sample_id='~{sub(sample_id, "'", "'\"'\"'")}'
+        mask_path='~{if defined(numt_mask) then sub("~{select_first([numt_mask])}", "'", "'\"'\"'") else ""}'
         contig='~{sub(contig, "'", "'\"'\"'")}'
         billing='~{sub(select_first([billing_project, ""]), "'", "'\"'\"'")}'
         extra_args=()
         if [[ -n "$billing" ]]; then
             extra_args+=(--billing-project "$billing")
         fi
+        if [[ -n "$mask_path" ]]; then
+            extra_args+=(--numt-mask "$mask_path")
+        fi
 
         python3 /opt/pb-cpg-downsample/pb_cpg_downsample.py \
             --bam "$bam_path" --bai "$bai_path" --contig "$contig" \
             --bam-identity "$bam_identity" --bai-sha256 "$bai_sha256" \
-            --alignment-scope "$alignment_scope" \
+            --alignment-scope "$alignment_scope" --sample-id "$sample_id" \
             --sa-tags-preserved '~{if sa_tags_preserved then "true" else "false"}' \
             --fraction-max-methylation '~{fraction_max_methylation}' \
             --target-depth ~{sep=" --target-depth " target_depths} \
             --seed ~{sep=" --seed " seeds} --threads '~{threads}' --min-mapq '~{min_mapq}' \
             "${extra_args[@]}"
 
-        printf 'stage=pb_cpg_downsample completion_time=%s outputs=output/filter_summary.tsv,output/run_manifest.tsv,combined_beds,combined_indexes\n' \
+        printf 'stage=pb_cpg_downsample completion_time=%s outputs=output/filter_summary.tsv,output/run_manifest.tsv,output/cpg_calls.tsv.gz,combined_beds,combined_indexes\n' \
             "$(date -u +%FT%TZ)"
     >>>
 
     output {
         File run_manifest = "output/run_manifest.tsv"
         File filter_summary = "output/filter_summary.tsv"
+        File cpg_calls = "output/cpg_calls.tsv.gz"
         Array[File] combined_beds = glob("output/*.combined.bed.gz")
         Array[File] combined_indexes = glob("output/*.combined.bed.gz.tbi")
     }

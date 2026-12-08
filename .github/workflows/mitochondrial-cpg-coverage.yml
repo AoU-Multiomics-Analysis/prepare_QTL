@@ -1,0 +1,39 @@
+name: Mitochondrial CpG coverage checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/mitochondrial_cpg_coverage/**
+      - tools/pb_cpg_downsample/cpg_calls.py
+      - tests/methylation/test_mitochondrial_cpg_coverage.py
+      - .github/workflows/mitochondrial-cpg-coverage.yml
+  push:
+    branches: [main]
+    paths:
+      - tools/mitochondrial_cpg_coverage/**
+      - tools/pb_cpg_downsample/cpg_calls.py
+      - tests/methylation/test_mitochondrial_cpg_coverage.py
+      - .github/workflows/mitochondrial-cpg-coverage.yml
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic_coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install R and plotting packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core r-cran-dplyr \
+            r-cran-ggplot2 r-cran-patchwork r-cran-readr r-cran-scales r-cran-tidyr
+      - name: Test synthetic CpG coverage and the merged table
+        run: python -m unittest discover -s tests/methylation -p test_mitochondrial_cpg_coverage.py -v
