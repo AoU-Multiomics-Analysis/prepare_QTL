@@ -36,7 +36,10 @@ import os
 from pathlib import Path
 import sys
 
-mode, source, *regions = sys.argv[1:]
+mode, indexed_source, *regions = sys.argv[1:]
+source, delimiter, index = indexed_source.partition("##idx##")
+if not delimiter or index != source + ".tbi":
+    sys.exit("fixture expected the explicit colocated Tabix index")
 if "://" in source:
     fixture = json.loads(os.environ.get("TABIX_REMOTE_URIS", "{}")).get(source)
     if fixture is None:
@@ -56,6 +59,8 @@ with gzip.open(path, "rt") as stream:
 if mode == "-l":
     print("\n".join(sorted({row.split("\t")[0] for row in rows if not row.startswith("#")})))
 elif mode == "-h" and len(regions) == 1:
+    if os.environ.get("TABIX_MISSING_EOF"):
+        print(f"[W::bgzf_read_block] No BGZF EOF marker; file '{path}' may be truncated", file=sys.stderr)
     for row in rows:
         if row.startswith("#") or row.split("\t")[0] == regions[0]:
             sys.stdout.write(row)
@@ -343,10 +348,21 @@ class CpgStatisticsFixtureTest(unittest.TestCase):
 
     def test_contig_alias_is_not_silently_accepted_as_a_zero_coverage_donor(self):
         good = self.bed("good", [(CHROM, 10, 8, 20)])
-        alias = self.bed("alias", [("21", 10, 8, 20)])
-        result = self.run_stager(self.manifest([("A", good), ("B", alias)]), build=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertRegex(result.stdout + result.stderr, r"(?i)(alias|alternative|contig|chromosome)")
+        for alias_name in ("21", "NC_000021.9", "NC_000021"):
+            with self.subTest(alias=alias_name):
+                alias = self.bed("alias", [(alias_name, 10, 8, 20)])
+                result = self.run_stager(self.manifest([("A", good), ("B", alias)]), build=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Contig naming mismatch for chr21", result.stderr)
+                self.assert_no_results()
+
+    def test_tabix_rejects_a_missing_bgzf_eof_warning(self):
+        bed = self.bed("missing eof", [(CHROM, 10, 8, 20)])
+        self.env["TABIX_MISSING_EOF"] = "1"
+        result = self.run_stager(self.manifest([("A", bed)]), build=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Tabix reports a missing BGZF EOF marker", result.stderr)
+        self.assertNotIn(str(bed), result.stderr)
         self.assert_no_results()
 
     def test_mock_gcs_indexed_reads_use_service_identity_and_billing_project(self):
@@ -394,6 +410,7 @@ class CpgStatisticsFixtureTest(unittest.TestCase):
         zero_bytes.touch()
         for bed in (repeated, truncated, truncated_empty, zero_bytes):
             with self.subTest(bed=bed):
+                self.output = self.root / f"out-{bed.name}"
                 result = self.run_reducer([bed])
                 self.assertNotEqual(result.returncode, 0)
                 self.assert_no_results()
@@ -451,6 +468,34 @@ class CpgStatisticsFixtureTest(unittest.TestCase):
         self.assertEqual(call["chrom"], CHROM)
         self.assertEqual(call["donors_by_min_reads"], [1, 1, 0, 0])
         self.assertEqual(call["median_depth_all"], 4)
+
+    @unittest.skipUnless(shutil.which("tabix") and shutil.which("bgzip"), "real tabix and bgzip required")
+    def test_real_tabix_rejects_stale_index_with_a_nonempty_partial_slice(self):
+        bed = self.bed("stale", [(CHROM, 10, 8, 20)], real=True)
+        with bed.open("ab") as compressed:
+            subprocess.run(["bgzip", "-c"], input=f"{CHROM}\t20\t21\t30\tTotal\t10\t3\t7\t30\n".encode(),
+                           stdout=compressed, check=True)
+        old_time = bed.stat().st_mtime - 60
+        os.utime(f"{bed}.tbi", (old_time, old_time))
+
+        result = self.run_stager(self.manifest([("A", bed)]), real=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Tabix index is older than the combined BED", result.stderr)
+        self.assertNotIn(str(bed), result.stderr)
+        self.assert_no_results()
+
+    @unittest.skipUnless(shutil.which("tabix") and shutil.which("bgzip"), "real tabix and bgzip required")
+    def test_real_tabix_uses_tbi_when_csi_also_exists(self):
+        bed = self.bed("both indexes", [("chr22", 10, 8, 20)], real=True, index=False)
+        subprocess.run(["tabix", "-C", "-p", "bed", str(bed)], check=True)
+        self.bed("both indexes", [(CHROM, 10, 8, 20)], real=True)
+        os.utime(f"{bed}.csi", None)
+
+        result = self.run_stager(self.manifest([("A", bed)]), real=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (call,), metadata = self.results()
+        self.assertEqual(metadata["donors"], 1)
+        self.assertEqual(call["begin"], 10)
 
     @unittest.skipUnless(shutil.which("tabix") and shutil.which("bgzip"), "real tabix and bgzip required")
     def test_real_tabix_stages_headerless_model_beds(self):

@@ -74,19 +74,22 @@ public:
     }
 
     void require_compressed() {
-        if (gzdirect(file_)) {
+        if (fs::file_size(path_) == 0 || gzdirect(file_)) {
             throw std::runtime_error("Expected a gzip-compressed BED slice in " + path_ + ".");
         }
     }
 
     std::size_t read(void* destination, unsigned int bytes) {
         const int count = gzread(file_, destination, bytes);
-        if (count <= 0) {
+        if (count < static_cast<int>(bytes)) {
             int status = Z_OK;
             const char* detail = gzerror(file_, &status);
             if (count < 0 || (status != Z_OK && status != Z_STREAM_END)) {
                 throw std::runtime_error("Could not read " + path_ + ": " + detail);
             }
+        }
+        if (count == 0) {
+            finish();
         }
         return static_cast<std::size_t>(count);
     }

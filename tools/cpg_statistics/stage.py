@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Lock
 import time
 
@@ -25,6 +25,7 @@ METADATA_URL = (
 )
 MAX_DEPTH = 2**32 - 1
 TABIX_TIMEOUT_SECONDS = 15 * 60
+TABIX_DIAGNOSTIC_LIMIT = 16 * 1024
 
 
 def local_file(value, label):
@@ -68,9 +69,14 @@ def read_manifest(value):
                     raise ValueError(f"Unexpected manifest header at row {number}")
                 header_seen = True
                 continue
-            if len(row) not in (2, 3) or not IDENTIFIER.fullmatch(row[0]):
+            if len(row) not in (2, 3):
                 raise ValueError(f"Manifest row {number} requires an identifier, a filename and optional labels")
             identifier, filename = row[:2]
+            if not IDENTIFIER.fullmatch(identifier):
+                raise ValueError(
+                    f"Invalid donor identifier at manifest row {number}. Start with an ASCII letter or digit "
+                    "and use only ASCII letters, digits, underscores, periods, or hyphens"
+                )
             if identifier in seen_ids:
                 raise ValueError(f"Duplicate donor identifier at manifest row {number}")
             try:
@@ -144,22 +150,45 @@ class GcsTokens:
 
 def contig_key(contig):
     name = contig.removeprefix("chr")
-    return "MT" if name in ("M", "MT", "NC_012920", "NC_012920.1") else name
+    if name in ("M", "MT", "NC_012920", "NC_012920.1"):
+        return "MT"
+    accession = re.fullmatch(r"NC_0000(0[1-9]|1[0-9]|2[0-4])(?:\.[0-9]+)?", name)
+    if accession:
+        chromosome = int(accession[1])
+        return {23: "X", 24: "Y"}.get(chromosome, str(chromosome))
+    return name
 
 
 class ContigMismatch(ValueError):
     pass
 
 
+def run_tabix(arguments, work, env, stdout=subprocess.PIPE):
+    # Keep stderr private. A diagnostic can include the input object path.
+    with TemporaryFile(dir=work) as diagnostics:
+        result = subprocess.run(["tabix", *arguments], cwd=work, env=env, stdout=stdout,
+                                stderr=diagnostics, timeout=TABIX_TIMEOUT_SECONDS)
+        diagnostics.seek(0)
+        message = diagnostics.read(TABIX_DIAGNOSTIC_LIMIT + 1).lower()
+    if b"the index file is older than the data file" in message:
+        raise ValueError("Tabix index is older than the combined BED")
+    if b"eof marker is absent" in message or b"no bgzf eof marker" in message:
+        raise ValueError("Tabix reports a missing BGZF EOF marker")
+    if len(message) > TABIX_DIAGNOSTIC_LIMIT or b"[e::" in message:
+        raise ValueError("Tabix reported a read error")
+    result.check_returncode()
+    return result.stdout
+
+
 def fetch_slice(source, chromosome, output, work, env):
     raw = work / "slice.bed"
-    options = {"cwd": work, "env": env, "stderr": subprocess.DEVNULL, "timeout": TABIX_TIMEOUT_SECONDS}
+    indexed_source = f"{source}##idx##{source}.tbi"
     with raw.open("wb") as handle:
-        subprocess.run(["tabix", "-h", source, chromosome], stdout=handle, check=True, **options)
+        run_tabix(["-h", indexed_source, chromosome], work, env, stdout=handle)
     with raw.open("rb") as handle:
         has_calls = any(line.strip() and not line.startswith(b"#") for line in handle)
     if not has_calls:
-        contigs = subprocess.check_output(["tabix", "-l", source], text=True, **options).splitlines()
+        contigs = run_tabix(["-l", indexed_source], work, env).decode().splitlines()
         if chromosome in contigs:
             raise ValueError(f"The tabix index lists {chromosome} but the query returned no calls")
         if any(contig_key(name) == contig_key(chromosome) for name in contigs):
