@@ -112,6 +112,62 @@ class CohortFiguresTest(unittest.TestCase):
         self.assertEqual(float(circos[1060]["mean_score_pct"]), 95)
         self.assertEqual(int(circos[1060]["donors"]), 1)
 
+    def test_pooled_specificity_averages_available_seeds_and_counts_unique_donors(self):
+        result = self.run_summary("--max-coverage", "8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = {(row["depth_kind"], int(row["coverage"]), float(row["score_cutoff_pct"])): row
+                for row in read_rows(self.directory / "results" / "pooled_specificity.tsv")}
+
+        minimum = rows["Minimum", 8, 40]
+        self.assertEqual(int(minimum["exceedance_donors"]), 2)
+        self.assertEqual(float(minimum["sites"]), 5.5)
+        self.assertEqual(float(minimum["high_sites"]), 3)
+        self.assertEqual(int(minimum["raw_calls"]), 7)
+        self.assertEqual(int(minimum["raw_high_calls"]), 4)
+        self.assertAlmostEqual(float(minimum["specificity"]), 1 - 3 / 5.5)
+        self.assertAlmostEqual(float(minimum["specificity_donor_weighted"]), 5 / 12)
+
+        exact = rows["Exact", 8, 50]
+        self.assertEqual(int(exact["raw_calls"]), 2)
+        self.assertEqual(float(exact["sites"]), 1.5)
+        self.assertEqual(float(exact["specificity"]), 1)
+        self.assertEqual(max(coverage for _, coverage, _ in rows), 17)
+        self.assertEqual(float(rows["Exact", 17, 40]["sites"]), 0.5)
+
+    def test_donor_histograms_weight_scored_draws_and_include_full_depth(self):
+        with (self.directory / "calls.tsv").open("a", encoding="utf-8") as stream:
+            stream.write("one\tdepth_10_seed_3\t10\t3\tchrM\t1010\t1011\t8\t40\n")
+        with (self.directory / "one run manifest.tsv").open("a", encoding="utf-8") as stream:
+            stream.write("depth_10_seed_3\t10\t3\tcomplete\tgs://test/draw.bed.gz\t8\t0.2\n")
+        result = self.run_summary()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [row for row in read_rows(self.directory / "results" / "donor_score_histogram.tsv")
+                if float(row["score_cutoff_pct"]) == 40]
+        counts = {(row["target_depth"], int(row["bin"])): float(row["donors"]) for row in rows}
+        self.assertEqual({key: value for key, value in counts.items() if key[0] == "10"},
+                         {("10", 0): 0.5, ("10", 201): 1, ("10", 401): 0.5})
+        self.assertEqual({key: value for key, value in counts.items() if key[0] == ""},
+                         {("", 134): 1, ("", 267): 1})
+        self.assertTrue(all(int(row["scored_donors"]) == 2 for row in rows))
+        self.assertEqual({float(row["median_scored_cpgs"]) for row in rows if row["target_depth"] == "10"},
+                         {1.75})
+
+    def test_donor_histograms_keep_exact_quarter_percent_edges_and_uncapped_tail(self):
+        calls = []
+        for size, highs in ((400, 1), (401, 1), (100, 3)):
+            for target, seed in ((None, None), (10, 1)):
+                calls.extend((str(size), run_id(target, seed), target, seed, "chrM", 1000 + i, 1001 + i, 8,
+                              41 if i < highs else 40) for i in range(size))
+        write_tsv(self.directory / "calls.tsv", CALL_HEADER, calls)
+        result = self.run_summary(use_manifests=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = {(float(row["lower_pct"]), float(row["upper_pct"])): float(row["donors"])
+                for row in read_rows(self.directory / "results" / "donor_score_histogram.tsv")
+                if row["target_depth"] == "10" and float(row["score_cutoff_pct"]) == 40}
+        self.assertEqual(rows, {(0, 0.25): 1, (0.25, 0.5): 1, (3, 3.25): 1})
+        settings = {row["setting"]: row["value"] for row in read_rows(self.directory / "results" / "settings.tsv")}
+        self.assertEqual(float(settings["histogram_bin_width_pct"]), 0.25)
+
     def test_run_manifests_distinguish_unavailable_draws(self):
         result = self.run_summary()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -172,6 +228,12 @@ class CohortFiguresTest(unittest.TestCase):
                            == ("Minimum", "4", "41.7"))
         self.assertEqual(float(specificity["sites"]), 4)
         self.assertEqual(float(specificity["specificity"]), 1 - 2.5 / 4)
+        pooled = next(row for row in read_rows(output / "pooled_specificity.tsv")
+                      if (row["depth_kind"], row["coverage"], row["score_cutoff_pct"]) == ("Exact", "8", "40.0"))
+        self.assertEqual(int(pooled["raw_calls"]), 4)
+        self.assertEqual(float(pooled["sites"]), 2.5)
+        histogram = read_rows(output / "donor_score_histogram.tsv")
+        self.assertTrue(all(int(row["scored_donors"]) == 2 for row in histogram))
         achieved = next(row for row in read_rows(output / "arm_coverage.tsv")
                         if (row["cohort"], row["target_depth"]) == ("available", "10"))
         self.assertEqual(float(achieved["retained_sites"]), 4)

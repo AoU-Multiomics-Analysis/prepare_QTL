@@ -95,12 +95,15 @@ workflow PbCpgDownsampleCohort {
         File? analysis_coverage_calibration_pdf = AnalyzeCpGCoverage.coverage_calibration_pdf
         File? analysis_coverage_calibration_png = AnalyzeCpGCoverage.coverage_calibration_png
         File? analysis_methylation_circos_pdf = AnalyzeCpGCoverage.methylation_circos_pdf
+        File? analysis_donor_score_histogram_pdf = AnalyzeCpGCoverage.donor_score_histogram_pdf
         File? analysis_retention_tradeoff_pdf = AnalyzeCpGCoverage.retention_tradeoff_pdf
         File? analysis_specificity_pdf = AnalyzeCpGCoverage.specificity_pdf
         File? analysis_achieved_depth_pdf = AnalyzeCpGCoverage.achieved_depth_pdf
         File? analysis_panel_a = AnalyzeCpGCoverage.panel_a
         File? analysis_panel_b = AnalyzeCpGCoverage.panel_b
         File? analysis_full_depth_sites = AnalyzeCpGCoverage.full_depth_sites
+        File? analysis_donor_score_histogram = AnalyzeCpGCoverage.donor_score_histogram
+        File? analysis_pooled_specificity = AnalyzeCpGCoverage.pooled_specificity
         File? analysis_arm_coverage = AnalyzeCpGCoverage.arm_coverage
         File? analysis_arm_specificity = AnalyzeCpGCoverage.arm_specificity
         File? analysis_run_status = AnalyzeCpGCoverage.run_status

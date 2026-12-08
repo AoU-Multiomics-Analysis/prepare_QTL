@@ -39,8 +39,9 @@ jobs:
       - name: Generate the figures and tables inside the image
         run: |
           set -euo pipefail
-          docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -w /work mitochondrial-cpg-coverage:test \
+          container=$(docker create -v "$GITHUB_WORKSPACE:/work:ro" -w /work mitochondrial-cpg-coverage:test \
             bash -euc '
+              python3 tests/methylation/test_mitochondrial_cohort_figures.py
               python3 tests/methylation/test_mitochondrial_cohort_figures.py --fixture-dir /tmp/fixture
               python3 /opt/mitochondrial-cpg-coverage/analyze_cohort.py \
                 --calls /tmp/fixture/calls.tsv --output-dir /tmp/analysis \
@@ -50,11 +51,45 @@ jobs:
               Rscript --vanilla /opt/mitochondrial-cpg-coverage/scripts/plot_cohort.R /tmp/analysis
               cd /tmp/analysis
               for output in coverage_calibration.pdf coverage_calibration.png methylation_circos.pdf \
-                retention_tradeoff.pdf specificity.pdf achieved_depth.pdf panel_a.tsv panel_b.tsv \
-                full_depth_sites.tsv arm_coverage.tsv arm_specificity.tsv run_status.tsv settings.tsv; do
+                donor_score_histogram.pdf retention_tradeoff.pdf specificity.pdf achieved_depth.pdf \
+                panel_a.tsv panel_b.tsv full_depth_sites.tsv donor_score_histogram.tsv \
+                pooled_specificity.tsv arm_coverage.tsv arm_specificity.tsv run_status.tsv settings.tsv; do
                 test -s "$output"
               done
-            '
+            ')
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker start --attach "$container"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+          mkdir "$RUNNER_TEMP/cpg-coverage-results"
+          docker cp "$container:/tmp/analysis/." "$RUNNER_TEMP/cpg-coverage-results/"
+      - name: Check the rendered PDFs and pooled source data
+        run: |
+          set -euo pipefail
+          if ! command -v pdfinfo >/dev/null || ! command -v pdftotext >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends poppler-utils
+          fi
+          cd "$RUNNER_TEMP/cpg-coverage-results"
+          for pdf in coverage_calibration.pdf methylation_circos.pdf donor_score_histogram.pdf specificity.pdf; do
+            pdfinfo "$pdf" | awk '$1 == "Pages:" && $2 == 1 { single = 1 } END { exit !single }'
+          done
+          pdftotext -layout specificity.pdf specificity.txt
+          for label in 'Exact (pooled)' 'Minimum (pooled)' '99%'; do
+            grep -Fq "$label" specificity.txt
+          done
+          python3 - <<'PY'
+          import csv
+
+          with open("donor_score_histogram.tsv", encoding="utf-8", newline="") as handle:
+              histogram = list(csv.DictReader(handle, delimiter="\t"))
+          assert {row["target_depth"] for row in histogram} == {"", "10", "12"}, histogram
+          with open("pooled_specificity.tsv", encoding="utf-8", newline="") as handle:
+              pooled = list(csv.DictReader(handle, delimiter="\t"))
+          minimum = next(row for row in pooled if row["depth_kind"] == "Minimum"
+                         and int(row["coverage"]) == 8 and float(row["score_cutoff_pct"]) == 40)
+          assert float(minimum["sites"]) == 5.5 and int(minimum["raw_calls"]) == 7, minimum
+          assert int(minimum["exceedance_donors"]) == 2, minimum
+          PY
       - name: Save the tested image for publishing
         if: github.event_name == 'push'
         run: |

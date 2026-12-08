@@ -99,7 +99,8 @@ make_circos <- function(sites) {
     arc <- angle_at(seq(-boundary_exclude_bp, boundary_exclude_bp, length.out = 121))
     sector <- tibble(angle = c(arc, rev(arc)), radius = rep(c(outer, inner), each = length(arc))) |>
       mutate(x = radius * cos(angle), y = radius * sin(angle))
-    boundary_label <- paste0("±", format(boundary_exclude_bp, trim = TRUE, scientific = FALSE), " bp excluded")
+    boundary_label <- paste0("±", format(boundary_exclude_bp, trim = TRUE, scientific = FALSE),
+                             " bp masked in B and C")
     list(
       geom_polygon(data = sector, aes(x, y), fill = "#DEE4E8"),
       annotate("text", x = 0, y = 1.32, label = boundary_label, color = slate, size = 2.4)
@@ -250,10 +251,80 @@ make_tradeoff <- function(all_minimum) {
   p
 }
 
+make_histogram_arm <- function(rows, show_donor_ticks) {
+  arm <- distinct(rows, target_depth, scored_donors, median_scored_cpgs)
+  if (nrow(arm) != 1L || !is.finite(arm$scored_donors) || arm$scored_donors < 1 ||
+      !is.finite(arm$median_scored_cpgs) || arm$median_scored_cpgs <= 0) {
+    stop("Invalid donor histogram support")
+  }
+  label <- if (is.na(arm$target_depth)) "Full depth" else paste0("Target ", arm$target_depth, "×")
+  label <- paste0(label, " (n=", arm$scored_donors, ")")
+
+  bin_width <- numeric_setting("histogram_bin_width_pct", .Machine$double.eps, default = 0.25)
+  overflow <- 3
+  overflow_index <- round(overflow / bin_width)
+  if (!isTRUE(all.equal(overflow_index * bin_width, overflow))) {
+    stop("The histogram bin width must place a bin edge at the 3% overflow")
+  }
+  overflow_bin <- as.integer(overflow_index) + 1L
+  counts <- rows |>
+    filter(score_cutoff_pct %in% score_values) |>
+    mutate(bin = pmin(bin, overflow_bin)) |>
+    summarize(donors = sum(donors), .by = c(score_cutoff_pct, bin)) |>
+    complete(score_cutoff_pct = score_values, bin = 0:overflow_bin, fill = list(donors = 0)) |>
+    arrange(score_cutoff_pct, bin) |>
+    mutate(score_label = paste0(score_cutoff_pct, "%"),
+           left = (bin - 1L) * bin_width, right = bin * bin_width,
+           donor_pct = 100 * donors / arm$scored_donors,
+           previous_pct = lag(donor_pct, default = 0), label = label,
+           .by = score_cutoff_pct)
+  totals <- summarize(counts, total = sum(donor_pct), .by = score_cutoff_pct)
+  if (any(!is.finite(counts$donor_pct) | counts$donor_pct < 0) ||
+      any(abs(totals$total - 100) > 1e-7)) {
+    stop("Donor histogram bins must sum to the arm's scored donors for each cutoff")
+  }
+  transitions <- bind_rows(
+    transmute(counts, label, score_label, x = left, y = previous_pct, ymax = donor_pct),
+    counts |>
+      filter(bin == overflow_bin) |>
+      transmute(label, score_label, x = right, y = donor_pct, ymax = 0)
+  ) |>
+    filter(y != ymax)
+
+  # The count labels are reference values at the arm's median scored site count.
+  equivalents <- floor(arm$median_scored_cpgs * c(0.5, 2) / 100 + 0.5)
+  overflow_count <- ceiling(arm$median_scored_cpgs * overflow / 100)
+  axis_labels <- paste0(c("0%", "0.5%", "1%", "2%", "3%+"), "\n",
+                        c("", paste0("~", equivalents[1]), "", paste0("~", equivalents[2]),
+                          paste0("~", overflow_count, "+")))
+  ggplot() +
+    geom_vline(xintercept = c(0, overflow), color = "#D3DBE0", linewidth = 0.25) +
+    geom_segment(data = filter(counts, donor_pct > 0),
+                 aes(left, donor_pct, xend = right, yend = donor_pct, color = score_label),
+                 linewidth = 0.37) +
+    geom_segment(data = transitions, aes(x, y, xend = x, yend = ymax, color = score_label),
+                 linewidth = 0.31) +
+    facet_wrap(vars(label)) +
+    scale_color_manual(values = score_colors, guide = "none") +
+    scale_x_continuous(breaks = c(-bin_width / 2, 0.5, 1, 2, overflow + bin_width / 2),
+                       labels = axis_labels, minor_breaks = NULL,
+                       limits = c(-bin_width, overflow + bin_width), expand = expansion(add = 0.05)) +
+    scale_y_continuous(breaks = c(0, 50, 100), limits = c(0, 100),
+                       minor_breaks = c(25, 75), expand = expansion(mult = c(0, 0.05))) +
+    labs(x = NULL, y = NULL) +
+    base_theme +
+    theme(axis.text.x = element_text(size = 6.2, lineheight = 0.96),
+          axis.text.y = element_text(size = 6.5, color = if (show_donor_ticks) ink else "transparent"),
+          panel.grid.minor.y = element_line(color = grid_color, linewidth = 0.21),
+          strip.text = element_text(color = ink, size = 7.3, margin = margin(2, 0, 3, 0)),
+          plot.margin = margin(1, 3, 2, 3))
+}
+
 make_specificity <- function(all_scores, cohort_size) {
   scores <- all_scores |>
     filter(score_cutoff_pct %in% score_values) |>
-    mutate(depth_kind = factor(depth_kind, levels = c("Minimum", "Exact")),
+    mutate(depth_kind = factor(depth_kind, levels = c("Exact", "Minimum"),
+                               labels = c("Exact (pooled)", "Minimum (pooled)")),
            score_label = factor(paste0(score_cutoff_pct, "%"), levels = names(score_colors))) |>
     with_support()
   support <- scores |>
@@ -271,27 +342,50 @@ make_specificity <- function(all_scores, cohort_size) {
   support <- filter(support, coverage <= last_depth)
   scores <- filter(scores, coverage <= last_depth)
   step <- max(1, round(diff(observed_extent) / 4))
-  coverage_breaks <- seq(observed_extent[[1]], observed_extent[[2]], by = step)
+  coverage_breaks <- if (diff(observed_extent) <= 12) {
+    seq(observed_extent[[1]], observed_extent[[2]], by = step)
+  } else {
+    deeper_breaks <- breaks_pretty(n = 4)(observed_extent)
+    c(4, 8, 12, deeper_breaks[deeper_breaks >= 18])
+  }
+  coverage_breaks <- sort(unique(c(observed_extent, coverage_breaks)))
+  coverage_breaks <- coverage_breaks[coverage_breaks >= observed_extent[[1]] &
+    coverage_breaks <= last_depth]
+  if (length(coverage_breaks) > 2L && last_depth - tail(coverage_breaks, 2)[1] < step / 4) {
+    coverage_breaks <- coverage_breaks[-(length(coverage_breaks) - 1L)]
+  }
   x_bounds <- observed_extent + c(-0.55, 0.55)
   coverage_axis <- scale_x_continuous(breaks = coverage_breaks, limits = x_bounds, expand = expansion(0))
   score_lines <- scores |>
     filter(!sparse, is.finite(specificity)) |>
-    filter(n_distinct(coverage) > 1L, .by = c(depth_kind, score_label))
+    arrange(depth_kind, score_label, coverage) |>
+    mutate(segment = cumsum(coverage != lag(coverage, default = first(coverage) - 1L) + 1L),
+           .by = c(depth_kind, score_label)) |>
+    filter(n() > 1L, .by = c(depth_kind, score_label, segment))
+  score_breaks <- function(limits) {
+    marks <- round(100 * breaks_pretty(n = 3)(limits)) / 100
+    sort(unique(c(marks[marks >= 0 & marks <= 0.98], 0.99, 1)))
+  }
   b <- ggplot(scores, aes(coverage, specificity, color = score_label)) +
-    geom_line(data = score_lines, linewidth = 0.52) +
+    geom_line(data = score_lines, aes(group = interaction(score_label, segment)), linewidth = 0.52) +
     geom_point(data = filter(scores, is.finite(specificity)), aes(shape = sparse),
-               size = 1.0, stroke = 0.35, show.legend = FALSE) +
+               size = 1.0, stroke = 0.35, show.legend = c(color = FALSE, shape = TRUE)) +
     facet_wrap(vars(depth_kind), nrow = 1, scales = "free_y", drop = FALSE) +
+    expand_limits(y = c(0.99, 1)) +
     coverage_axis +
-    scale_y_continuous(labels = label_percent(), breaks = breaks_pretty(n = 3)) +
-    scale_color_manual("Score cutoff", values = score_colors, drop = FALSE) +
-    support_shapes +
-    labs(tag = "C", x = NULL, y = "Apparent specificity") +
+    scale_y_continuous(labels = label_percent(accuracy = 1), breaks = score_breaks) +
+    scale_color_manual("Score cutoff", values = score_colors, drop = FALSE,
+                       guide = guide_legend(order = 1)) +
+    scale_shape_manual(NULL, values = c(`FALSE` = 16, `TRUE` = 1), breaks = TRUE,
+                       labels = paste0("Fewer than ", min_donors, " scored donors"),
+                       guide = guide_legend(order = 2, override.aes = list(color = slate))) +
+    labs(tag = "C", x = NULL, y = "Observed specificity\n(% of scored CpGs at or below cutoff)") +
     base_theme + theme(
       strip.text = element_text(face = "bold", size = 7.3, margin = margin(b = 3)),
       panel.spacing = unit(3, "mm"),
       axis.text.y = element_text(size = 6.8),
       legend.key.width = unit(2.75, "mm"), legend.spacing.x = unit(0.65, "mm"),
+      legend.box = "vertical", legend.box.spacing = unit(0.3, "mm"),
       axis.text.x = element_blank(), axis.ticks.x = element_blank(),
       plot.margin = margin(12, 8, 0, 22)
     )
@@ -376,6 +470,46 @@ draw_stack <- function(grobs, sizes) {
   popViewport()
 }
 
+draw_histograms <- function(grobs, show_legend = FALSE) {
+  if (!length(grobs)) {
+    print(empty_panel("No scored CpG calls") + labs(tag = "B"), newpage = FALSE)
+    return(invisible(NULL))
+  }
+  columns <- min(3L, length(grobs))
+  rows <- ceiling(length(grobs) / columns)
+  pushViewport(viewport(layout = grid.layout(3, 2,
+    widths = unit.c(unit(8, "mm"), unit(1, "null")),
+    heights = unit.c(unit(if (show_legend) 9 else 3, "mm"), unit(1, "null"), unit(10, "mm"))
+  )))
+  grid.text("B", x = unit(2, "mm"), y = unit(1, "npc") - unit(5.5, "mm"),
+            just = c("left", "centre"), gp = gpar(fontsize = 12, fontface = "bold", col = ink))
+  if (show_legend) {
+    pushViewport(viewport(layout.pos.row = 1, layout.pos.col = 2))
+    grid.text("Score cutoff", x = 0.10, just = "left", gp = gpar(fontsize = 8, col = ink))
+    keys <- c(0.33, 0.48, 0.63, 0.78)
+    grid.segments(x0 = keys, x1 = keys + 0.04, y0 = 0.5, y1 = 0.5,
+                  gp = gpar(col = unname(score_colors), lwd = 1.4))
+    grid.text(names(score_colors), x = keys + 0.052, just = "left",
+              gp = gpar(fontsize = 8, col = ink))
+    popViewport()
+  }
+  pushViewport(viewport(layout.pos.row = 2, layout.pos.col = 1))
+  grid.text("Scored donors (%)", rot = 90, gp = gpar(fontsize = 8.5, col = ink))
+  popViewport()
+  pushViewport(viewport(layout.pos.row = 2, layout.pos.col = 2,
+                        layout = grid.layout(rows, columns)))
+  for (index in seq_along(grobs)) {
+    row <- (index - 1L) %/% columns + 1L
+    column <- (index - 1L) %% columns + 1L
+    grid.draw(editGrob(grobs[[index]], vp = viewport(layout.pos.row = row, layout.pos.col = column)))
+  }
+  popViewport()
+  pushViewport(viewport(layout.pos.row = 3, layout.pos.col = 2))
+  grid.text("Top row  % of scored CpGs above cutoff\nBottom row  Approximate count at each target's median",
+            y = 0.54, gp = gpar(fontsize = 8, col = ink))
+  popViewport(2)
+}
+
 write_pdf <- function(name, width, height, draw) {
   grDevices::pdf(file.path(output_dir, name), width = width / 25.4, height = height / 25.4,
                  paper = "special", family = "Helvetica", useDingbats = FALSE)
@@ -387,35 +521,50 @@ write_pdf <- function(name, width, height, draw) {
 minimum <- read_output("panel_a.tsv")
 contig <- make_circos(read_output("full_depth_sites.tsv"))
 tradeoff <- make_tradeoff(minimum)
-specificity <- make_specificity(read_output("panel_b.tsv"), unique(minimum$donors)[[1]])
+histograms <- read_output("donor_score_histogram.tsv", col_types = cols(
+  target_depth = col_integer(), score_cutoff_pct = col_double(), bin = col_integer(),
+  lower_pct = col_double(), upper_pct = col_double(), donors = col_double(),
+  scored_donors = col_integer(), median_scored_cpgs = col_double()
+)) |>
+  group_split(target_depth)
+specificity <- make_specificity(read_output("pooled_specificity.tsv"), numeric_setting("donors", 1))
 achieved <- make_achieved(read_output("arm_coverage.tsv"), read_output("arm_specificity.tsv"))
 
 grDevices::pdf(file = NULL)
+histogram_grobs <- lapply(seq_along(histograms), function(index) {
+  ggplotGrob(make_histogram_arm(histograms[[index]], show_donor_ticks = (index - 1L) %% 3L == 0L))
+})
 specificity_grobs <- paired_grobs(specificity)
 achieved_grobs <- paired_grobs(achieved)
 invisible(dev.off())
+figure_height <- max(113, 11 + 34 * ceiling(length(histogram_grobs) / 3))
 
 draw_composite <- function() {
-  pushViewport(viewport(layout = grid.layout(1, 3, widths = unit(c(0.90, 1, 1.30), "null"))))
+  pushViewport(viewport(layout = grid.layout(1, 3, widths = unit(c(0.84, 1.62, 1.41), "null"))))
   pushViewport(viewport(layout.pos.col = 1))
   print(contig + labs(tag = NULL), vp = viewport())
   grid.text("A", x = unit(8.2, "mm"), y = unit(1, "npc") - unit(5.5, "mm"),
             just = c("left", "centre"), gp = gpar(fontsize = 12, fontface = "bold", col = ink))
   popViewport()
-  print(tradeoff, vp = viewport(layout.pos.col = 2))
+  pushViewport(viewport(layout.pos.col = 2))
+  draw_histograms(histogram_grobs)
+  popViewport()
   pushViewport(viewport(layout.pos.col = 3))
   draw_stack(specificity_grobs, c(1, 0.40))
   popViewport(2)
 }
 
-write_pdf("coverage_calibration.pdf", 240, 89, draw_composite)
-grDevices::png(file.path(output_dir, "coverage_calibration.png"), width = 240, height = 89,
+write_pdf("coverage_calibration.pdf", 287, figure_height, draw_composite)
+grDevices::png(file.path(output_dir, "coverage_calibration.png"), width = 287, height = figure_height,
                units = "mm", res = 280, bg = "white", type = "cairo")
 grid.newpage()
 draw_composite()
 invisible(dev.off())
 
 write_pdf("methylation_circos.pdf", 104, 101, function() print(contig, newpage = FALSE))
+write_pdf("donor_score_histogram.pdf", 128, figure_height, function() {
+  draw_histograms(histogram_grobs, show_legend = TRUE)
+})
 write_pdf("retention_tradeoff.pdf", 94, 101, function() print(tradeoff, newpage = FALSE))
-write_pdf("specificity.pdf", 99, 101, function() draw_stack(specificity_grobs, c(1, 0.40)))
+write_pdf("specificity.pdf", 116, 113, function() draw_stack(specificity_grobs, c(1, 0.40)))
 write_pdf("achieved_depth.pdf", 183, 124, function() draw_stack(achieved_grobs, c(1.25, 1)))

@@ -27,6 +27,11 @@ SKIPPED = "skipped_insufficient_depth"
 AVAILABLE = {COMPLETE, EMPTY}
 DEPTH_KINDS = ("Minimum", "Exact")
 BOOTSTRAP_BATCH_SIZE = 128
+HISTOGRAM_BINS_PER_PERCENT = 4
+SPECIFICITY_HEADER = (
+    "depth_kind coverage score_cutoff_pct exceedance_donors sites high_sites specificity "
+    "specificity_donor_weighted raw_calls raw_high_calls"
+)
 
 
 def validate_local_file(path):
@@ -209,6 +214,21 @@ def bootstrap_errors(full, retained, high, supported, reps, seed):
     return errors
 
 
+def specificity_rows(kind, start, thresholds, donor_counts, raw):
+    pooled = donor_counts.sum(axis=0)
+    covered = donor_counts[:, 0, :] > 0
+    scored = covered.sum(axis=0)
+    for column, sites in enumerate(pooled[0]):
+        for index, cutoff in enumerate(thresholds, start=1):
+            donor_specificity = 1 - divide(donor_counts[:, index, column], donor_counts[:, 0, column])
+            high = pooled[index, column]
+            yield (
+                kind, start + column, cutoff, scored[column], sites, high, 1 - high / sites if sites else None,
+                np.mean(donor_specificity[covered[:, column]]) if scored[column] else None,
+                raw[0, column], raw[index, column],
+            )
+
+
 def panel_tables(draws, panels, thresholds, args):
     if not any(draw for per_donor in draws.values() for draw in per_donor):
         raise ValueError("The selected target-depth arm has no CpG calls to score after boundary exclusion")
@@ -227,16 +247,17 @@ def panel_tables(draws, panels, thresholds, args):
     # Collapsing each donor's draws before pooling preserves the per-donor scale
     # for the figure guides, without overweighting donors with more eligible seeds.
     hist = raw_hist / np.array([len(draws[donor]) for donor in donors])[:, None, None]
+    raw_counts = raw_hist.sum(axis=0)
     reference = thresholds.index(args.score_cutoff) + 1
     panel_a = []
     panel_b = []
     for kind in DEPTH_KINDS:
         donor_counts = select_kind(hist, kind)
-        pooled = donor_counts.sum(axis=0)
-        raw = select_kind(raw_hist, kind).sum(axis=0)
-        covered = donor_counts[:, 0, :] > 0
-        scored = covered.sum(axis=0)
+        raw = select_kind(raw_counts, kind)
         if kind == "Minimum":
+            pooled = donor_counts.sum(axis=0)
+            covered = donor_counts[:, 0, :] > 0
+            scored = covered.sum(axis=0)
             rates = divide(pooled[reference], pooled[0])
             retention_errors, exceedance_errors = bootstrap_errors(
                 full, donor_counts[:, 0, :], donor_counts[:, reference, :],
@@ -252,17 +273,55 @@ def panel_tables(draws, panels, thresholds, args):
                     raw[0, column], raw[reference, column], pooled[reference, column] / len(donors),
                     args.bootstrap if np.isfinite(retention_errors[column]) else 0,
                 ))
-        for column, reads in enumerate(coverage):
-            for index, cutoff in enumerate(thresholds, start=1):
-                donor_specificity = 1 - divide(donor_counts[:, index, column], donor_counts[:, 0, column])
-                sites = pooled[0, column]
-                high = pooled[index, column]
-                panel_b.append((
-                    kind, reads, cutoff, scored[column], sites, high, 1 - high / sites if sites else None,
-                    np.mean(donor_specificity[covered[:, column]]) if scored[column] else None,
-                    raw[0, column], raw[index, column],
-                ))
+        panel_b.extend(specificity_rows(kind, start, thresholds, donor_counts, raw))
     return panel_a, panel_b
+
+
+def pooled_specificity_rows(arms, thresholds):
+    """Pool downsampling arms after averaging available seeds within donor and arm."""
+    depths = {depth for arm in arms.values() for draws in arm.values()
+              for draw in draws for depth, _ in draw}
+    start, stop = min(depths), max(depths)
+    donors = sorted({donor for arm in arms.values() for donor in arm})
+    indices = {donor: index for index, donor in enumerate(donors)}
+    shape = (1 + len(thresholds), stop - start + 2)
+    hist = np.zeros((len(indices), *shape))
+    raw = np.zeros(shape, dtype=np.int64)
+    for _, arm in sorted(arms.items()):
+        for donor, draws in arm.items():
+            counts = np.sum([call_histogram(draw, thresholds, start, stop) for draw in draws], axis=0)
+            raw += counts
+            hist[indices[donor]] += counts / len(draws)
+    for kind in DEPTH_KINDS:
+        yield from specificity_rows(kind, start, thresholds, select_kind(hist, kind), select_kind(raw, kind))
+
+
+def donor_score_histogram_rows(arms, panels):
+    """Each donor gets one vote per arm, split equally among its scored draws."""
+    full = {donor: (sites.values(),) for donor, sites in panels.items()}
+    for target, arm in (*sorted(arms.items()), (None, full)):
+        counts = defaultdict(float)
+        typical_scored = []
+        for draws in arm.values():
+            scored = [draw for draw in draws if draw]
+            if not scored:
+                continue
+            typical_scored.append(np.median([len(draw) for draw in scored]))
+            weight = 1 / len(scored)
+            for draw in scored:
+                scores = np.fromiter((score for _, score in draw), dtype=float)
+                for cutoff in SCORE_CUTOFFS:
+                    high = int(np.count_nonzero(scores > cutoff))
+                    # Integer division keeps exact bin edges stable without floating point rounding.
+                    bin_index = 100 * HISTOGRAM_BINS_PER_PERCENT * high // len(draw) + 1 if high else 0
+                    counts[cutoff, bin_index] += weight
+        if not counts:
+            continue
+        median_scored = np.median(typical_scored)
+        for (cutoff, bin_index), donors in sorted(counts.items()):
+            lower = max(0, bin_index - 1) / HISTOGRAM_BINS_PER_PERCENT
+            upper = bin_index / HISTOGRAM_BINS_PER_PERCENT
+            yield target, cutoff, bin_index, lower, upper, donors, len(typical_scored), median_scored
 
 
 def full_depth_sites(contig, panels, excluded):
@@ -393,9 +452,11 @@ def analyze(args):
             "exceedance_donor_weighted raw_retained_calls raw_high_calls mean_high_per_donor bootstrap_replicates",
             panel_a,
         ),
-        "panel_b.tsv": (
-            "depth_kind coverage score_cutoff_pct exceedance_donors sites high_sites specificity "
-            "specificity_donor_weighted raw_calls raw_high_calls", panel_b,
+        "panel_b.tsv": (SPECIFICITY_HEADER, panel_b),
+        "pooled_specificity.tsv": (SPECIFICITY_HEADER, pooled_specificity_rows(arms, thresholds)),
+        "donor_score_histogram.tsv": (
+            "target_depth score_cutoff_pct bin lower_pct upper_pct donors scored_donors median_scored_cpgs",
+            donor_score_histogram_rows(arms, masked_panels),
         ),
         "full_depth_sites.tsv": (
             "chrom begin end donors mean_score_pct excluded_boundary", full_depth_sites(contig, panels, excluded),
@@ -418,6 +479,7 @@ def analyze(args):
             "setting value", (
                 ("contig", contig), ("contig_length", args.contig_length), ("target_depth", args.target_depth),
                 ("score_cutoff_pct", args.score_cutoff), ("score_comparison", "strictly_greater"),
+                ("histogram_bin_width_pct", 1 / HISTOGRAM_BINS_PER_PERCENT),
                 ("max_coverage", args.max_coverage), ("min_donors", args.min_donors),
                 ("boundary_exclude_bp", args.boundary_exclude_bp), ("boundary_excluded_sites", len(excluded)),
                 ("boundary_excluded_full_depth_calls",

@@ -14,9 +14,19 @@ DESCRIPTOR = ROOT / "workflows/methylation/PbCpgCoverageAnalysis.wdl"
 COHORT = DESCRIPTOR.parent / "PbCpgDownsampleCohort.wdl"
 OUTPUTS = {
     "coverage_calibration_pdf", "coverage_calibration_png", "methylation_circos_pdf",
-    "retention_tradeoff_pdf", "specificity_pdf", "achieved_depth_pdf",
+    "donor_score_histogram_pdf", "retention_tradeoff_pdf", "specificity_pdf", "achieved_depth_pdf",
     "panel_a", "panel_b", "full_depth_sites", "arm_coverage", "arm_specificity",
-    "run_status", "settings",
+    "donor_score_histogram", "pooled_specificity", "run_status", "settings",
+}
+FIGURE_OUTPUT_PATHS = {
+    "coverage_calibration_pdf": "analysis/coverage_calibration.pdf",
+    "coverage_calibration_png": "analysis/coverage_calibration.png",
+    "methylation_circos_pdf": "analysis/methylation_circos.pdf",
+    "donor_score_histogram_pdf": "analysis/donor_score_histogram.pdf",
+    "specificity_pdf": "analysis/specificity.pdf",
+    "full_depth_sites": "analysis/full_depth_sites.tsv",
+    "donor_score_histogram": "analysis/donor_score_histogram.tsv",
+    "pooled_specificity": "analysis/pooled_specificity.tsv",
 }
 CLI = "/opt/mitochondrial-cpg-coverage/analyze_cohort.py"
 PLOT = "/opt/mitochondrial-cpg-coverage/scripts/plot_cohort.R"
@@ -64,6 +74,20 @@ class CoverageAnalysisWdlTest(unittest.TestCase):
         self.assertEqual(str(call.inputs["cpg_calls"]), "cpg_calls")
         self.assertEqual(str(call.inputs["run_manifests"]), "run_manifests")
         self.assertEqual(str(call.inputs["boundary_exclude_bp"]), "boundary_exclude_bp")
+
+    def test_latest_figure_files_are_collected_and_forwarded(self):
+        descriptor = self.load_descriptor()
+        task, = descriptor.tasks
+        task_outputs = {output.name: output.expr for output in task.outputs}
+        standalone_outputs = {output.name: output.expr for output in descriptor.workflow.outputs}
+        cohort = WDL.load(str(COHORT)).workflow
+        cohort_outputs = {output.name: output.expr for output in cohort.outputs}
+        for name, path in FIGURE_OUTPUT_PATHS.items():
+            with self.subTest(output=name):
+                self.assertEqual(task_outputs[name].literal.value, path)
+                expected_expression = f"AnalyzeCpGCoverage.{name}"
+                self.assertEqual(str(standalone_outputs[name]), expected_expression)
+                self.assertEqual(str(cohort_outputs[f"analysis_{name}"]), expected_expression)
 
     def test_cohort_analysis_is_optional_and_uses_the_merged_calls(self):
         self.load_descriptor()
