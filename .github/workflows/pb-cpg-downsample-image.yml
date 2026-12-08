@@ -94,6 +94,9 @@ jobs:
           tag="$repository:pb-cpg-downsample-${GITHUB_SHA}"
           docker tag pb-cpg-downsample:test "$tag"
           docker push "$tag"
-          reference=$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")
-          [[ "$reference" == "$repository"@sha256:* ]]
-          printf 'CpG downsampling WDL image input: %s\n' "$reference" >> "$GITHUB_STEP_SUMMARY"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'GHCR returned an invalid manifest digest for %s\n' "$tag" >&2
+            exit 1
+          fi
+          printf 'CpG downsampling WDL image input: %s@%s\n' "$repository" "$digest" >> "$GITHUB_STEP_SUMMARY"
