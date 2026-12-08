@@ -47,6 +47,11 @@ workflows:
     primaryDescriptorPath: /workflows/methylation/PbCpgDownsample.wdl
     name: pb_cpg_downsample
   - subclass: WDL
+    primaryDescriptorPath: /workflows/methylation/PbCpgDownsampleCohort.wdl
+    name: pb_cpg_downsample_cohort
+    otherFiles:
+      - /workflows/methylation/PbCpgDownsample.wdl
+  - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/MethBat_jointseg.wdl
     name: MethBat_jointseg
   - subclass: WDL

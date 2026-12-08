@@ -1,0 +1,91 @@
+version 1.0
+
+import "PbCpgDownsample.wdl" as single
+
+workflow PbCpgDownsampleCohort {
+    input {
+        File sample_manifest
+        String docker_image
+        String contig = "chrM"
+        Float fraction_max_methylation = 1.0
+        Array[Int]+ target_depths = [4, 6, 8, 10, 12, 15, 20, 30]
+        Array[Int]+ seeds = [1]
+        Int min_mapq = 1
+        Int threads = 2
+        Int memory_gib = 8
+        Int disk_gib = 20
+        String? billing_project
+    }
+
+    call ValidateCohortSampleManifest {
+        input:
+            sample_manifest = sample_manifest,
+            docker_image = docker_image
+    }
+
+    scatter (row in ValidateCohortSampleManifest.samples) {
+        String sample_id = row[0]
+        File bam = row[1]
+        File bai = row[2]
+        String bam_identity = row[3]
+        String bai_sha256 = row[4]
+        String alignment_scope = row[5]
+        Boolean sa_tags_preserved = row[6] == "true"
+
+        call single.PbCpgDownsample as downsample {
+            input:
+                bam = bam,
+                bai = bai,
+                docker_image = docker_image,
+                bam_identity = bam_identity,
+                bai_sha256 = bai_sha256,
+                alignment_scope = alignment_scope,
+                sa_tags_preserved = sa_tags_preserved,
+                contig = contig,
+                fraction_max_methylation = fraction_max_methylation,
+                target_depths = target_depths,
+                seeds = seeds,
+                min_mapq = min_mapq,
+                threads = threads,
+                memory_gib = memory_gib,
+                disk_gib = disk_gib,
+                billing_project = billing_project
+        }
+    }
+
+    output {
+        Array[String] sample_ids = sample_id
+        Array[File] run_manifests = downsample.run_manifest
+        Array[File] filter_summaries = downsample.filter_summary
+        Array[Array[File]] combined_beds = downsample.combined_beds
+        Array[Array[File]] combined_indexes = downsample.combined_indexes
+    }
+}
+
+task ValidateCohortSampleManifest {
+    input {
+        File sample_manifest
+        String docker_image
+    }
+
+    command <<<
+        set -euo pipefail
+        printf 'stage=validate_pb_cpg_cohort_manifest start_time=%s dimensions=manifest_rows:input outputs=validated_samples.tsv\n' \
+            "$(date -u +%FT%TZ)"
+        manifest_path='~{sub("~{sample_manifest}", "'", "'\"'\"'")}'
+        python3 /opt/pb-cpg-downsample/pb_cpg_downsample.py --validate-manifest "$manifest_path"
+        printf 'stage=validate_pb_cpg_cohort_manifest completion_time=%s dimensions=validated_samples.tsv outputs=sample_rows\n' \
+            "$(date -u +%FT%TZ)"
+    >>>
+
+    output {
+        Array[Array[String]] samples = read_tsv("validated_samples.tsv")
+    }
+
+    runtime {
+        docker: docker_image
+        cpu: 1
+        memory: "2 GiB"
+        disks: "local-disk 10 SSD"
+    }
+}

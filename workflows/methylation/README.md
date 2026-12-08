@@ -57,20 +57,36 @@ the two disjoint groups at each size with the direct MethBat method.
 Use [PbCpgDownsample.wdl](PbCpgDownsample.wdl) with one coordinate-sorted HiFi
 BAM that has `C+m` in `MM` and has `ML` tags. Supply its matching BAI. The task
 uses the index to extract the selected contig with its alignment tags. It runs
-Himito Filter v1.1.3 once on that slice. The retained BAM supplies the
-full-depth run and every downsample. On Terra, the BAM has optional
-localization. The task uses its service account for indexed GCS reads, and
-Cromwell localizes the BAI.
+Himito Filter v1.1.3 once on that slice. The task then makes one eligible pool
+for the full-depth run and all downsampling draws. On Terra, the BAM has
+optional localization. The task uses its service account for indexed GCS
+reads, and Cromwell localizes the BAI. Keep the original whole-genome sequence
+dictionary and `SA` tags. The header check requires the selected contig and at
+least one other reference. Himito uses the reference names in the `SA` tags.
+
+Provide trusted provenance for the BAM and BAI. For a GCS BAM, set
+`bam_identity` to `generation:<digits>` for the object generation used by the
+indexed range read. A generation identity requires Terra to keep the GCS BAM
+remote. For a local BAM, set it to `sha256:<64 lowercase hex>` for
+the BAM bytes. `bai_sha256` is the 64-hex SHA-256 of the supplied BAI bytes.
+Set `alignment_scope` to `whole-genome` and `sa_tags_preserved` to `true`.
+`sa_tags_preserved` attests that the source BAM retains its original `SA` tags,
+including when it has no nuclear `SA` entries. These values describe the source
+files; the workflow does not infer them from the paths.
 
 | Input | Value |
 | --- | --- |
-| `bam`, `bai` | Google Cloud Storage locations for the source BAM and its index |
+| `bam`, `bai` | Source BAM and matching BAI, as GCS locations or local files |
 | `docker_image` | Immutable digest from the CpG downsampling image workflow |
+| `bam_identity`, `bai_sha256` | Trusted source identity and BAI SHA-256 as described above |
+| `alignment_scope`, `sa_tags_preserved` | Must be `whole-genome` and `true` |
 | `contig` | Exact contig name in the BAM header. Default `chrM`. |
 | `fraction_max_methylation` | Maximum methylated fraction for Himito Filter, from 0 to 1. Default `1.0`. |
-| `target_depths` | Target mean aligned depths. Default `[4, 6, 8, 10, 12, 15, 20, 30]`. |
+| `target_depths` | Approximate target median CpG coverage values. The workflow sets the read fraction to target divided by the median `cov` in the full eligible BED. Default `[4, 6, 8, 10, 12, 15, 20, 30]`. |
 | `seeds` | One or more distinct seeds for each depth. Default `[1]`. |
 | `min_mapq` | Minimum mapping quality. Default `1`. |
+| `threads` | Threads for CpG calling. Default `2`. |
+| `memory_gib`, `disk_gib` | Task memory and local disk in GiB. Defaults `8` and `20`. |
 | `billing_project` | Google Cloud project for Requester Pays buckets, if required |
 
 Himito Filter treats a read as a possible NUMT if an `SA` tag gives a
@@ -81,23 +97,62 @@ the methylation-probability threshold of `0.5` and a cap of 50,000 retained read
 names with seed `42`. The full-depth run uses the output after this cap.
 [Himito Filter source](https://github.com/broadinstitute/Himito/blob/fe0fc72c90f242964117205cdc2b13bd8b0985cf/src/filter.rs)
 
-The sampling fraction is the target divided by the mean aligned depth of the
-retained BAM.
-The workflow measures mean depth over the entire contig, including uncovered
-bases. This measurement uses primary, nonduplicate alignments that pass the
-mapping-quality filter and excludes failed-QC reads. It skips targets at or above
-full depth. Each draw keeps or drops whole
-reads. Runs with the same seed use nested read sets. The achieved aligned depth
-can differ from the target. Use the BED `cov` column for actual per-CpG depth.
+Himito Filter runs first. The workflow then makes one pool of reads that pass the
+mapping-quality filter and are primary, nonduplicate, and not failed-QC. The
+full run and all draws use this pool. The workflow does not use
+`samtools coverage`. It runs pb-CpG-tools on the full pool, then uses the median `cov` in
+that full BED to set each sampling fraction: target divided by the full BED
+median. This makes `target_depths` approximate target median CpG coverage; the
+achieved median can differ from the target. It skips targets at or above the
+full BED median. Each draw keeps or drops whole reads. Runs with the same seed
+use nested read sets. The full BED's median is calculated before the downstream
+NUMT mask. The downstream analysis still applies its fixed full-depth panel and
+uses the observed `cov` at each CpG.
 
 The task runs pb-CpG-tools 3.0.0 in model and de novo modes with a minimum CpG
-coverage of four reads. It returns combined BEDs, Tabix indexes, and BigWigs.
-`filter_summary.tsv` gives the fraction limit and the number of mapped,
-nonsecondary alignment records in the extracted, retained, and possible-NUMT
-BAMs. The two output counts can sum to less than the input count when Himito
-applies its read cap.
-`run_manifest.tsv` gives the target, seed, sampling fraction, measured depth,
-status, and output basenames for each run. Use these basenames to pair files.
-Skipped targets and draws with no eligible alignments have blank output fields.
-A completed pileup can have no CpG rows that meet the caller's coverage rule.
+coverage of four reads. It returns one combined BED and its Tabix index for the
+full retained read set and each completed target and seed.
+`filter_summary.tsv` gives the BAM identity, BAI SHA-256, alignment scope,
+SA-tag status, fraction limit, and the number of mapped, nonsecondary alignment
+records in the extracted, retained, and possible-NUMT BAMs. The two output
+counts can sum to less than the input count when Himito applies its read cap.
+`run_manifest.tsv` gives the target, seed, sampling fraction,
+`median_cpg_coverage`, status, output basenames, and the Himito methylation
+limit for each run. The median is calculated across the CpGs emitted in that
+run's BED, including the full run. It is blank when the BED has no rows, or
+when the run is skipped. The workflow fails before publishing outputs if the
+full BED has no called sites. Use the basenames to pair each BED with its
+index. A completed downsample can have no CpG rows that meet the caller's
+coverage rule.
 Use the BEDs and the run manifest in the separate coverage analysis.
+
+### CpG calling for a cohort
+
+Use [PbCpgDownsampleCohort.wdl](PbCpgDownsampleCohort.wdl) to run the same
+workflow for each BAM/BAI pair in one manifest. The manifest must be a tab
+separated file with this exact header and column order:
+
+```text
+sample_id	bam	bai	bam_identity	bai_sha256	alignment_scope	sa_tags_preserved
+```
+
+Each row must identify one GCS BAM and its matching BAI. `bam_identity` must
+be the GCS object generation (`generation:<digits>`). `bai_sha256` must match
+the BAI bytes. Set `alignment_scope` to `whole-genome` and
+`sa_tags_preserved` to `true`. The workflow validates the manifest before it
+starts the scatter. The file paths alone do not establish provenance; provide
+identity values from a trusted source record. The BAM header must retain its
+full original sequence dictionary, including non-mitochondrial contigs.
+
+For example, one row has this shape (replace the example paths and identities
+with values from the same source record):
+
+```text
+sampleA	gs://bucket/path/sampleA.bam	gs://bucket/path/sampleA.bam.bai	generation:1712345678901234	0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef	whole-genome	true
+```
+
+The validator writes a task-local normalized manifest. WDL then converts each
+row's BAM and BAI values to typed `File` inputs. Cromwell can use the GCS BAM
+generation for range reads and localize the BAI for indexed access. The
+workflow returns `sample_ids`, one run manifest and filter summary per sample,
+and nested arrays of combined BEDs and indexes in manifest row order.
