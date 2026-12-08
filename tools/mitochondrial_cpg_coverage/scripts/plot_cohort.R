@@ -231,7 +231,7 @@ make_donor_error_histogram <- function(rows, all_sites, supported_sites, support
       plot_rows <- rows |>
         filter(metafora_scored_cpgs > 0) |>
         mutate(plot_score_pct = metafora_error_pct)
-      score_label <- "METAFORA-style chrM error estimate (%)"
+      score_label <- "Estimated error rate (%)"
     }
   }
 

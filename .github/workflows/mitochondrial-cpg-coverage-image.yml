@@ -79,7 +79,7 @@ jobs:
             grep -Fq "$label" specificity.txt
           done
           pdftotext -layout methylation_circos.pdf circos.txt
-          for label in 'METAFORA' 'chrM error estimate (%)' 'All scored CpGs' '95%+ support' \
+          for label in 'Estimated error rate (%)' 'All scored CpGs' '95%+ support' \
             'Mean methylation score' 'Mean read depth' '60 reads' 'Scored in at least 95% of donors'; do
             grep -Fq "$label" circos.txt
           done
