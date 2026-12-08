@@ -1,0 +1,103 @@
+name: Build and test the mitochondrial CpG coverage image
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/mitochondrial_cpg_coverage/Dockerfile
+      - tools/mitochondrial_cpg_coverage/analyze_cohort.py
+      - tools/mitochondrial_cpg_coverage/scripts/plot_cohort.R
+      - tools/pb_cpg_downsample/cpg_calls.py
+  push:
+    branches: [main]
+    paths:
+      - tools/mitochondrial_cpg_coverage/Dockerfile
+      - tools/mitochondrial_cpg_coverage/analyze_cohort.py
+      - tools/mitochondrial_cpg_coverage/scripts/plot_cohort.R
+      - tools/pb_cpg_downsample/cpg_calls.py
+
+permissions:
+  contents: read
+
+jobs:
+  smoke_mitochondrial_cpg_coverage_image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the coverage analysis image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: tools/mitochondrial_cpg_coverage/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: mitochondrial-cpg-coverage:test
+      - name: Generate the figures and tables inside the image
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -w /work mitochondrial-cpg-coverage:test \
+            bash -euc '
+              python3 tests/methylation/test_mitochondrial_cohort_figures.py --fixture-dir /tmp/fixture
+              python3 /opt/mitochondrial-cpg-coverage/analyze_cohort.py \
+                --calls /tmp/fixture/calls.tsv --output-dir /tmp/analysis \
+                --target-depth 10 --min-donors 1 --bootstrap 8 \
+                --sample-ids-file /tmp/fixture/sample_ids.txt \
+                --run-manifests-file /tmp/fixture/run_manifests.txt
+              Rscript --vanilla /opt/mitochondrial-cpg-coverage/scripts/plot_cohort.R /tmp/analysis
+              cd /tmp/analysis
+              for output in coverage_calibration.pdf coverage_calibration.png methylation_circos.pdf \
+                retention_tradeoff.pdf specificity.pdf achieved_depth.pdf panel_a.tsv panel_b.tsv \
+                full_depth_sites.tsv arm_coverage.tsv arm_specificity.tsv run_status.tsv settings.tsv; do
+                test -s "$output"
+              done
+            '
+      - name: Save the tested image for publishing
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          docker save mitochondrial-cpg-coverage:test | gzip -1 > "$RUNNER_TEMP/mitochondrial-cpg-coverage-image.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: mitochondrial-cpg-coverage-image
+          path: ${{ runner.temp }}/mitochondrial-cpg-coverage-image.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  publish_mitochondrial_cpg_coverage_image:
+    if: github.event_name == 'push'
+    needs: smoke_mitochondrial_cpg_coverage_image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mitochondrial-cpg-coverage-image
+          path: ${{ runner.temp }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the tested image and record its immutable reference
+        run: |
+          set -euo pipefail
+          docker load -i "$RUNNER_TEMP/mitochondrial-cpg-coverage-image.tar.gz"
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$repository:mitochondrial-cpg-coverage-${GITHUB_SHA}"
+          docker tag mitochondrial-cpg-coverage:test "$tag"
+          docker push "$tag"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'GHCR returned an invalid manifest digest for %s\n' "$tag" >&2
+            exit 1
+          fi
+          printf 'CpG coverage analysis WDL image input: %s@%s\n' "$repository" "$digest" >> "$GITHUB_STEP_SUMMARY"

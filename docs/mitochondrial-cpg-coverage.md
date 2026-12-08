@@ -53,6 +53,27 @@ The Terra workflow runs Himito before downsampling and defaults to `fraction_max
 
 The Terra downsampling workflow also emits the table directly. Supply its `numt_mask` input to apply the same position mask during export. The standalone analysis uses the BEDs and manifests to calculate the summary statistics and plots.
 
+## Figures from the cohort call table
+
+Run [PbCpgCoverageAnalysis](../workflows/methylation/PbCpgCoverageAnalysis.wdl) with `cpg_calls` from the cohort workflow and a published mitochondrial analysis image in `docker_image`. Pass the corresponding `sample_ids` and `run_manifests` arrays in the same order so the analysis can verify the Himito filter and count eligible draws with no emitted sites. To generate figures at the end of a new cohort run, set its optional `coverage_analysis_image` input. The analysis uses the existing merged table and requires no BAM inputs. Set `fraction_max_methylation=0.2` in the downsampling workflow to reproduce the filter setting of the 100-donor example.
+
+For a local run with Python, NumPy, R, dplyr, ggplot2, readr, scales, and tidyr, use the merged table directly.
+
+```bash
+python3 tools/mitochondrial_cpg_coverage/analyze_cohort.py \
+  --calls cpg_calls.tsv.gz --target-depth 10 --score-cutoff 41.7 --output-dir results
+Rscript --vanilla tools/mitochondrial_cpg_coverage/scripts/plot_cohort.R results
+```
+
+The paired manifest lists are optional when only the merged table is available. In that case, the analysis uses the draws represented by emitted calls and records that availability was inferred. The merged table already applies any configured NUMT interval mask. The reporting workflow calculates its full-depth panel from that table.
+
+- **A. Genome-wide mean score.** Each radial bar shows the mean full-depth pb-CpG-tools methylation score among donors with a call at that CpG. The angular axis shows the mitochondrial coordinate.
+- **B. Retention versus score exceedance.** Labels mark the minimum observed read depth at each point. Both axes use pooled counts after averaging counts across available seeds within each donor. Bootstrap standard errors resample donors. The dashed guides show fractions equivalent to 0.5, 1, 1.5, and 2 high-scoring CpGs per donor. The default score threshold uses a strict greater-than comparison. Himito Figure 5c used a site modification rate greater than 0.417 for PacBio. The approximate two-CpG guide comes from its age-group means and serves as a reference for the pb-CpG-tools scores. [Himito Figure 5](https://pmc.ncbi.nlm.nih.gov/articles/PMC13655166/#Fig5)
+- **C. Apparent specificity.** The curves show one minus the pooled fraction of calls above each score threshold of 20%, 30%, 40%, and 50%. Minimum and exact observed depth have separate views. The panels beneath them give the number of donors with a scored CpG.
+- **Achieved depth.** A standalone figure groups the draws by the requested target and plots apparent specificity and support by achieved median and achieved mean CpG coverage.
+
+The composite places A, B, and C side by side. The workflow returns the composite PDF and PNG, the three panel PDFs, the achieved-depth PDF, and the TSV tables used to render them. The plots have no generated captions.
+
 ## Synthetic verification
 
 From the repository root, run these commands to generate the synthetic outputs.

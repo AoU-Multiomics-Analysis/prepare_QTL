@@ -329,7 +329,7 @@ class WorkflowTest(unittest.TestCase):
         task = next(task for task in document.tasks if task.name == "ValidateCohortSampleManifest")
         self.assertIsInstance(workflow.available_inputs["sample_manifest"].type, WDL.Type.File)
         self.assertIsInstance(task.available_inputs["sample_manifest"].type, WDL.Type.File)
-        self.assertEqual({decl.name: str(decl.type) for decl in workflow.outputs}, {
+        self.assertEqual({decl.name: str(decl.type) for decl in workflow.outputs if not decl.type.optional}, {
             "sample_ids": "Array[String]", "run_manifests": "Array[File]",
             "filter_summaries": "Array[File]", "combined_beds": "Array[Array[File]]",
             "combined_indexes": "Array[Array[File]]", "cpg_calls": "File",

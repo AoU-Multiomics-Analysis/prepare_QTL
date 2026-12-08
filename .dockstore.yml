@@ -51,6 +51,10 @@ workflows:
     name: pb_cpg_downsample_cohort
     otherFiles:
       - /workflows/methylation/PbCpgDownsample.wdl
+      - /workflows/methylation/PbCpgCoverageAnalysis.wdl
+  - subclass: WDL
+    primaryDescriptorPath: /workflows/methylation/PbCpgCoverageAnalysis.wdl
+    name: pb_cpg_coverage_analysis
   - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/MethBat_jointseg.wdl
     name: MethBat_jointseg

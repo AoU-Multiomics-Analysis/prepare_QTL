@@ -88,7 +88,7 @@ class CiPathTests(unittest.TestCase):
 
     def test_pb_cpg_downsample_image_builds_only_for_its_runtime_files(self):
         for event in ('push', 'pull_request'):
-            for name in ('Dockerfile', 'pb_cpg_downsample.py', 'cpg_calls.py'):
+            for name in ('Dockerfile', 'pb_cpg_downsample.py'):
                 with self.subTest(event=event, name=name):
                     self.assertEqual(self.heavy_jobs('tools/pb_cpg_downsample/' + name, event),
                                      {'smoke_pb_cpg_downsample_image'})
@@ -97,6 +97,21 @@ class CiPathTests(unittest.TestCase):
                          'tests/methylation/test_pb_cpg_downsample.py',
                          'tools/mitochondrial_cpg_coverage/run.py',
                          '.github/workflows/pb-cpg-downsample-image.yml'):
+                with self.subTest(event=event, path=path):
+                    self.assertEqual(self.heavy_jobs(path, event), set())
+
+    def test_mitochondrial_coverage_image_builds_only_for_its_runtime_files(self):
+        for event in ('push', 'pull_request'):
+            for name in ('Dockerfile', 'analyze_cohort.py', 'scripts/plot_cohort.R'):
+                with self.subTest(event=event, name=name):
+                    self.assertEqual(self.heavy_jobs('tools/mitochondrial_cpg_coverage/' + name, event),
+                                     {'smoke_mitochondrial_cpg_coverage_image'})
+            self.assertEqual(self.heavy_jobs('tools/pb_cpg_downsample/cpg_calls.py', event),
+                             {'smoke_pb_cpg_downsample_image', 'smoke_mitochondrial_cpg_coverage_image'})
+            for path in ('workflows/methylation/PbCpgCoverageAnalysis.wdl',
+                         'docs/mitochondrial-cpg-coverage.md',
+                         'tests/methylation/test_mitochondrial_cohort_figures.py',
+                         '.github/workflows/mitochondrial-cpg-coverage-image.yml'):
                 with self.subTest(event=event, path=path):
                     self.assertEqual(self.heavy_jobs(path, event), set())
 
