@@ -4,6 +4,7 @@
 import argparse
 from collections import defaultdict
 import csv
+from math import fsum
 from pathlib import Path
 import random
 import sys
@@ -12,7 +13,7 @@ import numpy as np
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pb_cpg_downsample"))
-from cpg_calls import CALL_FIELDS, MITOCHONDRIAL_CONTIGS, integer, open_text
+from cpg_calls import CALL_FIELDS, LEGACY_CALL_FIELDS, MITOCHONDRIAL_CONTIGS, integer, open_text
 
 
 SCORE_CUTOFFS = (20.0, 30.0, 40.0, 50.0)
@@ -20,6 +21,7 @@ RUN_FIELDS = ("run_id", "target_depth", "seed")
 HIMITO_CUTOFF_FIELD = "himito_fraction_max_methylation"
 DEPTH_FIELDS = {"mean_aligned_depth", "median_cpg_coverage"}
 BOUNDARY_EXCLUDE_BP = 500
+DONOR_MEAN_SUPPORT_PCT = 95
 COMPLETE = "complete"
 EMPTY = "no_eligible_reads"
 SKIPPED = "skipped_insufficient_depth"
@@ -39,14 +41,14 @@ def validate_local_file(path):
         raise ValueError(f"File localization error: expected a readable local file at {path}")
 
 
-def read_table(path, required, *, exact=False):
+def read_table(path, required, *, allowed_headers=None):
     validate_local_file(path)
     with open_text(path) as stream:
         reader = csv.DictReader(stream, delimiter="\t")
         header = reader.fieldnames or []
         if len(header) != len(set(header)) or not set(required).issubset(header):
             raise ValueError(f"{path.name} has an invalid TSV header")
-        if exact and tuple(header) != required:
+        if allowed_headers is not None and tuple(header) not in allowed_headers:
             raise ValueError(f"{path.name} must use the merged CpG table header")
         for row in reader:
             where = f"{path.name}, line {reader.line_num}"
@@ -70,10 +72,22 @@ def run_key(donor, row, where):
     return donor, depth, seed_number
 
 
+def score_pct(value, where):
+    message = f"{where} must be a percent between 0 and 100"
+    try:
+        score = float(value)
+    except ValueError as exc:
+        raise ValueError(message) from exc
+    if not 0 <= score <= 100:
+        raise ValueError(message)
+    return score
+
+
 def read_calls(path, contig_length):
     records = defaultdict(dict)
+    metafora_errors = defaultdict(dict)
     contigs = set()
-    for row, _, where in read_table(path, CALL_FIELDS, exact=True):
+    for row, _, where in read_table(path, LEGACY_CALL_FIELDS, allowed_headers=(LEGACY_CALL_FIELDS, CALL_FIELDS)):
         key = run_key(row["donor_id"], row, where)
         contigs.add(row["chrom"])
         begin = integer(row["begin"], 0, f"{where} CpG begin")
@@ -81,19 +95,22 @@ def read_calls(path, contig_length):
         if end != begin + 1 or begin + 2 > contig_length:
             raise ValueError(f"{where}: expected a one-base CpG call within the declared contig")
         depth = integer(row["coverage"], 1, f"{where} coverage")
-        score = float(row["mod_score"])
-        if not 0 <= score <= 100:
-            raise ValueError(f"{where}: modification score must be a percent between 0 and 100")
+        score = score_pct(row["mod_score"], f"{where}: modification score")
         if begin in records[key]:
             raise ValueError(f"{where}: duplicate CpG in a donor run")
         records[key][begin] = (depth, score)
+        value = row.get("discretized_mod_score", "")
+        if value != "":
+            discretized_score = score_pct(value, f"{where}: discretized modification score")
+            if key[1] is None:
+                metafora_errors[key[0]][begin] = discretized_score * depth / (depth + 2)
     if len(contigs) != 1 or not contigs.issubset(MITOCHONDRIAL_CONTIGS):
         raise ValueError("The calls must contain one mitochondrial contig")
     panels = {donor: sites for (donor, target, _), sites in records.items() if target is None}
     for (donor, _, _), sites in records.items():
         if donor not in panels or not sites.keys() <= panels[donor].keys():
             raise ValueError("Each CpG call must be on the same donor's full-depth panel")
-    return next(iter(contigs)), records, panels
+    return next(iter(contigs)), records, panels, metafora_errors
 
 
 def read_path_list(path):
@@ -325,14 +342,28 @@ def donor_score_histogram_rows(arms, panels):
 
 
 def full_depth_sites(contig, panels, excluded):
-    scores = defaultdict(list)
+    scored_calls = defaultdict(list)
     for panel in panels.values():
-        for begin, (_, score) in panel.items():
-            scores[begin].append(score)
-    return [
-        (contig, begin, begin + 1, len(values), float(np.mean(values)), str(begin in excluded).lower())
-        for begin, values in sorted(scores.items())
-    ]
+        for begin, call in panel.items():
+            scored_calls[begin].append(call)
+    for begin, values in sorted(scored_calls.items()):
+        mean_coverage, mean_score = np.mean(values, axis=0)
+        yield contig, begin, begin + 1, len(values), mean_score, str(begin in excluded).lower(), mean_coverage
+
+
+def full_depth_donor_means(panels, supported_sites, metafora_errors):
+    rows = {"all": [], "supported": []}
+    for donor, panel in panels.items():
+        errors = metafora_errors.get(donor, {})
+        for site_set, sites in (("all", panel.keys()), ("supported", panel.keys() & supported_sites)):
+            if sites:
+                mean_score = fsum(panel[begin][1] for begin in sites) / len(sites)
+                error_sites = sites & errors.keys()
+                mean_error = fsum(errors[begin] for begin in error_sites) / len(error_sites) if error_sites else None
+                rows[site_set].append((len(sites), mean_score, len(error_sites), mean_error))
+    for site_set, values in rows.items():
+        for row in sorted(values, key=lambda row: (row[1], row[0], row[2], row[3] or 0)):
+            yield site_set, *row
 
 
 def depth_statistics(depths, method):
@@ -425,7 +456,7 @@ def analyze(args):
     if args.bootstrap < 0 or args.bootstrap == 1 or args.bootstrap_seed < 0:
         raise ValueError("Use zero or at least two bootstrap replicates and a nonnegative seed")
 
-    contig, calls, panels = read_calls(args.calls, args.contig_length)
+    contig, calls, panels, metafora_errors = read_calls(args.calls, args.contig_length)
     if args.sample_ids_file:
         statuses, depth_basis, cutoff = manifest_statuses(args.sample_ids_file, args.run_manifests_file, calls, panels)
     else:
@@ -444,6 +475,9 @@ def analyze(args):
     thresholds = sorted(set((*SCORE_CUTOFFS, args.score_cutoff)))
     panel_a, panel_b = panel_tables(arms[args.target_depth], masked_panels, thresholds, args)
     arm_coverage, arm_specificity = arm_tables(arms, masked_panels, thresholds)
+    site_rows = list(full_depth_sites(contig, panels, excluded))
+    supported_sites = {begin for _, begin, _, donors, *_ in site_rows
+                       if 100 * donors >= DONOR_MEAN_SUPPORT_PCT * len(panels)}
     args.output_dir.mkdir(parents=True, exist_ok=False)
     tables = {
         "panel_a.tsv": (
@@ -459,7 +493,11 @@ def analyze(args):
             donor_score_histogram_rows(arms, masked_panels),
         ),
         "full_depth_sites.tsv": (
-            "chrom begin end donors mean_score_pct excluded_boundary", full_depth_sites(contig, panels, excluded),
+            "chrom begin end donors mean_score_pct excluded_boundary mean_observed_coverage", site_rows,
+        ),
+        "full_depth_donor_means.tsv": (
+            "site_set scored_cpgs mean_score_pct metafora_scored_cpgs metafora_error_pct",
+            full_depth_donor_means(panels, supported_sites, metafora_errors),
         ),
         "arm_coverage.tsv": (
             "cohort target_depth donors draws reference_donors retention median_depth_p10 median_depth_center "
@@ -480,6 +518,8 @@ def analyze(args):
                 ("contig", contig), ("contig_length", args.contig_length), ("target_depth", args.target_depth),
                 ("score_cutoff_pct", args.score_cutoff), ("score_comparison", "strictly_greater"),
                 ("histogram_bin_width_pct", 1 / HISTOGRAM_BINS_PER_PERCENT),
+                ("full_depth_donor_min_support_pct", DONOR_MEAN_SUPPORT_PCT),
+                ("full_depth_donor_mean_eligible_sites", len(supported_sites)),
                 ("max_coverage", args.max_coverage), ("min_donors", args.min_donors),
                 ("boundary_exclude_bp", args.boundary_exclude_bp), ("boundary_excluded_sites", len(excluded)),
                 ("boundary_excluded_full_depth_calls",

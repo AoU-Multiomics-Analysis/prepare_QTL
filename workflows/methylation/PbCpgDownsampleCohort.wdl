@@ -102,6 +102,7 @@ workflow PbCpgDownsampleCohort {
         File? analysis_panel_a = AnalyzeCpGCoverage.panel_a
         File? analysis_panel_b = AnalyzeCpGCoverage.panel_b
         File? analysis_full_depth_sites = AnalyzeCpGCoverage.full_depth_sites
+        File? analysis_full_depth_donor_means = AnalyzeCpGCoverage.full_depth_donor_means
         File? analysis_donor_score_histogram = AnalyzeCpGCoverage.donor_score_histogram
         File? analysis_pooled_specificity = AnalyzeCpGCoverage.pooled_specificity
         File? analysis_arm_coverage = AnalyzeCpGCoverage.arm_coverage

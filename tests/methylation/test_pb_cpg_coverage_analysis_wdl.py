@@ -15,7 +15,8 @@ COHORT = DESCRIPTOR.parent / "PbCpgDownsampleCohort.wdl"
 OUTPUTS = {
     "coverage_calibration_pdf", "coverage_calibration_png", "methylation_circos_pdf",
     "donor_score_histogram_pdf", "retention_tradeoff_pdf", "specificity_pdf", "achieved_depth_pdf",
-    "panel_a", "panel_b", "full_depth_sites", "arm_coverage", "arm_specificity",
+    "panel_a", "panel_b", "full_depth_sites", "full_depth_donor_means",
+    "arm_coverage", "arm_specificity",
     "donor_score_histogram", "pooled_specificity", "run_status", "settings",
 }
 FIGURE_OUTPUT_PATHS = {
@@ -25,6 +26,7 @@ FIGURE_OUTPUT_PATHS = {
     "donor_score_histogram_pdf": "analysis/donor_score_histogram.pdf",
     "specificity_pdf": "analysis/specificity.pdf",
     "full_depth_sites": "analysis/full_depth_sites.tsv",
+    "full_depth_donor_means": "analysis/full_depth_donor_means.tsv",
     "donor_score_histogram": "analysis/donor_score_histogram.tsv",
     "pooled_specificity": "analysis/pooled_specificity.tsv",
 }

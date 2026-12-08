@@ -16,7 +16,9 @@ from pathlib import Path
 from statistics import median
 from urllib.parse import quote, urlsplit
 
-from cpg_calls import CALL_FIELDS, integer, masked_cpg, read_bed, read_mask
+from cpg_calls import (
+    CALL_FIELDS, LEGACY_CALL_FIELDS, integer, masked_cpg, modification_score, read_bed, read_mask,
+)
 
 
 EXCLUDED_ALIGNMENT_FLAGS = "UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY"
@@ -73,9 +75,18 @@ def merge_call_tables(list_file):
             for table in tables:
                 with gzip.open(table, "rt", encoding="utf-8", newline="") as source:
                     rows = csv.reader(source, delimiter="\t")
-                    if tuple(next(rows, ())) != CALL_FIELDS:
-                        raise ValueError("A CpG call table has an unexpected header")
-                    writer.writerows(rows)
+                    header = tuple(next(rows, ()))
+                    if header not in (LEGACY_CALL_FIELDS, CALL_FIELDS):
+                        raise ValueError(f"CpG call table {table} has an unexpected header")
+                    for line_number, row in enumerate(rows, start=2):
+                        where = f"CpG call table {table}, line {line_number}"
+                        if len(row) != len(header):
+                            raise ValueError(f"{where} has the wrong number of fields")
+                        if header == LEGACY_CALL_FIELDS:
+                            row.append("")
+                        elif row[-1]:
+                            modification_score(row[-1], "discretized_mod_score", where)
+                        writer.writerow(row)
         staged.rename(CALL_TABLE)
     log(f"Merged CpG call tables: samples={len(tables)}")
 
@@ -284,7 +295,7 @@ def downsample(args):
         )
         if not full_calls:
             raise ValueError("The full-depth BED has no CpG calls to plan downsampling")
-        baseline_coverage = median(coverage for coverage, _ in full_calls.values())
+        baseline_coverage = median(coverage for coverage, _, _ in full_calls.values())
         panel = {site for site in full_calls if not masked_cpg(site, mask)}
         if not panel:
             raise ValueError("The full-depth BED has no CpG calls after NUMT masking")
@@ -326,7 +337,9 @@ def downsample(args):
                     pileup_calls, _, _ = read_bed(
                         results / bed, args.contig, no_mask, contig_length, None, allow_multiple_sources=True,
                     )
-                    observed_coverage = median(coverage for coverage, _ in pileup_calls.values()) if pileup_calls else None
+                    observed_coverage = (
+                        median(coverage for coverage, _, _ in pileup_calls.values()) if pileup_calls else None
+                    )
                     manifest.writerow((run_id, depth, seed, fraction, observed_coverage, "complete", bed, index, cutoff))
                     write_panel_calls(calls, args, run_id, depth, seed, panel, pileup_calls)
         results.rename(output)

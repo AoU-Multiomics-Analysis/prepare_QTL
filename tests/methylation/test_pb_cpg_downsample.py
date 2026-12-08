@@ -37,10 +37,11 @@ MANIFEST_FIELDS = [
     "run_id", "target_depth", "seed", "sampling_fraction", "median_cpg_coverage",
     "status", "combined_bed", "combined_index", "himito_fraction_max_methylation",
 ]
-CALL_FIELDS = [
+LEGACY_CALL_FIELDS = [
     "donor_id", "run_id", "target_depth", "seed", "chrom", "begin", "end",
     "coverage", "mod_score",
 ]
+CALL_FIELDS = [*LEGACY_CALL_FIELDS, "discretized_mod_score"]
 STUB_TOOLS = r"""
 import gzip
 import json
@@ -87,11 +88,12 @@ elif name == 'aligned_bam_to_cpg_scores':
         bed.write(f"##min-mapq={args[args.index('--min-mapq') + 1]}\n")
         if os.environ.get('STUB_MULTIPLE_BASEMOD_SOURCES'):
             bed.write('##basemod-source=primrose 1.2.0\n##basemod-source=primrose 1.3.0\n')
-        bed.write('#chrom\tbegin\tend\tmod_score\ttype\tcov\n')
+        bed.write('#chrom\tbegin\tend\tmod_score\ttype\tcov\tdiscretized_mod_score\n')
         for start, cov in enumerate(cov_values, start=4):
             if prefix.name != 'full' and start == 7 and os.environ.get('STUB_OFF_PANEL_CPG'):
                 start = 10
-            bed.write(f'chrM\t{start}\t{start + 1}\t2.1\tTotal\t{cov}\n')
+            discretized = '0.00' if prefix.name == 'full' else '12.50'
+            bed.write(f'chrM\t{start}\t{start + 1}\t2.1\tTotal\t{cov}\t{discretized}\n')
     Path(f'{prefix}.combined.bed.gz.tbi').write_text('index')
     for suffix in ('.combined.bw', '.hap1.bed.gz', '.hap1.bed.gz.tbi', '.hap1.bw'):
         Path(f'{prefix}{suffix}').write_text('incidental output')
@@ -396,16 +398,17 @@ class WorkflowTest(unittest.TestCase):
         self.assertIsInstance(call_output.type, WDL.Type.File)
         library = CloudOutputFiles(self.directory)
         cloud_paths = [f"gs://call-outputs/{sample}/cpg_calls.tsv.gz" for sample in ("sample_02", "sample_01")]
-        rows = [
-            ("sample_02", "full", "", "", "chrM", "4", "5", "40", "2.1"),
-            ("sample_02", "depth_8_seed_3", "8", "3", "chrM", "4", "5", "9", "3.0"),
-            ("sample_01", "full", "", "", "chrM", "7", "8", "36", "1.5"),
+        new_rows = [
+            ("sample_02", "full", "", "", "chrM", "4", "5", "40", "2.1", "2.50"),
+            ("sample_02", "depth_8_seed_3", "8", "3", "chrM", "4", "5", "9", "3.0", ""),
         ]
+        legacy_row = ("sample_01", "full", "", "", "chrM", "7", "8", "36", "1.5")
         paths = [self.directory / f"sample calls {index} ' $.tsv.gz" for index in range(len(cloud_paths))]
-        for path, sample_rows in zip(paths, (rows[:2], rows[2:]), strict=True):
+        samples = [(CALL_FIELDS, new_rows), (LEGACY_CALL_FIELDS, [legacy_row])]
+        for path, (fields, sample_rows) in zip(paths, samples, strict=True):
             with gzip.open(path, "wt", encoding="utf-8", newline="") as handle:
                 writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-                writer.writerow(CALL_FIELDS)
+                writer.writerow(fields)
                 writer.writerows(sample_rows)
         library_paths = dict(zip(cloud_paths, map(str, paths), strict=True))
         workflow_values = WDL.Env.Bindings().bind(
@@ -430,7 +433,33 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         path = self.directory / call_output.expr.eval(localized, library).coerce(call_output.type).value
         with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
-            self.assertEqual(list(csv.reader(handle, delimiter="\t")), [CALL_FIELDS, *map(list, rows)])
+            self.assertEqual(
+                list(csv.reader(handle, delimiter="\t")),
+                [CALL_FIELDS, *map(list, new_rows), [*legacy_row, ""]],
+            )
+
+    def test_merge_rejects_malformed_rows_before_publication(self):
+        path = self.directory / "input.tsv.gz"
+        paths = self.directory / "inputs.txt"
+        paths.write_text(f"{path}\n", encoding="utf-8")
+        legacy_row = ["sample", "full", "", "", "chrM", "4", "5", "40", "2.1"]
+        for row, issue in (
+            (legacy_row, "wrong number of fields"),
+            ([*legacy_row, "0", "extra"], "wrong number of fields"),
+            ([*legacy_row, "NaN"], "between 0 and 100"),
+            ([*legacy_row, "not-a-number"], "numeric"),
+        ):
+            with self.subTest(row=row):
+                with gzip.open(path, "wt", encoding="utf-8", newline="") as handle:
+                    writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+                    writer.writerows((CALL_FIELDS, row))
+                result = subprocess.run(
+                    [sys.executable, str(CLI), "--merge-call-tables", str(paths)],
+                    cwd=self.directory, capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(issue, result.stderr)
+                self.assertFalse((self.directory / "cpg_calls.tsv.gz").exists())
 
     def test_himito_cutoff_defaults_to_alignment_only(self):
         workflow = WDL.load(str(DESCRIPTOR)).workflow
@@ -709,11 +738,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(full_call, {
             "donor_id": "test_sample", "run_id": "full", "target_depth": "", "seed": "",
             "chrom": "chrM", "begin": "6", "end": "7", "coverage": "11", "mod_score": "2.1",
+            "discretized_mod_score": "0.00",
         })
         draw_call, = [row for row in exported if row["run_id"] == "depth_8_seed_11" and row["begin"] == "6"]
         self.assertEqual(draw_call, {
             "donor_id": "test_sample", "run_id": "depth_8_seed_11", "target_depth": "8", "seed": "11",
             "chrom": "chrM", "begin": "6", "end": "7", "coverage": "8", "mod_score": "2.1",
+            "discretized_mod_score": "12.50",
         })
 
         cloud = CloudOutputFiles(self.directory)
@@ -841,8 +872,9 @@ class WorkflowTest(unittest.TestCase):
         calls = self.read_call_table()
         self.assertEqual({row["donor_id"] for row in calls}, {"sample"})
         self.assertCountEqual(
-            [(row["run_id"], row["begin"], int(row["coverage"]), float(row["mod_score"])) for row in calls],
-            [(run_id, row[1], int(row[5]), float(row[3]))
+            [(row["run_id"], row["begin"], int(row["coverage"]), float(row["mod_score"]),
+              float(row["discretized_mod_score"])) for row in calls],
+            [(run_id, row[1], int(row[5]), float(row[3]), float(row[8]))
              for run_id, rows in ((full, full_rows), (sampled, sampled_rows)) for row in rows],
         )
 

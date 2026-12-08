@@ -51,6 +51,7 @@ workflow PbCpgCoverageAnalysis {
         File panel_a = AnalyzeCpGCoverage.panel_a
         File panel_b = AnalyzeCpGCoverage.panel_b
         File full_depth_sites = AnalyzeCpGCoverage.full_depth_sites
+        File full_depth_donor_means = AnalyzeCpGCoverage.full_depth_donor_means
         File donor_score_histogram = AnalyzeCpGCoverage.donor_score_histogram
         File pooled_specificity = AnalyzeCpGCoverage.pooled_specificity
         File arm_coverage = AnalyzeCpGCoverage.arm_coverage
@@ -139,6 +140,7 @@ task AnalyzeCpGCoverage {
         File panel_a = "analysis/panel_a.tsv"
         File panel_b = "analysis/panel_b.tsv"
         File full_depth_sites = "analysis/full_depth_sites.tsv"
+        File full_depth_donor_means = "analysis/full_depth_donor_means.tsv"
         File donor_score_histogram = "analysis/donor_score_histogram.tsv"
         File pooled_specificity = "analysis/pooled_specificity.tsv"
         File arm_coverage = "analysis/arm_coverage.tsv"

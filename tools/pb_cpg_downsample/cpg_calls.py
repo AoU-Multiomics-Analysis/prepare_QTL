@@ -5,9 +5,10 @@ from collections import defaultdict
 import gzip
 
 
-CALL_FIELDS = (
+LEGACY_CALL_FIELDS = (
     "donor_id", "run_id", "target_depth", "seed", "chrom", "begin", "end", "coverage", "mod_score",
 )
+CALL_FIELDS = LEGACY_CALL_FIELDS + ("discretized_mod_score",)
 MITOCHONDRIAL_CONTIGS = ("chrM", "MT", "M", "chrMT", "NC_012920", "NC_012920.1")
 BED_COLUMNS = {"chrom", "begin", "end", "mod_score", "type", "cov"}
 CALLER_KEYS = ("pb-cpg-tools-version", "pileup-mode", "modsites-mode", "min-coverage", "min-mapq")
@@ -28,6 +29,16 @@ def integer(value, minimum, where):
     if number < minimum:
         raise ValueError(f"{where} must be at least {minimum}")
     return number
+
+
+def modification_score(value, field, where):
+    try:
+        score = float(value)
+    except ValueError as error:
+        raise ValueError(f"{where} requires a numeric {field}") from error
+    if not 0 <= score <= 100:
+        raise ValueError(f"{where} {field} must be between 0 and 100")
+    return score
 
 
 def read_mask(path, contig, length, reference):
@@ -104,21 +115,16 @@ def read_bed(path, contig, mask, length, reference, *, allow_multiple_sources=Fa
             coverage = integer(fields[metadata["cov"]], 0, f"{where} coverage")
             if fields[metadata["type"]].casefold() not in {"total", "combined"}:
                 raise ValueError(f"{where} requires a combined CpG call")
-            try:
-                score = float(fields[metadata["mod_score"]])
-            except ValueError as error:
-                raise ValueError(
-                    f"{where} requires a numeric modification score"
-                ) from error
-            if not 0 <= score <= 100:
-                raise ValueError(
-                    f"{where} modification score must be between 0 and 100"
-                )
+            score = modification_score(fields[metadata["mod_score"]], "modification score", where)
+            discretized_score = None
+            if "discretized_mod_score" in metadata:
+                discretized_score = fields[metadata["discretized_mod_score"]]
+                modification_score(discretized_score, "discretized_mod_score", where)
             if begin in seen:
                 raise ValueError(f"{where} has a duplicate CpG position")
             seen.add(begin)
             if not masked_cpg(begin, mask):
-                panel[begin] = (coverage, score)
+                panel[begin] = (coverage, score, discretized_score)
     if metadata is None:
         raise ValueError(f"BED {path} does not have the pb-CpG-tools column header")
     for key in CALLER_KEYS:
@@ -132,7 +138,7 @@ def read_bed(path, contig, mask, length, reference, *, allow_multiple_sources=Fa
     profile = {key: next(iter(caller[key])) for key in CALLER_KEYS}
     profile["basemod-source"] = "; ".join(sorted(sources)) if sources else "unrecorded"
     min_coverage = integer(profile["min-coverage"], 1, f"BED {path} minimum coverage")
-    if any(coverage < min_coverage for coverage, _ in panel.values()):
+    if any(coverage < min_coverage for coverage, _, _ in panel.values()):
         raise ValueError(f"BED {path} has calls below its declared minimum coverage")
     return panel, profile, len(seen)
 

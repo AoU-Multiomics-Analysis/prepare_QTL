@@ -76,47 +76,84 @@ with_support <- function(rows) {
 }
 support_shapes <- scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 1), guide = "none")
 
-make_circos <- function(sites) {
+make_circos <- function(sites, cohort_size, donor_means) {
+  if (!"mean_observed_coverage" %in% names(sites)) {
+    stop("Regenerate full_depth_sites.tsv from merged CpG calls to include mean observed coverage")
+  }
   if (
     !nrow(sites) || n_distinct(sites$chrom) != 1L ||
-    any(!is.finite(sites$mean_score_pct)) ||
-    any(sites$mean_score_pct < 0 | sites$mean_score_pct > 100) ||
-    any(sites$begin < 0 | sites$begin >= sites$end | sites$end > contig_length)
+    any(!is.finite(sites$mean_score_pct) | sites$mean_score_pct < 0 | sites$mean_score_pct > 100) ||
+    any(!is.finite(sites$mean_observed_coverage) | sites$mean_observed_coverage <= 0) ||
+    any(!is.finite(sites$donors) | sites$donors < 1 | sites$donors > cohort_size) ||
+    any(sites$begin < 0 | sites$begin >= sites$end | sites$end > contig_length) ||
+    anyNA(sites$excluded_boundary)
   ) {
     stop("Invalid full-depth CpG sites for circular plotting")
   }
 
+  max_score <- max(pretty(c(0, max(1, sites$mean_score_pct)), n = 3))
+  max_depth <- 20 * ceiling(max(sites$mean_observed_coverage) / 20)
+  tracks <- tibble(
+    track = c("Score", "Donors", "Depth"),
+    inner_radius = c(0.76, 0.53, 0.27),
+    outer_radius = c(1, 0.69, 0.45),
+    band_color = c("#F6E4D9", "#E8EFF6", "#F0E9F4"),
+    trace_color = c(burnt, slate, "#705286"),
+    baseline_color = c("#C89373", "#9CB0C2", "#BAA4C9"),
+    label = c(paste0("Mean methylation score (0–", max_score, "%)"),
+              paste0("Scored donors (0–", cohort_size, ")"),
+              paste0("Mean read depth (0–", max_depth, " reads)"))
+  )
+
   # BED coordinates advance clockwise from the top of the plot.
   angle_at <- function(position) pi / 2 - 2 * pi * position / contig_length
-  inner <- 0.46
-  outer <- 1
-  max_ring_score <- max(pretty(c(0, max(1, sites$mean_score_pct)), n = 3))
-  ring_scores <- seq(0, max_ring_score, length.out = 3)
-  radius_at <- function(score) inner + (outer - inner) * score / max_ring_score
+  radius_at <- function(track, fraction) {
+    index <- match(track, tracks$track)
+    inner <- tracks$inner_radius[index]
+    inner + fraction * (tracks$outer_radius[index] - inner)
+  }
+  with_positions <- function(rows) {
+    mutate(rows, x = radius * cos(angle), y = radius * sin(angle))
+  }
+  ring_polygon <- function(arc) {
+    arc_points <- tibble(angle = c(arc, rev(arc)), fraction = rep(c(1, 0), each = length(arc)))
+    crossing(tracks, vertex = seq_len(nrow(arc_points))) |>
+      mutate(angle = arc_points$angle[vertex], fraction = arc_points$fraction[vertex],
+             radius = radius_at(track, fraction)) |>
+      with_positions()
+  }
 
+  band <- ring_polygon(seq(0, 2 * pi, length.out = 481))
   boundary_layer <- if (boundary_exclude_bp > 0) {
     # Negative coordinates continue around the origin from the end of chrM.
     arc <- angle_at(seq(-boundary_exclude_bp, boundary_exclude_bp, length.out = 121))
-    sector <- tibble(angle = c(arc, rev(arc)), radius = rep(c(outer, inner), each = length(arc))) |>
-      mutate(x = radius * cos(angle), y = radius * sin(angle))
-    boundary_label <- paste0("±", format(boundary_exclude_bp, trim = TRUE, scientific = FALSE),
-                             " bp masked in B and C")
     list(
-      geom_polygon(data = sector, aes(x, y), fill = "#DEE4E8"),
-      annotate("text", x = 0, y = 1.32, label = boundary_label, color = slate, size = 2.4)
+      geom_polygon(data = ring_polygon(arc), aes(x, y, group = track), fill = "#D9DEE3"),
+      annotate("text", x = 0, y = 1.34,
+               label = paste0("±", format(boundary_exclude_bp, trim = TRUE, scientific = FALSE),
+                              " bp masked in B and C"),
+               color = slate, size = 2.35)
     )
   }
+  ring_grid <- crossing(tracks, fraction = c(0, 0.5, 1), angle = seq(0, 2 * pi, length.out = 361)) |>
+    mutate(radius = radius_at(track, fraction)) |>
+    with_positions()
+  start_mark <- transmute(tracks, x = 0, y = inner_radius, xend = 0, yend = outer_radius)
 
-  stems <- sites |>
+  sites <- sites |>
+    arrange(begin) |>
     mutate(angle = angle_at((begin + end) / 2),
-           x = inner * cos(angle), y = inner * sin(angle),
-           end_x = radius_at(mean_score_pct) * cos(angle),
-           end_y = radius_at(mean_score_pct) * sin(angle),
-           excluded = boundary_exclude_bp > 0 &
-             (begin < boundary_exclude_bp | begin + 2 > contig_length - boundary_exclude_bp),
-           stem_color = if_else(excluded, "#697B89", burnt))
-  rings <- crossing(score = ring_scores, angle = seq(0, 2 * pi, length.out = 361)) |>
-    mutate(x = radius_at(score) * cos(angle), y = radius_at(score) * sin(angle))
+           score_radius = radius_at("Score", mean_score_pct / max_score),
+           x = radius_at("Score", 0) * cos(angle), y = radius_at("Score", 0) * sin(angle),
+           end_x = score_radius * cos(angle), end_y = score_radius * sin(angle),
+           stem_color = if_else(excluded_boundary, "#697B89", burnt))
+  traces <- bind_rows(
+    transmute(sites, angle, track = "Donors", radius = radius_at("Donors", donors / cohort_size)),
+    transmute(sites, angle, track = "Depth", radius = radius_at("Depth", mean_observed_coverage / max_depth))
+  ) |>
+    left_join(select(tracks, track, trace_color), by = "track") |>
+    with_positions()
+
   tick_positions <- pretty(c(0, contig_length), n = 8)
   tick_step <- diff(tick_positions)[[1]]
   tick_positions <- tick_positions[tick_positions >= 0 & tick_positions <= contig_length - tick_step / 2]
@@ -129,35 +166,110 @@ make_circos <- function(sites) {
            label_justify = case_when(cos(angle) > 0.65 ~ 0, cos(angle) < -0.65 ~ 1, TRUE ~ 0.5),
            label = position_label(position))
 
-  scale_angle <- 0.87 * pi
-  ring_labels <- tibble(score = ring_scores) |>
-    mutate(x = radius_at(score) * cos(scale_angle),
-           y = radius_at(score) * sin(scale_angle),
-           label = paste0(format(score, trim = TRUE), "%"))
-
-  ggplot() +
+  plot <- ggplot() +
+    geom_polygon(data = band, aes(x, y, group = track, fill = band_color)) +
+    scale_fill_identity() +
     boundary_layer +
-    geom_path(data = rings, aes(x, y, group = score), color = "#CCD5DC", linewidth = 0.27) +
-    geom_segment(data = stems, aes(x, y, xend = end_x, yend = end_y, color = stem_color),
-                 alpha = 0.58, linewidth = 0.18) +
-    geom_point(data = stems, aes(end_x, end_y, color = stem_color), alpha = 0.70, size = 0.34) +
+    geom_path(data = ring_grid, aes(x, y, group = interaction(track, fraction)),
+              color = "#D0D9E0", linewidth = 0.23) +
+    geom_path(data = filter(ring_grid, fraction == 0), aes(x, y, group = track, color = baseline_color),
+              linewidth = 0.37) +
+    geom_segment(data = start_mark, aes(x, y, xend = xend, yend = yend),
+                 color = "#9EA7AF", linewidth = 0.29, linetype = "dashed") +
+    geom_segment(data = sites, aes(x, y, xend = end_x, yend = end_y, color = stem_color),
+                 alpha = 0.64, linewidth = 0.22) +
+    geom_point(data = sites, aes(end_x, end_y, color = stem_color), alpha = 0.66, size = 0.36) +
+    geom_path(data = traces, aes(x, y, group = track, color = trace_color), linewidth = 0.36) +
     scale_color_identity() +
-    geom_segment(data = ticks, aes(x, y, xend = end_x, yend = end_y),
-                 color = slate, linewidth = 0.31) +
-    geom_text(data = ticks, aes(label_x, label_y, label = label, hjust = label_justify),
-              color = ink, size = 2.55) +
-    geom_label(data = ring_labels, aes(x, y, label = label), color = slate, size = 2.25,
-               fill = "white", label.padding = unit(0.05, "lines"), linewidth = 0) +
-    annotate("text", x = 0, y = 0.055, label = sites$chrom[[1]], color = ink,
-             fontface = "bold", size = 4.9) +
-    annotate("text", x = 0, y = -0.14, label = "Full-depth mean\nmethylation",
-             color = slate, size = 2.55, lineheight = 0.9) +
-    coord_fixed(xlim = c(-1.40, 1.40), ylim = c(-1.29, if (boundary_exclude_bp > 0) 1.39 else 1.29),
+    geom_segment(data = ticks, aes(x, y, xend = end_x, yend = end_y), color = slate, linewidth = 0.3) +
+    geom_text(data = ticks, aes(label_x, label_y, label = label, hjust = label_justify), size = 2.5, color = ink) +
+    annotate("text", x = 0, y = 0.055, label = sites$chrom[[1]], color = ink, size = 4.9, fontface = "bold") +
+    annotate("text", x = 0, y = -0.075, label = "Full depth", color = slate, size = 2.6) +
+    coord_fixed(xlim = c(-1.41, 1.41), ylim = c(-1.24, if (boundary_exclude_bp > 0) 1.40 else 1.27),
                 expand = FALSE, clip = "off") +
-    labs(tag = "A") +
     theme_void(base_family = "sans") +
-    theme(plot.tag = element_text(size = 12, face = "bold", color = ink),
-          plot.tag.position = c(0.025, 0.985), plot.margin = margin(5, 8, 5, 8))
+    theme(plot.margin = margin(2, 7, 2, 7))
+  support_min <- numeric_setting("full_depth_donor_min_support_pct", 0, 100)
+  supported_sites <- numeric_setting("full_depth_donor_mean_eligible_sites", 0, nrow(sites))
+  list(plot = plot, key = tracks,
+       distribution = make_donor_error_histogram(donor_means, nrow(sites), supported_sites, support_min, cohort_size))
+}
+
+make_donor_error_histogram <- function(rows, all_sites, supported_sites, support_min, cohort_size) {
+  site_sets <- c("all", "supported")
+  site_counts <- c(all = all_sites, supported = supported_sites)
+  if (
+    !all(rows$site_set %in% site_sets) || sum(rows$site_set == "all") != cohort_size ||
+    sum(rows$site_set == "supported") > cohort_size ||
+    any(!is.finite(rows$mean_score_pct) | rows$mean_score_pct < 0 | rows$mean_score_pct > 100) ||
+    any(!is.finite(rows$scored_cpgs) | rows$scored_cpgs < 1 |
+        rows$scored_cpgs > site_counts[rows$site_set])
+  ) {
+    stop("Invalid full-depth donor mean scores for plotting")
+  }
+
+  plot_rows <- mutate(rows, plot_score_pct = mean_score_pct)
+  score_label <- "Mean CpG methylation score per donor (%)"
+  error_fields <- c("metafora_scored_cpgs", "metafora_error_pct")
+  if (any(error_fields %in% names(rows))) {
+    if (!all(error_fields %in% names(rows))) {
+      stop("Incomplete full-depth donor error columns")
+    }
+    counts <- rows$metafora_scored_cpgs
+    scores <- rows$metafora_error_pct
+    if (any(!is.finite(counts) | counts < 0 | counts != floor(counts) | counts > rows$scored_cpgs) ||
+        any((counts == 0) != is.na(scores)) ||
+        any(scores < 0 | scores > 100, na.rm = TRUE)) {
+      stop("Invalid full-depth donor error estimates for plotting")
+    }
+    if (any(counts > 0)) {
+      plot_rows <- rows |>
+        filter(metafora_scored_cpgs > 0) |>
+        mutate(plot_score_pct = metafora_error_pct)
+      score_label <- "METAFORA-style chrM error estimate (%)"
+    }
+  }
+
+  site_labels <- c("All scored CpGs", paste0(support_min, "%+ support (", supported_sites, " eligible CpGs)"))
+  ggplot(plot_rows, aes(plot_score_pct, color = site_set, linetype = site_set, linewidth = site_set)) +
+    stat_bin(geom = "step", position = "identity", direction = "mid", binwidth = 0.1, boundary = 0, pad = TRUE,
+             show.legend = TRUE) +
+    scale_color_manual(values = c(all = slate, supported = burnt), limits = site_sets, labels = site_labels) +
+    scale_linetype_manual(values = c(all = "dashed", supported = "solid"),
+                          limits = site_sets, labels = site_labels) +
+    scale_linewidth_manual(values = c(all = 0.8, supported = 0.45), guide = "none") +
+    scale_x_continuous(breaks = breaks_pretty(n = 4)) +
+    scale_y_continuous(breaks = breaks_pretty(n = 3), expand = expansion(mult = c(0, 0.07))) +
+    labs(x = score_label, y = "Donors", color = NULL, linetype = NULL) +
+    base_theme +
+    theme(axis.title = element_text(size = 7.5),
+          legend.key.width = unit(8, "mm"),
+          plot.margin = margin(2, 7, 4, 11))
+}
+
+draw_circos <- function(circos) {
+  pushViewport(viewport(layout = grid.layout(3, 1,
+    heights = unit.c(unit(14, "mm"), unit(1, "null"), unit(39, "mm"))
+  )))
+  pushViewport(viewport(layout.pos.row = 1))
+  pushViewport(viewport(x = unit(1, "npc") - unit(2, "mm"), width = unit(52, "mm"),
+                        just = c("right", "center")))
+  y <- c(0.79, 0.50, 0.21)
+  grid.rect(x = 0.071, y = y, width = 0.13, height = 0.18,
+            gp = gpar(fill = circos$key$band_color, col = NA))
+  grid.segments(x0 = 0.02, x1 = 0.122, y0 = y, y1 = y,
+                gp = gpar(col = circos$key$trace_color, lwd = 1.55))
+  grid.text(circos$key$label, x = 0.17, y = y, just = "left",
+            gp = gpar(col = ink, fontsize = 7.4))
+  popViewport(2)
+  pushViewport(viewport(layout.pos.row = 2))
+  print(circos$plot, vp = viewport())
+  popViewport()
+  pushViewport(viewport(layout.pos.row = 3))
+  print(circos$distribution, vp = viewport())
+  popViewport(2)
+  grid.text("A", x = unit(8.2, "mm"), y = unit(1, "npc") - unit(5.5, "mm"),
+            just = c("left", "centre"), gp = gpar(fontsize = 12, fontface = "bold", col = ink))
 }
 
 place_coverage_labels <- function(points, y_scale) {
@@ -519,7 +631,9 @@ write_pdf <- function(name, width, height, draw) {
 }
 
 minimum <- read_output("panel_a.tsv")
-contig <- make_circos(read_output("full_depth_sites.tsv"))
+cohort_size <- numeric_setting("donors", 1)
+donor_means <- read_output("full_depth_donor_means.tsv")
+contig <- make_circos(read_output("full_depth_sites.tsv"), cohort_size, donor_means)
 tradeoff <- make_tradeoff(minimum)
 histograms <- read_output("donor_score_histogram.tsv", col_types = cols(
   target_depth = col_integer(), score_cutoff_pct = col_double(), bin = col_integer(),
@@ -527,7 +641,7 @@ histograms <- read_output("donor_score_histogram.tsv", col_types = cols(
   scored_donors = col_integer(), median_scored_cpgs = col_double()
 )) |>
   group_split(target_depth)
-specificity <- make_specificity(read_output("pooled_specificity.tsv"), numeric_setting("donors", 1))
+specificity <- make_specificity(read_output("pooled_specificity.tsv"), cohort_size)
 achieved <- make_achieved(read_output("arm_coverage.tsv"), read_output("arm_specificity.tsv"))
 
 grDevices::pdf(file = NULL)
@@ -537,14 +651,12 @@ histogram_grobs <- lapply(seq_along(histograms), function(index) {
 specificity_grobs <- paired_grobs(specificity)
 achieved_grobs <- paired_grobs(achieved)
 invisible(dev.off())
-figure_height <- max(113, 11 + 34 * ceiling(length(histogram_grobs) / 3))
+figure_height <- max(121, 11 + 34 * ceiling(length(histogram_grobs) / 3))
 
 draw_composite <- function() {
-  pushViewport(viewport(layout = grid.layout(1, 3, widths = unit(c(0.84, 1.62, 1.41), "null"))))
+  pushViewport(viewport(layout = grid.layout(1, 3, widths = unit(c(0.99, 1.62, 1.41), "null"))))
   pushViewport(viewport(layout.pos.col = 1))
-  print(contig + labs(tag = NULL), vp = viewport())
-  grid.text("A", x = unit(8.2, "mm"), y = unit(1, "npc") - unit(5.5, "mm"),
-            just = c("left", "centre"), gp = gpar(fontsize = 12, fontface = "bold", col = ink))
+  draw_circos(contig)
   popViewport()
   pushViewport(viewport(layout.pos.col = 2))
   draw_histograms(histogram_grobs)
@@ -554,14 +666,14 @@ draw_composite <- function() {
   popViewport(2)
 }
 
-write_pdf("coverage_calibration.pdf", 287, figure_height, draw_composite)
-grDevices::png(file.path(output_dir, "coverage_calibration.png"), width = 287, height = figure_height,
+write_pdf("coverage_calibration.pdf", 300, figure_height, draw_composite)
+grDevices::png(file.path(output_dir, "coverage_calibration.png"), width = 300, height = figure_height,
                units = "mm", res = 280, bg = "white", type = "cairo")
 grid.newpage()
 draw_composite()
 invisible(dev.off())
 
-write_pdf("methylation_circos.pdf", 104, 101, function() print(contig, newpage = FALSE))
+write_pdf("methylation_circos.pdf", 104, 121, function() draw_circos(contig))
 write_pdf("donor_score_histogram.pdf", 128, figure_height, function() {
   draw_histograms(histogram_grobs, show_legend = TRUE)
 })

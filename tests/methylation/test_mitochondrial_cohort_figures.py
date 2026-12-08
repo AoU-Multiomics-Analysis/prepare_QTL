@@ -12,6 +12,7 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "mitochondrial_cpg_coverage" / "analyze_cohort.py"
 CALL_HEADER = ("donor_id", "run_id", "target_depth", "seed", "chrom", "begin", "end", "coverage", "mod_score")
+DISCRETIZED_CALL_HEADER = (*CALL_HEADER, "discretized_mod_score")
 MANIFEST_HEADER = (
     "run_id", "target_depth", "seed", "status", "combined_bed", "median_cpg_coverage",
     "himito_fraction_max_methylation",
@@ -32,6 +33,7 @@ MISSING = {
     "one": {(10, 2): "complete", (12, 2): "no_eligible_reads"},
     "two": {(10, 2): "skipped_insufficient_depth", (12, 2): "skipped_insufficient_depth"},
 }
+DISCRETIZED_FULL_SCORES = {"one": {10: 0, 30: 25, 60: 50}, "two": {10: 10, 30: 0, 100: 30}}
 
 
 def write_tsv(path, fieldnames, rows):
@@ -45,7 +47,7 @@ def run_id(target, seed):
     return "full" if target is None else f"depth_{target}_seed_{seed}"
 
 
-def write_fixture(fixtures):
+def write_fixture(fixtures, *, discretized=False):
     fixtures.mkdir(parents=True, exist_ok=True)
     calls = []
     manifests = []
@@ -53,8 +55,12 @@ def write_fixture(fixtures):
         rows = []
         for (target, seed), sites in draws.items():
             run = run_id(target, seed)
-            calls.extend((donor, run, target, seed, "chrM", begin + 1000, begin + 1001, depth, score)
-                         for begin, depth, score in sites)
+            for begin, depth, score in sites:
+                call = (donor, run, target, seed, "chrM", begin + 1000, begin + 1001, depth, score)
+                if discretized:
+                    discrete_score = DISCRETIZED_FULL_SCORES[donor][begin] if target is None else None
+                    call += (discrete_score,)
+                calls.append(call)
             # The analysis consumes the manifest as metadata. It never opens its embedded BED paths.
             rows.append((run, target, seed, "complete", f"gs://test/{run}.bed.gz", target or 45, 0.2))
         for (target, seed), status in MISSING[donor].items():
@@ -62,7 +68,7 @@ def write_fixture(fixtures):
         manifest = fixtures / f"{donor} run manifest.tsv"
         write_tsv(manifest, MANIFEST_HEADER, rows)
         manifests.append(str(manifest))
-    write_tsv(fixtures / "calls.tsv", CALL_HEADER, calls)
+    write_tsv(fixtures / "calls.tsv", DISCRETIZED_CALL_HEADER if discretized else CALL_HEADER, calls)
     (fixtures / "sample_ids.txt").write_text("\n".join(CALLS) + "\n", encoding="utf-8")
     (fixtures / "run_manifests.txt").write_text("\n".join(manifests) + "\n", encoding="utf-8")
 
@@ -109,8 +115,91 @@ class CohortFiguresTest(unittest.TestCase):
         circos = {int(row["begin"]): row for row in read_rows(output / "full_depth_sites.tsv")}
         self.assertEqual(float(circos[1010]["mean_score_pct"]), 40)
         self.assertEqual(int(circos[1010]["donors"]), 2)
+        self.assertEqual(float(circos[1010]["mean_observed_coverage"]), 41)
         self.assertEqual(float(circos[1060]["mean_score_pct"]), 95)
         self.assertEqual(int(circos[1060]["donors"]), 1)
+        self.assertEqual(float(circos[1060]["mean_observed_coverage"]), 80)
+
+    def test_full_depth_donor_means_use_inclusive_locus_support(self):
+        calls = []
+        for donor in range(19):
+            calls.extend((
+                (donor, "full", None, None, "chrM", 20, 21, 45, donor + 5),
+                (donor, "full", None, None, "chrM", 1010, 1011, 45, donor + 3),
+            ))
+            if donor < 18:
+                calls.append((donor, "full", None, None, "chrM", 1020, 1021, 45, 100))
+        calls.extend((
+            (19, "full", None, None, "chrM", 1030, 1031, 45, 100),
+            (0, "depth_10_seed_1", 10, 1, "chrM", 1010, 1011, 8, 100),
+        ))
+        write_tsv(self.directory / "calls.tsv", CALL_HEADER, reversed(calls))
+        result = self.run_summary(use_manifests=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.directory / "results"
+        donor_means = read_rows(output / "full_depth_donor_means.tsv")
+        self.assertEqual(tuple(donor_means[0]), (
+            "site_set", "scored_cpgs", "mean_score_pct", "metafora_scored_cpgs", "metafora_error_pct",
+        ))
+        self.assertTrue(all(row["metafora_scored_cpgs"] == "0" and row["metafora_error_pct"] == ""
+                            for row in donor_means))
+        scores = {site_set: [(int(row["scored_cpgs"]), float(row["mean_score_pct"])) for row in donor_means
+                             if row["site_set"] == site_set] for site_set in ("all", "supported")}
+        self.assertEqual(scores["all"], [(2, 22)] + [(3, (108 + 2 * donor) / 3) for donor in range(18)] + [(1, 100)])
+        self.assertEqual(scores["supported"], [(2, donor + 4) for donor in range(19)])
+        settings = {row["setting"]: row["value"] for row in read_rows(output / "settings.tsv")}
+        self.assertEqual(settings["full_depth_donor_min_support_pct"], "95")
+        self.assertEqual(settings["full_depth_donor_mean_eligible_sites"], "2")
+
+    def test_full_depth_donor_means_allow_no_eligible_sites(self):
+        write_tsv(self.directory / "calls.tsv", CALL_HEADER, (
+            ("one", "full", None, None, "chrM", 1010, 1011, 40, 20),
+            ("two", "full", None, None, "chrM", 1020, 1021, 42, 60),
+            ("one", "depth_10_seed_1", 10, 1, "chrM", 1010, 1011, 8, 30),
+        ))
+        result = self.run_summary(use_manifests=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        means = self.directory / "results" / "full_depth_donor_means.tsv"
+        self.assertEqual(read_rows(means), [
+            {"site_set": "all", "scored_cpgs": "1", "mean_score_pct": "20.0",
+             "metafora_scored_cpgs": "0", "metafora_error_pct": ""},
+            {"site_set": "all", "scored_cpgs": "1", "mean_score_pct": "60.0",
+             "metafora_scored_cpgs": "0", "metafora_error_pct": ""},
+        ])
+
+    def test_metafora_error_uses_full_depth_discretized_scores_in_both_site_sets(self):
+        write_tsv(self.directory / "calls.tsv", DISCRETIZED_CALL_HEADER, (
+            ("one", "full", None, None, "chrM", 20, 21, 2, 20, 40),
+            ("one", "full", None, None, "chrM", 1010, 1011, 6, 10, None),
+            ("one", "full", None, None, "chrM", 1020, 1021, 4, 60, 0),
+            ("one", "full", None, None, "chrM", 1030, 1031, 8, 70, 75),
+            ("two", "full", None, None, "chrM", 20, 21, 4, 80, None),
+            ("two", "full", None, None, "chrM", 1010, 1011, 6, 80, None),
+            ("one", "depth_10_seed_1", 10, 1, "chrM", 1010, 1011, 5, 100, 99),
+        ))
+        result = self.run_summary(use_manifests=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.directory / "results"
+        means = read_rows(output / "full_depth_donor_means.tsv")
+        self.assertEqual([row["site_set"] for row in means], ["all", "all", "supported", "supported"])
+        self.assertEqual([int(row["scored_cpgs"]) for row in means], [4, 2, 2, 2])
+        self.assertEqual([float(row["mean_score_pct"]) for row in means], [40, 80, 15, 80])
+        self.assertEqual([int(row["metafora_scored_cpgs"]) for row in means], [3, 0, 1, 0])
+        self.assertAlmostEqual(float(means[0]["metafora_error_pct"]), (20 + 0 + 60) / 3)
+        self.assertAlmostEqual(float(means[2]["metafora_error_pct"]), 20)
+        self.assertEqual(means[1]["metafora_error_pct"], "")
+        self.assertEqual(means[3]["metafora_error_pct"], "")
+
+    def test_rejects_invalid_discretized_scores_in_downsample_calls(self):
+        for invalid in ("text", "nan", "inf", -1, 101):
+            with self.subTest(score=invalid):
+                write_tsv(self.directory / "calls.tsv", DISCRETIZED_CALL_HEADER, (
+                    ("one", "full", None, None, "chrM", 1010, 1011, 40, 20, None),
+                    ("one", "depth_10_seed_1", 10, 1, "chrM", 1010, 1011, 8, 30, invalid),
+                ))
+                result = self.run_summary(use_manifests=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("discretized modification score must be a percent between 0 and 100", result.stderr)
 
     def test_pooled_specificity_averages_available_seeds_and_counts_unique_donors(self):
         result = self.run_summary("--max-coverage", "8")
@@ -200,7 +289,7 @@ class CohortFiguresTest(unittest.TestCase):
             for run, target, seed, depth in (("full", None, None, 50), ("depth_10_seed_1", 10, 1, 8)):
                 writer.writerows(("one", run, target, seed, "chrM", begin, begin + 1, depth, 80)
                                  for begin in edge_sites)
-                writer.writerow(("edge", run, target, seed, "chrM", 499, 500, depth, 80))
+                writer.writerow(("edge", run, target, seed, "chrM", 499, 500, depth + 10, 80))
         edge_manifest = self.directory / "edge run manifest.tsv"
         write_tsv(edge_manifest, MANIFEST_HEADER, (
             ("full", "", "", "complete", "gs://test/full.bed.gz", 50, 0.2),
@@ -218,6 +307,7 @@ class CohortFiguresTest(unittest.TestCase):
                          ["true", "false", "false", "true"])
         self.assertEqual(float(circos[499]["mean_score_pct"]), 80)
         self.assertEqual(int(circos[499]["donors"]), 2)
+        self.assertEqual(float(circos[499]["mean_observed_coverage"]), 55)
         tradeoff = read_rows(output / "panel_a.tsv")[0]
         self.assertEqual(int(tradeoff["donors"]), 2)
         self.assertEqual(float(tradeoff["full_depth_sites"]), 8)
@@ -288,8 +378,9 @@ class CohortFiguresTest(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--fixture-dir", type=Path)
+    parser.add_argument("--with-discretized-scores", action="store_true")
     args, unittest_args = parser.parse_known_args()
     if args.fixture_dir:
-        write_fixture(args.fixture_dir.resolve())
+        write_fixture(args.fixture_dir.resolve(), discretized=args.with_discretized_scores)
     else:
         unittest.main(argv=[sys.argv[0], *unittest_args])
