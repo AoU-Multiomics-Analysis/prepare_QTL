@@ -100,6 +100,51 @@ class CiPathTests(unittest.TestCase):
                     self.assertEqual(self.heavy_jobs(path, event), set())
 
 
+class ImagePublishTests(unittest.TestCase):
+    def test_cpg_publisher_records_only_a_valid_digest_for_the_pushed_tag(self):
+        path = ROOT / '.github/workflows/pb-cpg-downsample-image.yml'
+        workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+        command = workflow['jobs']['publish_pb_cpg_downsample_image']['steps'][-1]['run']
+        repository = 'ghcr.io/aou-multiomics-analysis/prepare_qtl'
+        commit = 'c' * 40
+        digest = 'sha256:' + 'a' * 64
+        docker_stub = '''
+docker() {
+  case "$1" in
+    load|tag) return 0 ;;
+    push) [[ "$2" == "$EXPECTED_TAG" ]] ;;
+    inspect) printf 'pb-cpg-downsample@%s\\n' "$MOCK_DIGEST" ;;
+    buildx)
+      [[ "$*" == "buildx imagetools inspect --format {{.Manifest.Digest}} $EXPECTED_TAG" ]] || return 2
+      printf '%s\\n' "$MOCK_DIGEST"
+      return "$MOCK_STATUS"
+      ;;
+    *) return 2 ;;
+  esac
+}
+'''
+        cases = [(digest, 0, True), ('', 0, False), ('sha256:abc', 0, False), (digest, 1, False)]
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / 'summary.md'
+            for response, status, valid in cases:
+                with self.subTest(response=response, status=status):
+                    summary.write_text('')
+                    result = subprocess.run(
+                        ['bash', '-c', docker_stub + command], capture_output=True, text=True,
+                        env={**os.environ, 'RUNNER_TEMP': directory, 'GITHUB_STEP_SUMMARY': str(summary),
+                             'GITHUB_REPOSITORY': 'AoU-Multiomics-Analysis/prepare_QTL', 'GITHUB_SHA': commit,
+                             'EXPECTED_TAG': f'{repository}:pb-cpg-downsample-{commit}',
+                             'MOCK_DIGEST': response, 'MOCK_STATUS': str(status)},
+                    )
+                    if valid:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(summary.read_text(),
+                                         f'CpG downsampling WDL image input: {repository}@{digest}\n')
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(summary.read_text(), '')
+
+
 class IntegrationSelectionTests(unittest.TestCase):
     def setUp(self):
         workflow = yaml.load(
