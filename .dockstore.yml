@@ -56,6 +56,9 @@ workflows:
     primaryDescriptorPath: /workflows/methylation/PbCpgCoverageAnalysis.wdl
     name: pb_cpg_coverage_analysis
   - subclass: WDL
+    primaryDescriptorPath: /workflows/methylation/CpgStatistics.wdl
+    name: cpg_statistics
+  - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/MethBat_jointseg.wdl
     name: MethBat_jointseg
   - subclass: WDL
