@@ -16,6 +16,8 @@ from pathlib import Path
 from statistics import median
 from urllib.parse import quote, urlsplit
 
+from cpg_calls import CALL_FIELDS, integer, masked_cpg, read_bed, read_mask
+
 
 EXCLUDED_ALIGNMENT_FLAGS = "UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY"
 MIN_CPG_COVERAGE = 4
@@ -35,6 +37,7 @@ SAMPLE_MANIFEST_FIELDS = (
 GCS_PATH = re.compile(r"gs://[a-z0-9][a-z0-9._-]*/[^?#\t\r\n]+")
 GCS_IDENTITY = re.compile(r"generation:([1-9][0-9]*)")
 SHA256 = re.compile(r"[a-fA-F0-9]{64}")
+CALL_TABLE = "cpg_calls.tsv.gz"
 
 
 def log(message):
@@ -55,6 +58,26 @@ def local_input(path, label):
     if not local_path.is_file() or not os.access(local_path, os.R_OK):
         raise ValueError(f"Cannot read the local {label}")
     return local_path
+
+
+def merge_call_tables(list_file):
+    table_paths = local_input(list_file, "CpG call table list").read_text(encoding="utf-8").splitlines()
+    if not table_paths or any(not path for path in table_paths):
+        raise ValueError("The CpG call table list must contain nonempty paths")
+    tables = [local_input(path, "CpG call table") for path in table_paths]
+    with tempfile.TemporaryDirectory(prefix="merge-cpg-calls-", dir=".") as directory:
+        staged = Path(directory) / CALL_TABLE
+        with gzip.open(staged, "wt", compresslevel=6, encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+            writer.writerow(CALL_FIELDS)
+            for table in tables:
+                with gzip.open(table, "rt", encoding="utf-8", newline="") as source:
+                    rows = csv.reader(source, delimiter="\t")
+                    if tuple(next(rows, ())) != CALL_FIELDS:
+                        raise ValueError("A CpG call table has an unexpected header")
+                    writer.writerows(rows)
+        staged.rename(CALL_TABLE)
+    log(f"Merged CpG call tables: samples={len(tables)}")
 
 
 def validate_alignment_provenance(scope, sa_tags_preserved):
@@ -147,16 +170,18 @@ def extract_contig(args, bai, output_bam):
         log(f"Reading {args.contig} from a local BAM")
     run("samtools", "view", "-b", "-o", output_bam, "-X", source, bai, args.contig, env=env)
     header = run("samtools", "view", "-H", output_bam, capture=True)
-    references = {
-        field[3:] for line in header.splitlines() if line.startswith("@SQ\t")
-        for field in line.split("\t")[1:] if field.startswith("SN:")
-    }
+    references = {}
+    for line in header.splitlines():
+        if line.startswith("@SQ\t"):
+            tags = dict(field.split(":", 1) for field in line.split("\t")[1:])
+            references[tags["SN"]] = tags["LN"]
     if args.contig not in references or len(references) < 2:
         raise ValueError(
             "NUMT filtering requires the selected contig and other references "
             "in the original whole-genome BAM header"
         )
     run("samtools", "index", output_bam)
+    return integer(references[args.contig], 1, "Mitochondrial reference length")
 
 
 def filter_contig(args, input_bam, retained_bam, numt_bam, summary_path):
@@ -191,30 +216,11 @@ def filter_contig(args, input_bam, retained_bam, numt_bam, summary_path):
         ))
 
 
-def median_cpg_coverage(bed):
-    coverage_column = None
-    coverages = []
-    with gzip.open(bed, "rt", encoding="utf-8") as stream:
-        for number, line in enumerate(stream, start=1):
-            line = line.rstrip("\r\n")
-            if line.startswith("#chrom\t"):
-                columns = line.split("\t")
-                if coverage_column is not None or columns.count("cov") != 1:
-                    raise ValueError(f"{bed.name}:{number} must declare one cov column")
-                coverage_column = columns.index("cov")
-            elif line and not line.startswith("#"):
-                if coverage_column is None:
-                    raise ValueError(f"{bed.name}:{number} is missing a cov column header")
-                try:
-                    coverage = int(line.split("\t")[coverage_column])
-                except (ValueError, IndexError) as error:
-                    raise ValueError(f"{bed.name}:{number} has an invalid cov value") from error
-                if coverage < MIN_CPG_COVERAGE:
-                    raise ValueError(f"{bed.name}:{number} has cov below the caller minimum")
-                coverages.append(coverage)
-    if coverage_column is None:
-        raise ValueError(f"{bed.name} is missing a cov column header")
-    return median(coverages) if coverages else None
+def write_panel_calls(writer, args, run_id, depth, seed, panel, pileup):
+    writer.writerows(
+        (args.sample_id, run_id, depth, seed, args.contig, site, site + 1, *pileup[site])
+        for site in sorted(panel.intersection(pileup))
+    )
 
 
 def pileup(bam, results, run_id, args):
@@ -239,6 +245,7 @@ def pileup(bam, results, run_id, args):
 def downsample(args):
     validate_alignment_provenance(args.alignment_scope, args.sa_tags_preserved)
     bai = local_input(args.bai, "BAI")
+    mask_file = local_input(args.numt_mask, "NUMT mask") if args.numt_mask else None
     verify_sha256(bai, args.bai_sha256, "BAI")
     output = Path("output")
     if output.exists():
@@ -250,7 +257,9 @@ def downsample(args):
         results.mkdir()
         input_bam = scratch / "input_slice.bam"
         retained_bam = scratch / "retained.bam"
-        extract_contig(args, bai, input_bam)
+        contig_length = extract_contig(args, bai, input_bam)
+        no_mask = ([], [])
+        mask = read_mask(mask_file, args.contig, contig_length, None) if mask_file else no_mask
         filter_contig(args, input_bam, retained_bam, scratch / "numt.bam", results / "filter_summary.tsv")
         eligible_bam = scratch / "eligible.bam"
         log("Selecting alignments for coverage planning and CpG calling")
@@ -270,16 +279,27 @@ def downsample(args):
         log(f"Eligible alignments={eligible_count}; eligible C+m-tagged alignments={tagged_count}")
         run("samtools", "index", eligible_bam)
         full_bed, full_index = pileup(eligible_bam, results, "full", args)
-        baseline_coverage = median_cpg_coverage(results / full_bed)
-        if baseline_coverage is None:
+        full_calls, _, _ = read_bed(results / full_bed, args.contig, no_mask, contig_length, None)
+        if not full_calls:
             raise ValueError("The full-depth BED has no CpG calls to plan downsampling")
+        baseline_coverage = median(coverage for coverage, _ in full_calls.values())
+        panel = {site for site in full_calls if not masked_cpg(site, mask)}
+        if not panel:
+            raise ValueError("The full-depth BED has no CpG calls after NUMT masking")
         log(f"Full-depth median CpG coverage={baseline_coverage:g}")
+        log(f"CpGs in the full-depth export panel={len(panel)}; NUMT mask supplied={bool(mask_file)}")
         cutoff = args.fraction_max_methylation
 
-        with (results / "run_manifest.tsv").open("w", encoding="utf-8", newline="") as stream:
+        with (
+            (results / "run_manifest.tsv").open("w", encoding="utf-8", newline="") as stream,
+            gzip.open(results / CALL_TABLE, "wt", compresslevel=6, encoding="utf-8", newline="") as calls_stream,
+        ):
             manifest = csv.writer(stream, delimiter="\t", lineterminator="\n")
             manifest.writerow(MANIFEST_FIELDS)
             manifest.writerow(("full", "", "", 1, baseline_coverage, "complete", full_bed, full_index, cutoff))
+            calls = csv.writer(calls_stream, delimiter="\t", lineterminator="\n")
+            calls.writerow(CALL_FIELDS)
+            write_panel_calls(calls, args, "full", None, None, panel, full_calls)
 
             subset = scratch / "subset.bam"
             for depth in args.target_depth:
@@ -301,10 +321,12 @@ def downsample(args):
                         continue
                     run("samtools", "index", subset)
                     bed, index = pileup(subset, results, run_id, args)
-                    observed_coverage = median_cpg_coverage(results / bed)
+                    pileup_calls, _, _ = read_bed(results / bed, args.contig, no_mask, contig_length, None)
+                    observed_coverage = median(coverage for coverage, _ in pileup_calls.values()) if pileup_calls else None
                     manifest.writerow((run_id, depth, seed, fraction, observed_coverage, "complete", bed, index, cutoff))
+                    write_panel_calls(calls, args, run_id, depth, seed, panel, pileup_calls)
         results.rename(output)
-    log("Wrote the Himito summary, run manifest, and combined CpG BEDs and indexes")
+    log("Wrote the Himito summary, run manifest, merged CpG calls, and combined BEDs and indexes")
 
 
 def parse_downsampling_args():
@@ -315,6 +337,8 @@ def parse_downsampling_args():
     parser.add_argument("--bai-sha256", required=True)
     parser.add_argument("--alignment-scope", required=True)
     parser.add_argument("--sa-tags-preserved", choices=("true", "false"), required=True)
+    parser.add_argument("--sample-id", default="sample")
+    parser.add_argument("--numt-mask")
     parser.add_argument("--contig", default="chrM")
     parser.add_argument("--fraction-max-methylation", type=float, default=1.0)
     parser.add_argument("--target-depth", action="append", type=int, required=True)
@@ -326,6 +350,8 @@ def parse_downsampling_args():
 
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.contig):
         parser.error("--contig must be one BAM reference name")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.sample_id):
+        parser.error("--sample-id must contain letters, numbers, dots, underscores, or hyphens")
     if not 0.0 <= args.fraction_max_methylation <= 1.0:
         parser.error("--fraction-max-methylation must be between 0 and 1")
     if min(args.target_depth) < 1 or len(set(args.target_depth)) != len(args.target_depth):
@@ -344,6 +370,10 @@ def main():
             parser.add_argument("--validate-manifest", required=True)
             args = parser.parse_args()
             validate_sample_manifest(local_input(args.validate_manifest, "sample manifest"), Path("validated_samples.tsv"))
+        elif sys.argv[1:2] == ["--merge-call-tables"]:
+            parser = argparse.ArgumentParser(description="Merge the per-sample CpG call tables.")
+            parser.add_argument("--merge-call-tables", required=True)
+            merge_call_tables(parser.parse_args().merge_call_tables)
         else:
             downsample(parse_downsampling_args())
     except subprocess.CalledProcessError as error:

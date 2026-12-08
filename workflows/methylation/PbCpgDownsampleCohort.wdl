@@ -6,6 +6,7 @@ workflow PbCpgDownsampleCohort {
     input {
         File sample_manifest
         String docker_image
+        File? numt_mask
         String contig = "chrM"
         Float fraction_max_methylation = 1.0
         Array[Int]+ target_depths = [4, 6, 8, 10, 12, 15, 20, 30]
@@ -41,6 +42,8 @@ workflow PbCpgDownsampleCohort {
                 bai_sha256 = bai_sha256,
                 alignment_scope = alignment_scope,
                 sa_tags_preserved = sa_tags_preserved,
+                sample_id = sample_id,
+                numt_mask = numt_mask,
                 contig = contig,
                 fraction_max_methylation = fraction_max_methylation,
                 target_depths = target_depths,
@@ -53,12 +56,20 @@ workflow PbCpgDownsampleCohort {
         }
     }
 
+    call MergeCpGCalls {
+        input:
+            call_tables = downsample.cpg_calls,
+            docker_image = docker_image,
+            disk_gib = disk_gib
+    }
+
     output {
         Array[String] sample_ids = sample_id
         Array[File] run_manifests = downsample.run_manifest
         Array[File] filter_summaries = downsample.filter_summary
         Array[Array[File]] combined_beds = downsample.combined_beds
         Array[Array[File]] combined_indexes = downsample.combined_indexes
+        File cpg_calls = MergeCpGCalls.cpg_calls
     }
 }
 
@@ -87,5 +98,34 @@ task ValidateCohortSampleManifest {
         cpu: 1
         memory: "2 GiB"
         disks: "local-disk 10 SSD"
+    }
+}
+
+task MergeCpGCalls {
+    input {
+        Array[File] call_tables
+        String docker_image
+        Int disk_gib
+    }
+
+    command <<<
+        set -euo pipefail
+        printf 'stage=merge_pb_cpg_calls start_time=%s dimensions=sample_tables:%s\n' \
+            "$(date -u +%FT%TZ)" '~{length(call_tables)}'
+        python3 /opt/pb-cpg-downsample/pb_cpg_downsample.py \
+            --merge-call-tables '~{write_lines(call_tables)}'
+        printf 'stage=merge_pb_cpg_calls completion_time=%s outputs=cpg_calls.tsv.gz\n' \
+            "$(date -u +%FT%TZ)"
+    >>>
+
+    output {
+        File cpg_calls = "cpg_calls.tsv.gz"
+    }
+
+    runtime {
+        docker: docker_image
+        cpu: 1
+        memory: "2 GiB"
+        disks: "local-disk ~{disk_gib} SSD"
     }
 }

@@ -88,13 +88,14 @@ class CiPathTests(unittest.TestCase):
 
     def test_pb_cpg_downsample_image_builds_only_for_its_runtime_files(self):
         for event in ('push', 'pull_request'):
-            for name in ('Dockerfile', 'pb_cpg_downsample.py'):
+            for name in ('Dockerfile', 'pb_cpg_downsample.py', 'cpg_calls.py'):
                 with self.subTest(event=event, name=name):
                     self.assertEqual(self.heavy_jobs('tools/pb_cpg_downsample/' + name, event),
                                      {'smoke_pb_cpg_downsample_image'})
             for path in ('workflows/methylation/PbCpgDownsample.wdl',
                          'workflows/methylation/README.md',
                          'tests/methylation/test_pb_cpg_downsample.py',
+                         'tools/mitochondrial_cpg_coverage/run.py',
                          '.github/workflows/pb-cpg-downsample-image.yml'):
                 with self.subTest(event=event, path=path):
                     self.assertEqual(self.heavy_jobs(path, event), set())

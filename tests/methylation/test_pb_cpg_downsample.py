@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import WDL
 
@@ -24,6 +25,7 @@ COHORT_DESCRIPTOR = ROOT / "workflows/methylation/PbCpgDownsampleCohort.wdl"
 GCS_BAM = "gs://private-fixtures/subdir/reads%2Finput.bam"
 GCS_BAI = "gs://private-fixtures/indexes/reads.bam.bai"
 GCS_SAMPLE_MANIFEST = "gs://private-fixtures/sample_manifest.tsv"
+GCS_NUMT_MASK = "gs://private-fixtures/masks/numt.bed"
 GCS_BAM_GENERATION = "1712345678901234"
 PINNED_GCS_BAM = f"gs://private-fixtures/subdir/reads%252Finput.bam?generation={GCS_BAM_GENERATION}"
 TRACK_SUFFIXES = (".combined.bed.gz", ".combined.bed.gz.tbi")
@@ -34,6 +36,10 @@ COHORT_FIELDS = [
 MANIFEST_FIELDS = [
     "run_id", "target_depth", "seed", "sampling_fraction", "median_cpg_coverage",
     "status", "combined_bed", "combined_index", "himito_fraction_max_methylation",
+]
+CALL_FIELDS = [
+    "donor_id", "run_id", "target_depth", "seed", "chrom", "begin", "end",
+    "coverage", "mod_score",
 ]
 STUB_TOOLS = r"""
 import gzip
@@ -76,8 +82,13 @@ elif name == 'aligned_bam_to_cpg_scores':
         read_count = int(bam.read_text())
         cov_values = (4, max(4, read_count - 4), max(4, read_count - 1), read_count)
     with gzip.open(f'{prefix}.combined.bed.gz', 'wt') as bed:
+        bed.write('##pb-cpg-tools-version=3.0.0\n##pileup-mode=model\n')
+        bed.write('##modsites-mode=denovo\n##min-coverage=4\n')
+        bed.write(f"##min-mapq={args[args.index('--min-mapq') + 1]}\n")
         bed.write('#chrom\tbegin\tend\tmod_score\ttype\tcov\n')
         for start, cov in enumerate(cov_values, start=4):
+            if prefix.name != 'full' and start == 7 and os.environ.get('STUB_OFF_PANEL_CPG'):
+                start = 10
             bed.write(f'chrM\t{start}\t{start + 1}\t2.1\tTotal\t{cov}\n')
     Path(f'{prefix}.combined.bed.gz.tbi').write_text('index')
     for suffix in ('.combined.bw', '.hap1.bed.gz', '.hap1.bed.gz.tbi', '.hap1.bw'):
@@ -123,13 +134,32 @@ else:
 
 class CloudOutputFiles(WDL.StdLib.TaskOutputs):
     def __init__(self, directory):
-        super().__init__("1.0")
+        super().__init__("1.0", str(directory))
         self.directory = directory
+        self.generated_paths = {}
         file_array = WDL.Type.Array(WDL.Type.File())
         self.glob = WDL.StdLib.StaticFunction("glob", [WDL.Type.String()], file_array, self.discover)
 
     def _devirtualize_filename(self, filename):
         return str(self.directory / filename)
+
+    def _virtualize_filename(self, filename):
+        uri = f"gs://execution-outputs/generated/{Path(filename).name}"
+        self.generated_paths[uri] = filename
+        return uri
+
+    def render_with_generated_files(self, task, values):
+        original_eval = WDL.Expr.Apply._eval
+
+        def map_generated_file(expression, env, library):
+            value = original_eval(expression, env, library)
+            if (isinstance(expression.parent, WDL.Expr.Placeholder)
+                    and isinstance(value, WDL.Value.File) and value.value in self.generated_paths):
+                return WDL.Value.File(self.generated_paths[value.value])
+            return value
+
+        with patch.object(WDL.Expr.Apply, "_eval", map_generated_file):
+            return task.command.eval(values, self).value
 
     def discover(self, pattern):
         return WDL.Value.Array(WDL.Type.File(), [
@@ -172,6 +202,19 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("localization", result.stderr.lower())
         self.assertIn("BAI", result.stderr)
+
+    def test_rejects_mask_that_terra_did_not_localize(self):
+        self.bam.touch()
+        self.bai.touch()
+        env = self.install_stub_tools()
+        result = self.run_cli(
+            self.bam, self.bai, "--target-depth", "4", "--seed", "1",
+            "--numt-mask", GCS_NUMT_MASK, env=env,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("localization", result.stderr.lower())
+        self.assertIn("NUMT mask", result.stderr)
+        self.assertFalse(self.call_log.exists())
 
     def test_index_digest_mismatch_fails_before_native_open(self):
         self.bam.touch()
@@ -281,19 +324,19 @@ class WorkflowTest(unittest.TestCase):
         manifest = self.write_sample_manifest(rows)
         document = WDL.load(str(COHORT_DESCRIPTOR))
         workflow = document.workflow
-        task, = document.tasks
-        self.assertEqual(task.name, "ValidateCohortSampleManifest")
+        task = next(task for task in document.tasks if task.name == "ValidateCohortSampleManifest")
         self.assertIsInstance(workflow.available_inputs["sample_manifest"].type, WDL.Type.File)
         self.assertIsInstance(task.available_inputs["sample_manifest"].type, WDL.Type.File)
         self.assertEqual({decl.name: str(decl.type) for decl in workflow.outputs}, {
             "sample_ids": "Array[String]", "run_manifests": "Array[File]",
             "filter_summaries": "Array[File]", "combined_beds": "Array[Array[File]]",
-            "combined_indexes": "Array[Array[File]]",
+            "combined_indexes": "Array[Array[File]]", "cpg_calls": "File",
         })
 
         library = CloudOutputFiles(self.directory)
         values = WDL.values_from_json(
-            {"sample_manifest": GCS_SAMPLE_MANIFEST, "docker_image": "fixture:latest"},
+            {"sample_manifest": GCS_SAMPLE_MANIFEST, "docker_image": "fixture:latest",
+             "numt_mask": GCS_NUMT_MASK},
             workflow.available_inputs,
         )
         for decl in workflow.inputs:
@@ -329,11 +372,63 @@ class WorkflowTest(unittest.TestCase):
                         value = decl.expr.eval(row_bindings, library).coerce(decl.type)
                         row_bindings = row_bindings.bind(decl.name, value)
                 self.assertEqual(row_bindings["sample_id"].value, expected[0])
+                self.assertEqual(child.inputs["sample_id"].eval(row_bindings, library).value, expected[0])
+                mask = child.inputs["numt_mask"].eval(row_bindings, library)
+                self.assertIsInstance(mask, WDL.Value.File)
+                self.assertEqual(mask.value, GCS_NUMT_MASK)
                 for field in ("bam", "bai"):
                     self.assertIsInstance(child.inputs[field].eval(row_bindings, library), WDL.Value.File)
                 for field, value in zip(COHORT_FIELDS[1:], expected[1:], strict=True):
                     expected_value = value == "true" if field == "sa_tags_preserved" else value
                     self.assertEqual(child.inputs[field].eval(row_bindings, library).value, expected_value)
+
+    def test_cohort_merges_localized_call_tables(self):
+        document = WDL.load(str(COHORT_DESCRIPTOR))
+        merge = next(
+            node for node in document.workflow.body
+            if isinstance(node, WDL.Tree.Call) and node.callee.name == "MergeCpGCalls"
+        )
+        task = merge.callee
+        self.assertIsInstance(task.available_inputs["call_tables"].type.item_type, WDL.Type.File)
+        call_output = next(decl for decl in task.outputs if decl.name == "cpg_calls")
+        self.assertIsInstance(call_output.type, WDL.Type.File)
+        library = CloudOutputFiles(self.directory)
+        cloud_paths = [f"gs://call-outputs/{sample}/cpg_calls.tsv.gz" for sample in ("sample_02", "sample_01")]
+        rows = [
+            ("sample_02", "full", "", "", "chrM", "4", "5", "40", "2.1"),
+            ("sample_02", "depth_8_seed_3", "8", "3", "chrM", "4", "5", "9", "3.0"),
+            ("sample_01", "full", "", "", "chrM", "7", "8", "36", "1.5"),
+        ]
+        paths = [self.directory / f"sample calls {index} ' $.tsv.gz" for index in range(len(cloud_paths))]
+        for path, sample_rows in zip(paths, (rows[:2], rows[2:]), strict=True):
+            with gzip.open(path, "wt", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+                writer.writerow(CALL_FIELDS)
+                writer.writerows(sample_rows)
+        library_paths = dict(zip(cloud_paths, map(str, paths), strict=True))
+        workflow_values = WDL.Env.Bindings().bind(
+            "downsample.cpg_calls", WDL.Value.Array(WDL.Type.File(), list(map(WDL.Value.File, cloud_paths)))
+        ).bind("docker_image", WDL.Value.String("fixture:latest")).bind("disk_gib", WDL.Value.Int(20))
+        call_values = WDL.Env.Bindings()
+        for name, expr in merge.inputs.items():
+            call_values = call_values.bind(name, expr.eval(workflow_values, library))
+        self.assertEqual(call_values["call_tables"].json, cloud_paths)
+        env = self.install_stub_tools()
+        unresolved = subprocess.run(
+            ["bash", "-c", library.render_with_generated_files(task, call_values)],
+            cwd=self.directory, env=env, capture_output=True, text=True,
+        )
+        self.assertNotEqual(unresolved.returncode, 0, unresolved.stdout + unresolved.stderr)
+        self.assertIn("localization", unresolved.stderr.lower())
+        self.assertFalse((self.directory / "cpg_calls.tsv.gz").exists())
+
+        localized = WDL.Value.rewrite_env_paths(call_values, lambda file: library_paths[file.value])
+        command = library.render_with_generated_files(task, localized)
+        result = subprocess.run(["bash", "-c", command], cwd=self.directory, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        path = self.directory / call_output.expr.eval(localized, library).coerce(call_output.type).value
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
+            self.assertEqual(list(csv.reader(handle, delimiter="\t")), [CALL_FIELDS, *map(list, rows)])
 
     def test_himito_cutoff_defaults_to_alignment_only(self):
         workflow = WDL.load(str(DESCRIPTOR)).workflow
@@ -403,6 +498,7 @@ class WorkflowTest(unittest.TestCase):
         runs = self.read_manifest()
         self.assert_published_outputs(runs, ("full", "depth_4_seed_1"))
         self.assertEqual(runs["depth_4_seed_1"]["median_cpg_coverage"], "")
+        self.assertEqual({row["run_id"] for row in self.read_call_table()}, {"full"})
 
     def test_empty_draw_has_no_tracks_or_median(self):
         self.bam.touch()
@@ -419,6 +515,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(float(row["himito_fraction_max_methylation"]), 1.0)
         self.assertEqual((row["median_cpg_coverage"], row["combined_bed"], row["combined_index"]), ("", "", ""))
         self.assertEqual(sum(args[0] == "aligned_bam_to_cpg_scores" for args in self.commands()), 1)
+        self.assertEqual({row["run_id"] for row in self.read_call_table()}, {"full"})
 
     def install_stub_tools(self):
         binary_directory = self.directory / "bin"
@@ -454,9 +551,16 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(len(runs), len(rows), "run_manifest.tsv contains duplicate run IDs")
         return runs
 
+    def read_call_table(self):
+        path = self.directory / "output/cpg_calls.tsv.gz"
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            self.assertEqual(reader.fieldnames, CALL_FIELDS)
+            return list(reader)
+
     def assert_published_outputs(self, runs, run_ids):
         output = self.directory / "output"
-        expected_files = {"run_manifest.tsv", "filter_summary.tsv"}
+        expected_files = {"run_manifest.tsv", "filter_summary.tsv", "cpg_calls.tsv.gz"}
         self.assertEqual({run_id for run_id, row in runs.items() if row["status"] == "complete"}, set(run_ids))
         for run_id in run_ids:
             row = runs[run_id]
@@ -473,13 +577,15 @@ class WorkflowTest(unittest.TestCase):
         workflow = document.workflow
         task, = document.tasks
         self.assertEqual(task.name, "DownsampleAndPileup")
-        expected_outputs = {"run_manifest", "filter_summary", "combined_beds", "combined_indexes"}
+        expected_outputs = {"run_manifest", "filter_summary", "combined_beds", "combined_indexes", "cpg_calls"}
         self.assertEqual({decl.name for decl in task.outputs}, expected_outputs)
         self.assertEqual({decl.name for decl in workflow.outputs}, expected_outputs)
         self.assertTrue(task.parameter_meta["bam"]["localization_optional"])
         self.assertNotIn("localization_optional", task.parameter_meta["bai"])
         self.assertIsInstance(task.available_inputs["bam"].type, WDL.Type.File)
         self.assertIsInstance(task.available_inputs["bai"].type, WDL.Type.File)
+        self.assertIsInstance(task.available_inputs["numt_mask"].type, WDL.Type.File)
+        self.assertTrue(task.available_inputs["numt_mask"].type.optional)
         available_inputs = workflow.available_inputs
         self.assertEqual(available_inputs["contig"].expr.literal.value, "chrM")
         self.assertEqual(available_inputs["min_mapq"].expr.literal.value, 1)
@@ -488,12 +594,15 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([value.value for value in available_inputs["seeds"].expr.literal.value], [1])
 
         self.bai.touch()
+        mask = self.directory / "localized NUMT mask ' $.bed"
+        mask.write_text("chrM\t8\t9\n", encoding="utf-8")
         values = WDL.values_from_json(
             {"bam": GCS_BAM, "bai": GCS_BAI, "bam_identity": f"generation:{GCS_BAM_GENERATION}",
              "bai_sha256": self.file_digest(self.bai), "alignment_scope": "whole-genome",
              "sa_tags_preserved": True, "target_depths": [4, 8, 10, 32], "seeds": [3, 11],
              "threads": 1, "min_mapq": 30, "docker_image": "fixture:latest",
-             "billing_project": "fixture-billing-project", "fraction_max_methylation": 0.35},
+             "billing_project": "fixture-billing-project", "fraction_max_methylation": 0.35,
+             "numt_mask": GCS_NUMT_MASK, "sample_id": "test_sample"},
             available_inputs,
         )
         stdlib = WDL.StdLib.Base("1.0", str(self.directory))
@@ -504,12 +613,16 @@ class WorkflowTest(unittest.TestCase):
         call_values = WDL.Env.Bindings()
         for name, expr in call.inputs.items():
             call_values = call_values.bind(name, expr.eval(values, stdlib))
+        local_paths = {GCS_BAI: str(self.bai), GCS_NUMT_MASK: str(mask)}
         values = WDL.Value.rewrite_env_paths(
-            call_values, lambda file: str(self.bai) if file.value == GCS_BAI else file.value,
+            call_values, lambda file: local_paths.get(file.value, file.value),
         )
         command = task.command.eval(values, stdlib).value
+        self.assertNotIn(GCS_NUMT_MASK, command)
+        env = self.install_stub_tools()
+        env["STUB_OFF_PANEL_CPG"] = "1"
         result = subprocess.run(
-            ["bash", "-c", command], cwd=self.directory, env=self.install_stub_tools(),
+            ["bash", "-c", command], cwd=self.directory, env=env,
             capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -573,6 +686,23 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(skipped["status"], "skipped_insufficient_depth")
                 self.assertEqual((skipped["median_cpg_coverage"], skipped["combined_bed"],
                                   skipped["combined_index"]), ("", "", ""))
+
+        exported = self.read_call_table()
+        self.assertCountEqual(
+            [(row["run_id"], row["begin"]) for row in exported],
+            [(run_id, str(start)) for run_id in complete for start in (4, 5, 6)],
+        )
+        self.assertEqual({row["donor_id"] for row in exported}, {"test_sample"})
+        full_call, = [row for row in exported if row["run_id"] == "full" and row["begin"] == "6"]
+        self.assertEqual(full_call, {
+            "donor_id": "test_sample", "run_id": "full", "target_depth": "", "seed": "",
+            "chrom": "chrM", "begin": "6", "end": "7", "coverage": "11", "mod_score": "2.1",
+        })
+        draw_call, = [row for row in exported if row["run_id"] == "depth_8_seed_11" and row["begin"] == "6"]
+        self.assertEqual(draw_call, {
+            "donor_id": "test_sample", "run_id": "depth_8_seed_11", "target_depth": "8", "seed": "11",
+            "chrom": "chrM", "begin": "6", "end": "7", "coverage": "8", "mod_score": "2.1",
+        })
 
         cloud = CloudOutputFiles(self.directory)
         summary = next(decl for decl in task.outputs if decl.name == "filter_summary")
@@ -696,6 +826,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual({int(row[5]) for row in sampled_rows}, {sampled_coverage})
         self.assertEqual(float(runs[sampled]["median_cpg_coverage"]), sampled_coverage)
         self.assertLess(int(sampled_rows[0][5]), read_count)
+        calls = self.read_call_table()
+        self.assertEqual({row["donor_id"] for row in calls}, {"sample"})
+        self.assertCountEqual(
+            [(row["run_id"], row["begin"], int(row["coverage"]), float(row["mod_score"])) for row in calls],
+            [(run_id, row[1], int(row[5]), float(row[3]))
+             for run_id, rows in ((full, full_rows), (sampled, sampled_rows)) for row in rows],
+        )
 
         shutil.rmtree(self.directory / "output")
         result = self.run_cli(self.bam, self.bai, *args)

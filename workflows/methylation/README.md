@@ -77,9 +77,11 @@ files; the workflow does not infer them from the paths.
 | Input | Value |
 | --- | --- |
 | `bam`, `bai` | Source BAM and matching BAI, as GCS locations or local files |
-| `docker_image` | Immutable digest from the CpG downsampling image workflow |
+| `docker_image` | Immutable digest from the CpG downsampling image workflow. Use an image that supports the merged table. |
 | `bam_identity`, `bai_sha256` | Trusted source identity and BAI SHA-256 as described above |
 | `alignment_scope`, `sa_tags_preserved` | Must be `whole-genome` and `true` |
+| `sample_id` | Sample label in the merged table. Default `sample` for the single-sample workflow. |
+| `numt_mask` | Optional NUMT BED in BAM reference coordinates for the merged table. |
 | `contig` | Exact contig name in the BAM header. Default `chrM`. |
 | `fraction_max_methylation` | Maximum methylated fraction for Himito Filter, from 0 to 1. Default `1.0`. |
 | `target_depths` | Approximate target median CpG coverage values. The workflow sets the read fraction to target divided by the median `cov` in the full eligible BED. Default `[4, 6, 8, 10, 12, 15, 20, 30]`. |
@@ -112,6 +114,15 @@ uses the observed `cov` at each CpG.
 The task runs pb-CpG-tools 3.0.0 in model and de novo modes with a minimum CpG
 coverage of four reads. It returns one combined BED and its Tabix index for the
 full retained read set and each completed target and seed.
+`cpg_calls.tsv.gz` gives one row per observed call on the sample's full-depth
+CpG panel. Each row has the sample ID in `donor_id`, the run, target depth,
+seed, original BED coordinates, observed coverage, and methylation score.
+Set `sample_id` for a single-sample run. The default is `sample`. Supply
+`numt_mask` as a BED in the BAM reference coordinates to exclude a CpG if either
+base overlaps the mask. Without this optional mask, the table uses the
+Himito-filtered calls and the resulting full-depth panel. The mask changes the
+table panel. The original BEDs and median coverage calculations use the same
+calls as before.
 `filter_summary.tsv` gives the BAM identity, BAI SHA-256, alignment scope,
 SA-tag status, fraction limit, and the number of mapped, nonsecondary alignment
 records in the extracted, retained, and possible-NUMT BAMs. The two output
@@ -124,7 +135,7 @@ when the run is skipped. The workflow fails before publishing outputs if the
 full BED has no called sites. Use the basenames to pair each BED with its
 index. A completed downsample can have no CpG rows that meet the caller's
 coverage rule.
-Use the BEDs and the run manifest in the separate coverage analysis.
+Use the BEDs and the run manifest in the [separate coverage analysis](../../docs/mitochondrial-cpg-coverage.md).
 
 ### CpG calling for a cohort
 
@@ -155,4 +166,5 @@ The validator writes a task-local normalized manifest. WDL then converts each
 row's BAM and BAI values to typed `File` inputs. Cromwell can use the GCS BAM
 generation for range reads and localize the BAI for indexed access. The
 workflow returns `sample_ids`, one run manifest and filter summary per sample,
-and nested arrays of combined BEDs and indexes in manifest row order.
+and nested arrays of combined BEDs and indexes in manifest row order. It also
+returns one `cpg_calls.tsv.gz` with the rows from all samples in that order.
