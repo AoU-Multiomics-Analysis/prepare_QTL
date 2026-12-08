@@ -45,10 +45,10 @@ jobs:
             java -jar "$RUNNER_TEMP/womtool-87.jar" validate "workflows/methylation/$workflow.wdl"
           done
 
-      - name: Validate CpG downsampling with Cromwell
+      - name: Validate CpG workflows with Cromwell
         run: |
           set -euo pipefail
-          for workflow in PbCpgDownsample PbCpgDownsampleCohort PbCpgCoverageAnalysis; do
+          for workflow in PbCpgDownsample PbCpgDownsampleCohort PbCpgCoverageAnalysis CpgStatistics; do
             java -jar "$RUNNER_TEMP/womtool-87.jar" validate "workflows/methylation/$workflow.wdl"
           done
 
@@ -78,6 +78,7 @@ jobs:
           miniwdl check workflows/methylation/PbCpgDownsample.wdl
           miniwdl check workflows/methylation/PbCpgDownsampleCohort.wdl
           miniwdl check workflows/methylation/PbCpgCoverageAnalysis.wdl
+          miniwdl check workflows/methylation/CpgStatistics.wdl
           python tests/cell_type_specific_expression/test_hspe_batch_wdl.py
           python tests/cell_type_specific_expression/test_gene_summary_wdl.py
           python tests/cell_type_specific_expression/test_tca_cleanup_wdl.py
@@ -96,6 +97,7 @@ jobs:
             workflows/methylation/PbCpgDownsample.wdl \
             workflows/methylation/PbCpgDownsampleCohort.wdl \
             workflows/methylation/PbCpgCoverageAnalysis.wdl \
+            workflows/methylation/CpgStatistics.wdl \
             workflows/common/calculate_phenotypePCs.wdl \
             workflows/common/MergeCovariates.wdl \
             workflows/common/ResidualizePhenotypes.wdl

@@ -1,0 +1,95 @@
+name: Build and test the CpG statistics image
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - tools/cpg_statistics/Dockerfile
+      - tools/cpg_statistics/reduce.cpp
+      - tools/cpg_statistics/stage.py
+  push:
+    branches: [main]
+    paths:
+      - tools/cpg_statistics/Dockerfile
+      - tools/cpg_statistics/reduce.cpp
+      - tools/cpg_statistics/stage.py
+
+permissions:
+  contents: read
+
+jobs:
+  smoke_cpg_statistics_image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the CpG statistics image
+        uses: docker/build-push-action@v6
+        with:
+          context: tools/cpg_statistics
+          platforms: linux/amd64
+          load: true
+          tags: cpg-statistics:test
+      - name: Run indexed BED and reducer smoke tests
+        run: |
+          set -euo pipefail
+          docker run --rm -e CPG_STATS_SCRIPT=/opt/cpg-statistics/stage.py \
+            -e CPG_STATS_REDUCER=/opt/conda/bin/cpg_statistics_reduce \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work cpg-statistics:test \
+            bash -euc '
+              tabix --version
+              bgzip --version
+              python3 -m venv /tmp/smoke
+              /tmp/smoke/bin/pip install --disable-pip-version-check miniwdl==1.15.0
+              /tmp/smoke/bin/python tests/methylation/test_cpg_statistics.py -v
+            '
+      - name: Save the tested image for publishing
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          docker save cpg-statistics:test | gzip -1 > "$RUNNER_TEMP/cpg-statistics-image.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: cpg-statistics-image
+          path: ${{ runner.temp }}/cpg-statistics-image.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  publish_cpg_statistics_image:
+    if: github.event_name == 'push'
+    needs: smoke_cpg_statistics_image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cpg-statistics-image
+          path: ${{ runner.temp }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the tested image and record its immutable reference
+        run: |
+          set -euo pipefail
+          docker load -i "$RUNNER_TEMP/cpg-statistics-image.tar.gz"
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$repository:cpg-statistics-$GITHUB_SHA"
+          docker tag cpg-statistics:test "$tag"
+          docker push "$tag"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'GHCR returned an invalid digest for %s\n' "$tag" >&2
+            exit 1
+          fi
+          printf 'CpG statistics WDL image input: %s@%s\n' "$repository" "$digest" >> "$GITHUB_STEP_SUMMARY"
