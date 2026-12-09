@@ -164,14 +164,19 @@ screen outputs. If the trend cannot be fit or fewer than two regions pass,
 the workflow stops before QTL preparation. Inspect the fit task's outputs in
 Terra for its status and statistics.
 
-The existing mQTL steps select the analysis samples, apply their autosome and
-missingness checks, and prepare raw, scaled, and inverse-normalized phenotype
-BEDs. The variability screen uses at least 95% of all profiling donors by
-default. The later `MissingnessThreshold` check requires less than 5% missingness
-by default among the samples in `SampleList`. A region can pass the first check
-and fail the second. The workflow computes phenotype PCs for the scaled and inverse-normalized
-matrices, merges supplied covariates when present, and writes REGENIE inputs.
-The existing single-BED mode accepts `MethylationBed` as before.
+The cohort screen requires a value for at least 95% of profiling donors by
+default. mQTL preparation then selects the donors in `SampleList` and checks
+the chromosome, missingness and variability of each region. The default
+`MissingnessThreshold` requires less than 5% missingness in these donors.
+Each retained region must have finite observed values and at least two
+distinct values. Preparation stops before writing BEDs if fewer than two
+regions pass.
+
+The workflow writes raw, scaled and inverse-normalized phenotype BEDs.
+It computes PCs for the scaled and inverse-normalized matrices, merges
+additional covariates when supplied, and writes REGENIE inputs. The PC
+tables keep the exact donor IDs from their input BEDs. The single-BED mode
+applies the same preparation checks to `MethylationBed`.
 
 ## Blood cell composition from bulk methylation
 

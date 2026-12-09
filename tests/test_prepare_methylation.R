@@ -86,6 +86,17 @@ scaled_outlier_path <- paste0(output_prefix, ".methylation.scaled.connectivity_o
 
 expected_paths <- c(raw_path, int_path, scaled_path, int_outlier_path, scaled_outlier_path)
 assert_true(all(file.exists(expected_paths)), "One or more expected output files were not created")
+for (bed_path in c(raw_path, int_path, scaled_path)) {
+    stream <- gzfile(bed_path, "rt")
+    first_lines <- readLines(stream, n = 2)
+    close(stream)
+    assert_equal(strsplit(first_lines[[1]], "\t", fixed = TRUE)[[1]][1:4],
+                 c("#chr", "start", "end", "phenotype_id"),
+                 "BED metadata headers must be literal TSV fields for REGENIE export")
+    assert_equal(strsplit(first_lines[[2]], "\t", fixed = TRUE)[[1]][1:4],
+                 c("chr1", "100", "101", "region_1"),
+                 "BED metadata values must be literal TSV fields for REGENIE export")
+}
 
 raw <- read_tsv(raw_path)
 int <- read_tsv(int_path)
@@ -150,5 +161,35 @@ missing_chromosome_result <- run_prepare(missing_chromosome_path, sample_list_pa
 assert_true(missing_chromosome_result$status != 0L, "A missing chromosome value did not stop preparation")
 assert_true(any(grepl("missing interval or phenotype metadata", missing_chromosome_result$output, fixed = TRUE)),
             "The missing-metadata error is not specific")
+
+subset_input <- input[1:4, ]
+subset_input[1, sample_columns] <- 0.2
+subset_input[2, sample_columns] <- 0.4
+subset_input[2, sample_columns[[1]]] <- NA_real_
+subset_input$other_donor.meth_region_stats <- c(0.8, 0.8, 0.5, 0.5)
+subset_input_path <- file.path(work_dir, "constant_after_subset.bed")
+write.table(subset_input, subset_input_path, sep = "\t", quote = FALSE, row.names = FALSE, na = "NA")
+
+subset_prefix <- file.path(work_dir, "analysis_subset")
+subset_result <- run_prepare(subset_input_path, sample_list_path, subset_prefix)
+assert_equal(subset_result$status, 0L,
+             paste(c("Analysis subset run failed:", subset_result$output), collapse = "\n"))
+for (format in c("raw", "INT", "scaled")) {
+    subset_output <- read_tsv(paste0(subset_prefix, ".methylation.", format, ".bed.gz"))
+    assert_equal(subset_output$phenotype_id, c("region_3", "region_4"),
+                 paste(format, "BED retained a region that was constant in SampleList"))
+}
+assert_true(any(grepl("removed 2 of 4", subset_result$output, fixed = TRUE)),
+            "The variance filter did not report the number of excluded regions")
+
+write.table(subset_input[1:3, ], subset_input_path, sep = "\t", quote = FALSE, row.names = FALSE, na = "NA")
+insufficient_prefix <- file.path(work_dir, "insufficient_variable_regions")
+insufficient_result <- run_prepare(subset_input_path, sample_list_path, insufficient_prefix)
+assert_true(insufficient_result$status != 0L, "An input with one variable region did not stop preparation")
+assert_true(any(grepl("At least two methylation features with finite, nonconstant values",
+                     insufficient_result$output, fixed = TRUE)),
+            "The variance error does not explain the minimum feature requirement")
+assert_equal(Sys.glob(paste0(insufficient_prefix, ".methylation.*")), character(),
+             "The failed run wrote methylation outputs")
 
 message("PrepareMethylation integration test passed")

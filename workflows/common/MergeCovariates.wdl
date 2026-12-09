@@ -2,7 +2,7 @@ version 1.0
 
 workflow MergeCovariates {
     input {
-        String mergecovariates__merge_covariatesr_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:237c02268a4797c7ec72544a8584b16fc82cb5678958d59eb5cf1647e02b0993"
+        String mergecovariates__merge_covariatesr_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b2791470359499910eb62cbdb69489e62892bf9c2b7b1b4cd58aa7d1d34bf578"
         File GenotypePCs
         String OutputPrefix
         String OutputSuffix = ""
@@ -35,7 +35,7 @@ task MergeCovariatesR {
         String OutputPrefix
         String OutputSuffix = ""
         File MolecularPCs
-        String DockerImage = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:237c02268a4797c7ec72544a8584b16fc82cb5678958d59eb5cf1647e02b0993"
+        String DockerImage = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b2791470359499910eb62cbdb69489e62892bf9c2b7b1b4cd58aa7d1d34bf578"
         Int preemptible_attempts = 2
         Int max_retries = 2
     }

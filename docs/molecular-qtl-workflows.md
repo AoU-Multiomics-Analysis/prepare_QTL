@@ -58,8 +58,8 @@ how many phenotype PCs to remove. Supply fixed covariates separately. Do not use
 `ScaledQtlCovariates`, which already contains selected phenotype PCs, as the fixed
 covariate input. Do not use an INT, scaled, or residualized expression BED for
 the haplo calculation. The outlier workflow performs covariate adjustment itself.
-Check that BED and PC sample IDs match exactly. The existing PC writer removes
-the first `X` in an ID; this behavior is unchanged by the log2 output.
+Check that BED and PC sample IDs match exactly. The PC writer preserves the
+sample IDs from the BED, including uppercase `X` and leading zeros.
 For protein and splicing rows, use their respective `ScaledBedFile` and
 `ScaledPhenotypePCsAllOut`; only the expression row has the haplo drop test.
 

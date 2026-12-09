@@ -28,10 +28,10 @@ message(paste0('Writing to outputfile',OutputFile))
 ########## LOAD DATA #################
 
 message('Reading genetic PCs')
-geneticPCs <- fread(opt$GenotypePCs)
+geneticPCs <- fread(opt$GenotypePCs, colClasses = c(sample_id = "character"))
 
 message('Reading molecular PCs')
-molecularPCs <- fread(opt$MolecularPCs)
+molecularPCs <- fread(opt$MolecularPCs, colClasses = c(ID = "character"))
 
 message('Merging data')
 mergedPCs <- geneticPCs %>%
@@ -40,10 +40,11 @@ mergedPCs <- geneticPCs %>%
         distinct()
 
 message('Writing to output')
-mergedPCs %>%
+transposed <- mergedPCs %>%
     arrange(sample_id) %>%
     t() %>%
     data.frame() %>%
-    janitor::row_to_names(row_number = 1) %>%
-    rownames_to_column('ID')  %>%
+    janitor::row_to_names(row_number = 1)
+
+data.frame(ID = rownames(transposed), transposed, check.names = FALSE) %>%
     write_tsv(OutputFile)
