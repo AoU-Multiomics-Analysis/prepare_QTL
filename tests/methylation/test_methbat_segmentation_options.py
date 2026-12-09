@@ -19,6 +19,13 @@ OPTIONS = {
     "min_cpgs": (WDL.Type.Int, 20),
     "target_confidence": (WDL.Type.Float, 0.99),
 }
+ADJACENT_TRACK_OUTPUTS = (
+    "adjacent_bedgraph_gz",
+    "adjacent_bedgraph_tbi",
+    "adjacent_merge_summary_tsv",
+    "adjacent_cpg_counts_tsv_gz",
+    "adjacent_segmentation_cpg_mask",
+)
 
 
 class CloudGeneratedFiles(WDL.StdLib.Base):
@@ -59,6 +66,113 @@ class SegmentationOptionsTest(unittest.TestCase):
                 with self.subTest(call=call.name, option=name):
                     self.assertIn(name, call.inputs)
                     self.assertEqual(str(call.inputs[name]), name)
+
+    def test_chromosome_adjacent_merge_is_opt_in_and_routes_native_track_files(self):
+        workflow = self.chromosome.workflow
+        inputs = {decl.name: decl for decl in workflow.inputs}
+        defaults = {
+            "merge_adjacent_segments": (WDL.Type.Boolean, False),
+            "adjacent_merge_max_gap_bp": (WDL.Type.Int, 1000),
+            "bgzip_and_index": (WDL.Type.Boolean, False),
+        }
+        self.assertLessEqual(defaults.keys(), inputs.keys())
+        for name, (expected_type, expected_default) in defaults.items():
+            with self.subTest(input=name):
+                self.assertIsInstance(inputs[name].type, expected_type)
+                self.assertFalse(inputs[name].type.optional)
+                self.assertEqual(inputs[name].expr.literal.value, expected_default)
+
+        calls = {
+            call.name: (node, call)
+            for node in workflow.body if isinstance(node, WDL.Tree.Conditional)
+            for call in node.body if isinstance(call, WDL.Tree.Call)
+        }
+        values = WDL.values_from_json({
+            "chromo": "chr21",
+            "merge_adjacent_segments": True,
+            "adjacent_merge_max_gap_bp": 350,
+            "bgzip_and_index": True,
+        }, workflow.available_inputs)
+        native_files = {
+            "combined_methyl_bedgraph": "gs://synthetic-bucket/combined.bedgraph",
+            "asm_bedgraph": "gs://synthetic-bucket/asm.bedgraph",
+            "meth_regions_bed": "gs://synthetic-bucket/native-labels.bed",
+            "segmentation_cpg_mask": "gs://synthetic-bucket/native-sites.bed.gz",
+        }
+        for name, path in native_files.items():
+            values = values.bind(f"MethBat_joint_segmentation.{name}", WDL.Value.File(path))
+        disabled = values.bind("merge_adjacent_segments", inputs["merge_adjacent_segments"].expr.literal)
+
+        with tempfile.TemporaryDirectory() as directory:
+            library = CloudGeneratedFiles(Path(directory))
+            for track in ("combined_methyl", "asm"):
+                with self.subTest(track=track):
+                    self.assertIn(f"merge_{track}", calls)
+                    gate, call = calls[f"merge_{track}"]
+                    self.assertEqual(call.callee.name, "MergeChromosomeFiles")
+                    self.assertFalse(gate.expr.eval(disabled, library).value)
+                    self.assertTrue(gate.expr.eval(values, library).value)
+                    routed_inputs = (
+                        "files", "segmentation_cpg_masks", "native_regions_bed", "expected_chromosomes",
+                        "merge_adjacent_segments", "adjacent_merge_mode", "adjacent_merge_max_gap_bp",
+                        "bgzip_and_index",
+                    )
+                    arguments = {name: call.inputs[name].eval(values, library) for name in routed_inputs}
+                    for name, expected_path in (
+                        ("files", native_files[f"{track}_bedgraph"]),
+                        ("segmentation_cpg_masks", native_files["segmentation_cpg_mask"]),
+                    ):
+                        (localized_file,) = arguments[name].value
+                        self.assertIsInstance(localized_file, WDL.Value.File)
+                        self.assertEqual(localized_file.value, expected_path)
+                    labels = arguments["native_regions_bed"]
+                    self.assertIsInstance(labels, WDL.Value.File)
+                    self.assertEqual(labels.value, native_files["meth_regions_bed"])
+                    self.assertEqual(arguments["expected_chromosomes"].json, ["chr21"])
+                    self.assertTrue(arguments["merge_adjacent_segments"].value)
+                    self.assertEqual(arguments["adjacent_merge_mode"].value, "two_pass")
+                    self.assertEqual(arguments["adjacent_merge_max_gap_bp"].value, 350)
+                    self.assertTrue(arguments["bgzip_and_index"].value)
+                    task_inputs = {decl.name: decl for decl in call.callee.inputs}
+                    class_mode = call.inputs.get("merge_methylation_classes",
+                                                 task_inputs["merge_methylation_classes"].expr)
+                    self.assertEqual(class_mode.eval(values, library).value, track == "combined_methyl")
+
+    def test_chromosome_adjacent_outputs_are_optional_and_leave_native_outputs_available(self):
+        workflow_outputs = {decl.name: decl for decl in self.chromosome.workflow.outputs}
+        for decl in self.task.outputs:
+            with self.subTest(native=decl.name):
+                output = workflow_outputs[decl.name]
+                self.assertIsInstance(output.type, WDL.Type.File)
+                self.assertFalse(output.type.optional)
+                self.assertEqual(str(output.expr), f"MethBat_joint_segmentation.{decl.name}")
+
+        for track in ("combined_methyl", "asm"):
+            for name in ADJACENT_TRACK_OUTPUTS:
+                public_name = f"{track}_{name}"
+                with self.subTest(output=public_name):
+                    self.assertIn(public_name, workflow_outputs)
+                    output = workflow_outputs[public_name]
+                    self.assertIsInstance(output.type, WDL.Type.File)
+                    self.assertTrue(output.type.optional)
+                    if name != "adjacent_segmentation_cpg_mask":
+                        self.assertEqual(str(output.expr), f"merge_{track}.{name}")
+
+    def test_genomewide_uses_its_own_adjacent_merge(self):
+        workflow = self.genomewide.workflow
+        inputs = {decl.name: decl for decl in workflow.inputs}
+        self.assertTrue(inputs["merge_adjacent_segments"].expr.literal.value)
+        self.assertEqual(inputs["adjacent_merge_mode"].expr.literal.value, "two_pass")
+        self.assertEqual(inputs["adjacent_merge_max_gap_bp"].expr.literal.value, 1000)
+        scatter = next(node for node in workflow.body if isinstance(node, WDL.Tree.Scatter))
+        segmentation = next(node for node in scatter.body if isinstance(node, WDL.Tree.Call))
+        chromosome_merge = segmentation.inputs.get("merge_adjacent_segments")
+        if chromosome_merge is not None:
+            self.assertFalse(chromosome_merge.literal.value)
+        aggregation = next(node for node in workflow.body if isinstance(node, WDL.Tree.Call)
+                           and node.name == "merge_chromosomes")
+        for name in ("merge_adjacent_segments", "adjacent_merge_mode", "adjacent_merge_max_gap_bp"):
+            self.assertEqual(str(aggregation.inputs[name]), name)
 
     def render_command(self, directory, *, manifest_body="identifier\tfilename\n", **overrides):
         manifest_uri = "gs://workspace/manifest.tsv"
@@ -123,10 +237,9 @@ class SegmentationOptionsTest(unittest.TestCase):
             self.assertEqual(str(call.inputs[name]), name)
     def test_segmentation_mask_is_a_required_file_for_each_chromosome(self):
         for node in (self.chromosome.workflow, self.task):
-            masks = {decl.name: decl for decl in node.outputs if decl.name.endswith("_mask")}
-            self.assertEqual(set(masks), {"segmentation_cpg_mask"})
-            self.assertIsInstance(masks["segmentation_cpg_mask"].type, WDL.Type.File)
-            self.assertFalse(masks["segmentation_cpg_mask"].type.optional)
+            mask = next(decl for decl in node.outputs if decl.name == "segmentation_cpg_mask")
+            self.assertIsInstance(mask.type, WDL.Type.File)
+            self.assertFalse(mask.type.optional)
         masks = next(decl.type for decl in self.genomewide.workflow.outputs
                      if decl.name == "segmentation_cpg_masks")
         self.assertIsInstance(masks, WDL.Type.Array)
@@ -137,6 +250,9 @@ class SegmentationOptionsTest(unittest.TestCase):
         chromosome_outputs = {
             "meth_regions_bed", "combined_methyl_bedgraph", "asm_bedgraph", "jointseg_log",
             "segmentation_cpg_mask",
+        }
+        chromosome_workflow_outputs = chromosome_outputs | {
+            f"{track}_{name}" for track in ("combined_methyl", "asm") for name in ADJACENT_TRACK_OUTPUTS
         }
         genomewide_outputs = {
             "meth_regions_profile_tsv", "meth_regions_bed_gz", "meth_regions_bed_tbi",
@@ -150,7 +266,7 @@ class SegmentationOptionsTest(unittest.TestCase):
             "asm_adjacent_segmentation_cpg_masks",
         }
         for node, outputs in ((self.task, chromosome_outputs),
-                              (self.chromosome.workflow, chromosome_outputs),
+                              (self.chromosome.workflow, chromosome_workflow_outputs),
                               (self.genomewide.workflow, genomewide_outputs)):
             with self.subTest(node=node.name):
                 self.assertEqual({decl.name for decl in node.outputs}, outputs)

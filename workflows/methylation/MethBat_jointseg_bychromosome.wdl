@@ -1,5 +1,7 @@
 version 1.0
 
+import "MethBat_jointseg_merge_files.wdl" as adjacent alias RuntimeAttr as AdjacentMergeRuntimeAttr
+
 workflow MethBat_jointseg {
     meta {
         description: "Cohort joint segmentation with MethBat v0.17 joint-segment. Averages pb-CpG-tools methylation across samples and writes Methylated, Unmethylated, and AlleleSpecificMethylation regions."
@@ -44,8 +46,17 @@ workflow MethBat_jointseg {
         Float target_confidence = 0.99
         Boolean condense_bed_labels = false
         Boolean enable_nodata_segments = false
+        Boolean merge_adjacent_segments = false
+        Int adjacent_merge_max_gap_bp = 1000
+        Boolean bgzip_and_index = false
 
         RuntimeAttr? runtime_attr_override
+    }
+
+    parameter_meta {
+        merge_adjacent_segments: "Run the native-group merge followed by the five-point merge on both fitted tracks for this chromosome."
+        adjacent_merge_max_gap_bp: "Maximum gap in base pairs for a join in the second pass."
+        bgzip_and_index: "Add Tabix indexes to the merged fitted bedGraphs when adjacent merging is enabled."
     }
 
     # CpG dinucleotides per primary contig in GCA_000001405.15_GRCh38_no_alt_analysis_set.
@@ -103,12 +114,56 @@ workflow MethBat_jointseg {
             runtime_attr_override = runtime_attr_override
     }
 
+    if (merge_adjacent_segments) {
+        call adjacent.MergeChromosomeFiles as merge_combined_methyl {
+            input:
+                files = [MethBat_joint_segmentation.combined_methyl_bedgraph],
+                native_regions_bed = MethBat_joint_segmentation.meth_regions_bed,
+                segmentation_cpg_masks = [MethBat_joint_segmentation.segmentation_cpg_mask],
+                expected_chromosomes = [chromo],
+                output_name = prefix + ".combined_methyl.bedgraph",
+                merge_adjacent_segments = true,
+                merge_methylation_classes = true,
+                adjacent_merge_mode = "two_pass",
+                adjacent_merge_max_gap_bp = adjacent_merge_max_gap_bp,
+                bgzip_and_index = bgzip_and_index,
+                unversioned_bedgraph_score_units = "fraction"
+        }
+
+        call adjacent.MergeChromosomeFiles as merge_asm {
+            input:
+                files = [MethBat_joint_segmentation.asm_bedgraph],
+                native_regions_bed = MethBat_joint_segmentation.meth_regions_bed,
+                segmentation_cpg_masks = [MethBat_joint_segmentation.segmentation_cpg_mask],
+                expected_chromosomes = [chromo],
+                output_name = prefix + ".asm.bedgraph",
+                merge_adjacent_segments = true,
+                adjacent_merge_mode = "two_pass",
+                adjacent_merge_max_gap_bp = adjacent_merge_max_gap_bp,
+                bgzip_and_index = bgzip_and_index,
+                unversioned_bedgraph_score_units = "fraction"
+        }
+
+        File combined_adjacent_mask = merge_combined_methyl.adjacent_segmentation_cpg_masks[0]
+        File asm_adjacent_mask = merge_asm.adjacent_segmentation_cpg_masks[0]
+    }
+
     output {
         File meth_regions_bed = MethBat_joint_segmentation.meth_regions_bed
         File combined_methyl_bedgraph = MethBat_joint_segmentation.combined_methyl_bedgraph
         File asm_bedgraph = MethBat_joint_segmentation.asm_bedgraph
         File jointseg_log = MethBat_joint_segmentation.jointseg_log
         File segmentation_cpg_mask = MethBat_joint_segmentation.segmentation_cpg_mask
+        File? combined_methyl_adjacent_bedgraph_gz = merge_combined_methyl.adjacent_bedgraph_gz
+        File? combined_methyl_adjacent_bedgraph_tbi = merge_combined_methyl.adjacent_bedgraph_tbi
+        File? combined_methyl_adjacent_merge_summary_tsv = merge_combined_methyl.adjacent_merge_summary_tsv
+        File? combined_methyl_adjacent_cpg_counts_tsv_gz = merge_combined_methyl.adjacent_cpg_counts_tsv_gz
+        File? combined_methyl_adjacent_segmentation_cpg_mask = combined_adjacent_mask
+        File? asm_adjacent_bedgraph_gz = merge_asm.adjacent_bedgraph_gz
+        File? asm_adjacent_bedgraph_tbi = merge_asm.adjacent_bedgraph_tbi
+        File? asm_adjacent_merge_summary_tsv = merge_asm.adjacent_merge_summary_tsv
+        File? asm_adjacent_cpg_counts_tsv_gz = merge_asm.adjacent_cpg_counts_tsv_gz
+        File? asm_adjacent_segmentation_cpg_mask = asm_adjacent_mask
     }
 }
 
