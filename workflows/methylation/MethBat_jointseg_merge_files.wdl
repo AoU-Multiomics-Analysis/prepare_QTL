@@ -230,7 +230,7 @@ task MergeChromosomeFiles {
             echo "stage=adjacent_merge start_time=$(date -u +%FT%TZ) dimensions=rule:~{adjacent_rule},max_gap_bp:~{adjacent_merge_max_gap_bp} outputs=bedGraph,summary,optional_masks,optional_CpG_counts" >&2
         fi
         python3 - "${output_name_list}" '~{write_lines([select_first([regions_tsv_name, ""])])}' \
-            '~{write_lines(files)}' '~{is_profile_bed}' "${merge_args[@]}" <<'PYTHON' | bgzip -c > "$temporary_gz"
+            '~{write_lines(files)}' '~{is_profile_bed}' "${merge_args[@]}" <<'METHBAT_CHROMOSOME_MERGE_PY' | bgzip -c > "$temporary_gz"
 import argparse
 import csv
 import gzip
@@ -806,7 +806,7 @@ if tsv_path:
 print(f"merged {len(paths)} files, {sum(per_chrom.values())} rows, {len(per_chrom)} chromosomes into {out_path}", file=sys.stderr)
 for chrom, count in per_chrom.items():
     print(f"  {chrom}\t{count}", file=sys.stderr)
-PYTHON
+METHBAT_CHROMOSOME_MERGE_PY
 
         if [[ "~{bgzip_and_index}" == "true" ]]; then
             echo "[$(date -u +%FT%TZ)] indexing ${output_name}.gz" >&2

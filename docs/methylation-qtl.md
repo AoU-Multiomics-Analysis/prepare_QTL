@@ -147,13 +147,26 @@ to run joint segmentation on one chromosome. Set `merge_adjacent_segments` to
 `adjacent_merge_max_gap_bp` defaults to `1000` for the second pass.
 Set `bgzip_and_index` to `true` to add Tabix indexes. The default is `false`.
 
-When enabled, the merge returns the adjacent bedGraphs, summaries, and CpG
-count tables listed above. Pair `combined_methyl_adjacent_bedgraph_gz` with
+When enabled, one Terra task runs native segmentation and then merges both
+tracks from the files it just wrote. The task uses its existing Python and
+HTSlib tools and the same merge logic as the genome-wide workflow. Segmentation
+and merging share one retry and call-cache boundary. If a merge fails, the task
+fails. A retry repeats segmentation and both merges.
+
+After editing the shared merge worker, run
+`python3 tools/methbat/sync_merge_worker.py` from the repository root to update
+the copy in the chromosome task. The segmentation tests check that both copies
+match.
+
+The merge returns the adjacent bedGraphs, summaries, and CpG count tables
+listed above. Pair `combined_methyl_adjacent_bedgraph_gz` with
 `combined_methyl_adjacent_segmentation_cpg_mask`. Pair
 `asm_adjacent_bedgraph_gz` with `asm_adjacent_segmentation_cpg_mask` for analyses
 on the separately fitted ASM coordinates.
 Use the native `meth_regions_bed`, `combined_methyl_bedgraph`, `asm_bedgraph`,
-and `segmentation_cpg_mask` outputs in the genome-wide merge manifest.
+and `segmentation_cpg_mask` outputs in the genome-wide merge manifest. The
+genome-wide workflow leaves chromosome-level merging off and merges the tracks
+after it gathers the native outputs.
 
 ### Reproduce the two-pass merge locally
 
