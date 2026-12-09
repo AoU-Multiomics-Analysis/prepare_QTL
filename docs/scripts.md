@@ -35,7 +35,11 @@ The scripts still accept `--RankNormalize` for backwards compatibility, but the 
 
 ## `scripts/methylation/PrepareMethylation.R`
 
-Prepares an existing merged methylation BED. It accepts a headerless one-column sample list or one with a `sample_id`, `SampleID`, or `ID` header and requires every requested sample to exist. It removes `.meth_region_stats` suffixes, filters features by chromosome and missingness, and mean-imputes the remaining missing values. At least two samples and two retained features are required for downstream PCs. It writes raw, inverse-normalized, and scaled BED files. The raw output keeps all selected samples. The two normalized outputs remove connectivity outliers independently and write separate outlier reports.
+Prepares an existing merged methylation BED. It accepts a headerless one-column sample list or one with a `sample_id`, `SampleID`, or `ID` header and requires every requested sample to exist. It removes the `.meth_region_stats` suffix from sample column names.
+After selecting samples, it filters features by chromosome and missingness.
+It also removes features with nonfinite observed values or no variation in
+the selected samples. At least two samples and two retained features are
+required. The script imputes remaining missing values with the feature mean. It writes raw, inverse-normalized, and scaled BED files. The raw output keeps all selected samples. The two normalized outputs remove connectivity outliers independently and write separate outlier reports.
 
 ## `scripts/expression/prepare/PrepareExpression.R`
 
@@ -172,7 +176,7 @@ Computes phenotype principal components (PCs) from a normalized BED file.
 1. Reads a normalized BED file, such as expression, splicing, or proteomics.
 2. Runs PCA on the molecular phenotype data using `PCAtools::pca`.
 3. Selects the optimal number of PCs using the Gavish-Donoho method (`chooseGavishDonoho`).
-4. Writes two phenotype-PC TSV files from the same PCA run: the existing Gavish-Donoho-selected output and a `.all.tsv` output containing every available rotated PC.
+4. Writes the selected PCs and a `.all.tsv` file with every available rotated PC. Both files preserve the sample IDs from the input BED header.
 
 **Inputs:**
 - `--bed_file`: A normalized BED file of molecular phenotype data.
@@ -188,7 +192,7 @@ Computes phenotype principal components (PCs) from a normalized BED file.
 Merges additional covariates, such as genotype PCs, and molecular phenotype PCs into a single covariate file for QTL analysis.
 
 **What it does:**
-1. Reads additional covariates and molecular phenotype PCs from TSV files.
+1. Reads additional covariates and molecular phenotype PCs from TSV files. It reads sample IDs as text to preserve leading zeros.
 2. Inner-joins the two tables by sample ID, using `sample_id` in the additional covariates file and `ID` in the Gavish-Donoho-selected phenotype PCs file.
 3. Transposes the merged table so that rows are covariate names and columns are sample IDs, as required by tensorQTL.
 4. Writes the combined covariate matrix to a TSV file.

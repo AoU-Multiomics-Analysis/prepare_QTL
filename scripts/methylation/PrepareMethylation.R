@@ -105,7 +105,8 @@ write_methylation_bed <- function(metadata, values, output_file, transform_label
 
     output <- cbind(metadata, as.data.table(output_values))
     message("Writing the ", transform_label, " BED to ", output_file)
-    fwrite(output, output_file, sep = "\t", na = "NA")
+    # REGENIE reads BED fields as literal TSV.
+    fwrite(output, output_file, sep = "\t", na = "NA", quote = FALSE)
 }
 
 message("Reading the sample list from ", opt$SampleList)
@@ -156,8 +157,19 @@ keep_feature <- percent_missing < opt$MissingnessThreshold & allowed_chromosome
 message("Feature filtering retained ", sum(keep_feature), " of ", nrow(methylation),
         " features using missingness < ", opt$MissingnessThreshold,
         "% and excluding random, X, Y, U, and mitochondrial contigs")
+
+candidate_rows <- which(keep_feature)
+has_variation <- vapply(candidate_rows, function(row_index) {
+    observed_range <- range(sample_values[row_index, ], na.rm = TRUE)
+    all(is.finite(observed_range)) && observed_range[[1]] < observed_range[[2]]
+}, logical(1))
+keep_feature[candidate_rows] <- has_variation
+message("Variance filtering in the selected analysis samples removed ", sum(!has_variation), " of ",
+        length(candidate_rows), " features; ", sum(keep_feature), " features remain")
+
 if (sum(keep_feature) < 2) {
-    stop("At least two methylation features must remain after chromosome and missingness filtering for phenotype PC calculation")
+    stop("At least two methylation features with finite, nonconstant values in the selected analysis samples ",
+         "are required after chromosome and missingness filtering for phenotype PC calculation")
 }
 
 methylation <- methylation[keep_feature]

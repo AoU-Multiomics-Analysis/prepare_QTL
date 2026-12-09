@@ -41,7 +41,7 @@ message(paste0('Writing to: ' ,phenotype_pcs_out))
 ######## FUNCTIONS ########
 compute_pcs <- function(expression_df){
 
-subsetted_expression_dat <- expression_df %>% select(-c(1,2,3,4))
+subsetted_expression_dat <- expression_df[-seq_len(4)]
 pca_standardized <- PCAtools::pca(subsetted_expression_dat)
 n_pcs <- chooseGavishDonoho( subsetted_expression_dat ,  var.explained = pca_standardized$sdev^2, noise = 1)
 message(paste0('Using' , n_pcs,' PCs'))
@@ -53,11 +53,19 @@ list(rotated = pca_standardized$rotated, n_pcs = n_pcs)
 
 ####### ANALYSIS BEGIN ########
 
-bed_df <-  readr::read_tsv(bed_file)
+bed_df <- readr::read_tsv(bed_file, name_repair = "minimal")
+bed_columns <- names(bed_df)
+if (any(!nzchar(bed_columns)) || anyDuplicated(bed_columns)) {
+    stop("BED column names must be nonempty and unique")
+}
 message('Bed file loaded')
 
 message('Computing PCs')
 PCA_data <- compute_pcs(bed_df)
+sample_ids <- bed_columns[-seq_len(4)]
+if (!identical(rownames(PCA_data$rotated), sample_ids)) {
+    stop("PCA row IDs do not match the BED sample IDs in order")
+}
 #genetic_PCs <- fread(genetic_PCs) %>% dplyr::rename( 'ID'= 'sample_id')
 
 message('Writing PCs')
