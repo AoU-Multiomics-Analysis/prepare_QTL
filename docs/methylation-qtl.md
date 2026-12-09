@@ -114,6 +114,65 @@ After fitting, the workflow also requires a value for at least `min_variability_
 
 `variability_statistics` reports the input moments, trend, cutoff, and separate pass flags for variability and donor call rate. When `variability_fit_status` is `fitted`, `variable_regions_bed` lists the regions that pass both filters. A fitted trend with zero passing regions produces a header-only BED. The status is `insufficient_trend_data` or `insufficient_calibration_data` if the cutoff cannot be calculated. In those cases, the statistics and profiles are available and `variable_regions_bed` is absent.
 
+## MethBat chromosome profiles and mQTL preparation
+
+Run [`MethBat_profile_chromosome`](../workflows/methylation/MethBat_profile_chromosome.wdl)
+once per chromosome in Terra. Use a fitted combined bedGraph and its
+segmentation CpG mask from the same joint segmentation. Use the same donor
+manifest and profiling settings for every chromosome.
+
+| Profiler input | Terra value |
+| --- | --- |
+| `manifest_file` | The original joint segmentation donor manifest. |
+| `combined_methyl_bedgraph` | The chromosome row's `combined_methyl_bedgraph`. |
+| `segmentation_cpg_mask` | The chromosome row's `cpg_mask`. |
+| `chromosome` | The chromosome row's `chromosome`. |
+| `prefix` | An output prefix that includes the chromosome name. |
+
+The workflow uses equal CpG weights for combined methylation. The defaults
+require at least four reads at 80% of a segment's masked CpGs per donor.
+It returns the combined and absolute ASM donor matrices, detailed donor batch
+tables, a region summary, and the small folded-logit moments and provenance
+tables. The moments contain the number of donors with a value, retained CpG
+count, and the mean and variance used to fit the cohort trend.
+
+Run [`prepare_mQTL`](../workflows/methylation/prepare_mQTL.wdl) once for the
+cohort. For MethBat mode, use the following inputs and leave `MethylationBed`
+blank. Supply one valid profile for each expected chromosome, in the same order
+in all four arrays. Take all four files for a chromosome from the same profiler
+submission. A chromosome with no fitted intervals has no profile output.
+
+| mQTL input | Chromosome profiler output or value |
+| --- | --- |
+| `MethBatChromosomes` | `profiled_chromosome` for each expected chromosome. |
+| `MethBatProfileBeds` | `profile_bed` |
+| `MethBatRegionSummaries` | `region_summary` |
+| `MethBatVariabilityMoments` | `variability_moments` |
+| `MethBatProfileMetadata` | `profile_metadata` |
+| `MethBatMinDonorCallPercent` | Minimum call rate across all profiling donors. The default is 95%. |
+| `SampleList` | Analysis sample IDs for the existing mQTL preparation steps. |
+| `AdditionalCovariates` | Optional existing genotype, technical, or other covariate table. |
+
+The workflow checks chromosome identity and cohort provenance, merges the
+region summaries, and fits one scrapper trend across the selected
+chromosomes. It applies the variability and donor call-rate filters and
+passes the combined matrix of retained regions to the existing mQTL steps.
+`MethBatMergedRegionSummary` summarizes all fitted regions.
+`MethBatFilteredBed`, `MethBatVariabilityStatistics`,
+`MethBatVariabilityFitStatus`, and `MethBatVariableRegionsBed` expose the
+screen outputs. If the trend cannot be fit or fewer than two regions pass,
+the workflow stops before QTL preparation. Inspect the fit task's outputs in
+Terra for its status and statistics.
+
+The existing mQTL steps select the analysis samples, apply their autosome and
+missingness checks, and prepare raw, scaled, and inverse-normalized phenotype
+BEDs. The variability screen uses at least 95% of all profiling donors by
+default. The later `MissingnessThreshold` check requires less than 5% missingness
+by default among the samples in `SampleList`. A region can pass the first check
+and fail the second. The workflow computes phenotype PCs for the scaled and inverse-normalized
+matrices, merges supplied covariates when present, and writes REGENIE inputs.
+The existing single-BED mode accepts `MethylationBed` as before.
+
 ## Blood cell composition from bulk methylation
 
 Use [`MethBat_deconvolve_blood`](../workflows/methylation/MethBat_deconvolve_blood.wdl)

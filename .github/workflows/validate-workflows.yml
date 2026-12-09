@@ -41,7 +41,7 @@ jobs:
       - name: Validate MethBat workflows with Cromwell
         run: |
           set -euo pipefail
-          for workflow in MethBat_jointseg_bychromosome MethBat_jointseg_genomewide MethBat_jointseg_merge MethBat_profile_segments MethBat_deconvolve_blood; do
+          for workflow in MethBat_jointseg_bychromosome MethBat_jointseg_genomewide MethBat_jointseg_merge MethBat_profile_segments MethBat_deconvolve_blood MethBat_profile_chromosome MethBat_aggregate_profiles prepare_mQTL; do
             java -jar "$RUNNER_TEMP/womtool-87.jar" validate "workflows/methylation/$workflow.wdl"
           done
 
@@ -95,6 +95,8 @@ jobs:
             workflows/expression/prepare_eQTL.wdl \
             workflows/methylation/MethBat_profile_segments.wdl \
             workflows/methylation/MethBat_deconvolve_blood.wdl \
+            workflows/methylation/MethBat_profile_chromosome.wdl \
+            workflows/methylation/MethBat_aggregate_profiles.wdl \
             workflows/methylation/PbCpgDownsample.wdl \
             workflows/methylation/PbCpgDownsampleCohort.wdl \
             workflows/methylation/PbCpgCoverageAnalysis.wdl \
@@ -115,6 +117,7 @@ jobs:
           python tests/methylation/test_methbat_segmentation_options.py
           python tests/methylation/test_methbat_cpg_mask.py
           python tests/methylation/test_methbat_profile_segments.py
+          python tests/methylation/test_methbat_split_mqtl.py
           python tests/methylation/test_methbat_shared_cpg_profile.py
 
       - name: Smoke-test blood cell deconvolution with MethBat v0.17.0
