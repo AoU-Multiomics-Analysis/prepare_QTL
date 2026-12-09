@@ -114,6 +114,41 @@ After fitting, the workflow also requires a value for at least `min_variability_
 
 `variability_statistics` reports the input moments, trend, cutoff, and separate pass flags for variability and donor call rate. When `variability_fit_status` is `fitted`, `variable_regions_bed` lists the regions that pass both filters. A fitted trend with zero passing regions produces a header-only BED. The status is `insufficient_trend_data` or `insufficient_calibration_data` if the cutoff cannot be calculated. In those cases, the statistics and profiles are available and `variable_regions_bed` is absent.
 
+## Blood cell composition from bulk methylation
+
+Use [`MethBat_deconvolve_blood`](../workflows/methylation/MethBat_deconvolve_blood.wdl)
+to estimate cell fractions for each donor with MethBat v0.17.0.
+The workflow fits a mixture of the reference profiles to the donor's
+methylation at the atlas regions by non-negative least squares.
+
+| Input | Value |
+| --- | --- |
+| `donor_ids` | Unique donor identifiers, in the order of the pileups. |
+| `combined_beds` | One pb-CpG-tools `.combined.bed.gz` or `.combined.bed` file per donor, in the order of `donor_ids`. |
+| `atlas_regions` | A MethBat atlas TSV. Use the same reference assembly and chromosome names as in the pileups. |
+| `cell_types` | Exact atlas column names to include in the fit. An empty array uses all cell columns. |
+| `samples_per_batch` | The number of donors in each task. The default is 8. |
+
+For a fit with six leukocyte types, use the
+[25Array atlas](https://github.com/PacificBiosciences/MethBat/blob/v0.17.0/data/cell_atlas/nanomix/25Array.methbat.tsv)
+and set `cell_types` to the following array.
+
+```json
+["B-cells EPIC", "CD4T-cells EPIC", "CD8T-cells EPIC", "NK-cells EPIC", "Monocytes EPIC", "Neutrophils EPIC"]
+```
+
+The [39Bisulfite atlas](https://github.com/PacificBiosciences/MethBat/blob/v0.17.0/data/cell_atlas/nanomix/39Bisulfite.methbat.tsv)
+has one T-cell group and a broad granulocyte group. The supplier describes
+the assembly for both bundled files as presumed hg38. Verify the assembly
+before using either atlas. [Atlas notes](https://github.com/PacificBiosciences/MethBat/tree/v0.17.0/data/cell_atlas)
+
+Set the two input arrays from the same ordered sample list in Terra. The
+workflow runs one fit per donor and combines their normalized fractions
+into `cell_fractions`, a TSV with one row per donor. `donor_estimates` contains
+the JSON estimates and fit diagnostics by batch. `fitted_atlas` records the
+exact regions and reference columns used for the fit. The fractions sum to
+one across the reference cell types in that fit.
+
 ## Local CpG-correlation clustering and sample connectivity
 
 [`scripts/methylation/AnalyzeMethylationCpGCorrelation.R`](../scripts/methylation/AnalyzeMethylationCpGCorrelation.R) runs independently on each chromosome INT BED after preliminary phenotype PCs and optional additional covariates have been assembled. It residualizes CpGs against that full covariate set, calls local correlation clusters, and selects the CpG with the greatest sum of absolute local correlations in each cluster. Unclustered CpGs are retained as singleton representatives.

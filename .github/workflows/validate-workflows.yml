@@ -38,10 +38,10 @@ jobs:
           WOMTOOL_JAR: ${{ runner.temp }}/womtool-87.jar
         run: python tests/cell_type_specific_expression/test_cromwell_wdl.py
 
-      - name: Validate MethBat segmentation, merge, and profiles with Cromwell
+      - name: Validate MethBat workflows with Cromwell
         run: |
           set -euo pipefail
-          for workflow in MethBat_jointseg_bychromosome MethBat_jointseg_genomewide MethBat_jointseg_merge MethBat_profile_segments; do
+          for workflow in MethBat_jointseg_bychromosome MethBat_jointseg_genomewide MethBat_jointseg_merge MethBat_profile_segments MethBat_deconvolve_blood; do
             java -jar "$RUNNER_TEMP/womtool-87.jar" validate "workflows/methylation/$workflow.wdl"
           done
 
@@ -94,6 +94,7 @@ jobs:
             workflows/cell_type_specific_expression \
             workflows/expression/prepare_eQTL.wdl \
             workflows/methylation/MethBat_profile_segments.wdl \
+            workflows/methylation/MethBat_deconvolve_blood.wdl \
             workflows/methylation/PbCpgDownsample.wdl \
             workflows/methylation/PbCpgDownsampleCohort.wdl \
             workflows/methylation/PbCpgCoverageAnalysis.wdl \
@@ -115,6 +116,20 @@ jobs:
           python tests/methylation/test_methbat_cpg_mask.py
           python tests/methylation/test_methbat_profile_segments.py
           python tests/methylation/test_methbat_shared_cpg_profile.py
+
+      - name: Smoke-test blood cell deconvolution with MethBat v0.17.0
+        run: |
+          set -euo pipefail
+          asset=methbat-v0.17.0-x86_64-unknown-linux-gnu
+          archive="$RUNNER_TEMP/$asset.tar.gz"
+          curl --fail --location --retry 3 \
+            "https://github.com/PacificBiosciences/MethBat/releases/download/v0.17.0/$asset.tar.gz" \
+            --output "$archive"
+          echo "3d38bfc6f71eee7af632d94b77ec3a307246a9c8ec0a9b403d26552fd66b5cec  $archive" | sha256sum --check
+          tar -xOzf "$archive" "$asset/methbat" > "$RUNNER_TEMP/methbat-v0.17.0"
+          chmod +x "$RUNNER_TEMP/methbat-v0.17.0"
+          PATH="$RUNNER_TEMP:$PATH" METHBAT_REAL=1 \
+            python tests/methylation/test_methbat_blood_deconvolution.py
 
       - name: Check CI path selection
         run: python tests/test_ci_path_filters.py
