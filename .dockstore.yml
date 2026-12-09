@@ -34,6 +34,13 @@ workflows:
   - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/prepare_mQTL.wdl
     name: prepare_mQTL
+    otherFiles:
+      - /workflows/methylation/MethBat_aggregate_profiles.wdl
+      - /workflows/methylation/MethBat_profile_segments.wdl
+      - /workflows/methylation/MethBat_jointseg_merge_files.wdl
+      - /workflows/common/ExportRegenie.wdl
+      - /workflows/common/calculate_phenotypePCs.wdl
+      - /workflows/common/MergeCovariates.wdl
   - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/merge_methylation.wdl
     name: merge_methylation
@@ -81,6 +88,12 @@ workflows:
   - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/MethBat_deconvolve_blood.wdl
     name: MethBat_deconvolve_blood
+  - subclass: WDL
+    primaryDescriptorPath: /workflows/methylation/MethBat_profile_chromosome.wdl
+    name: MethBat_profile_chromosome
+    otherFiles:
+      - /workflows/methylation/MethBat_profile_segments.wdl
+      - /workflows/methylation/MethBat_jointseg_merge_files.wdl
   - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/MethBat_profile_segments.wdl
     name: MethBat_profile_segments

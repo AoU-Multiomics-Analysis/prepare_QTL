@@ -1,0 +1,347 @@
+"""Check the split MethBat-to-mQTL handoff with simulated Terra localization."""
+
+import csv
+import gzip
+import hashlib
+import math
+import os
+from pathlib import Path
+import shlex
+import statistics
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import WDL
+
+from test_methbat_profile_segments import CloudGeneratedFiles
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WDLS = ROOT / "workflows/methylation"
+PROFILE = WDLS / "MethBat_profile_chromosome.wdl"
+AGGREGATE = WDLS / "MethBat_aggregate_profiles.wdl"
+MQTL = WDLS / "prepare_mQTL.wdl"
+
+
+class SplitWorkflowContractTest(unittest.TestCase):
+    def test_single_chromosome_profiler_exports_the_mqtl_components(self):
+        self.assertTrue(PROFILE.is_file(), "Missing chromosome profiler")
+        workflow = WDL.load(str(PROFILE)).workflow
+        for name in ("manifest_file", "combined_methyl_bedgraph", "segmentation_cpg_mask"):
+            self.assertIsInstance(workflow.available_inputs[name].type, WDL.Type.File)
+        for name in ("profile_bed", "region_summary", "variability_moments", "profile_metadata"):
+            self.assertIsInstance(workflow.effective_outputs[name], WDL.Type.File)
+
+    def test_mqtl_inputs_accept_legacy_or_methbat_file_mode(self):
+        workflow = WDL.load(str(MQTL)).workflow
+        self.assertTrue(workflow.available_inputs["MethylationBed"].type.optional)
+        for name in ("MethBatProfileBeds", "MethBatRegionSummaries", "MethBatVariabilityMoments",
+                     "MethBatProfileMetadata"):
+            value_type = workflow.available_inputs[name].type
+            self.assertIsInstance(value_type, WDL.Type.Array)
+            self.assertIsInstance(value_type.item_type, WDL.Type.File)
+        original_inputs = {
+            "MethylationBed": "gs://workspace/legacy.bed.gz",
+            "SampleList": "gs://workspace/samples.tsv",
+            "OutputPrefix": "test",
+            "memory": 8,
+            "disk_space": 20,
+            "num_threads": 2,
+        }
+        prepare = next(node for node in workflow.body if isinstance(node, WDL.Call)
+                       and node.name == "PrepareMethylationData")
+        for values in (
+            original_inputs,
+            {name: value for name, value in original_inputs.items() if name != "MethylationBed"} | {
+                "MethBatProfileBeds": ["gs://workspace/profile.bed.gz"],
+                "MethBatRegionSummaries": ["gs://workspace/summary.tsv.gz"],
+                "MethBatVariabilityMoments": ["gs://workspace/moments.tsv.gz"],
+                "MethBatProfileMetadata": ["gs://workspace/metadata.tsv"],
+                "MethBatChromosomes": ["chr1"],
+            },
+        ):
+            bindings = WDL.values_from_json(values, workflow.available_inputs, required=workflow.required_inputs)
+            filtered = "gs://workspace/filtered-profile.bed.gz"
+            if "MethylationBed" in values:
+                expected = values["MethylationBed"]
+                bindings = bindings.bind("AggregateMethBat.combined_bed", WDL.Value.Null())
+            else:
+                expected = filtered
+                bindings = bindings.bind("MethylationBed", WDL.Value.Null())
+                bindings = bindings.bind("AggregateMethBat.combined_bed", WDL.Value.File(filtered))
+            selected = prepare.inputs["MethylationBed"].eval(bindings, WDL.StdLib.Base("1.0"))
+            self.assertIsInstance(selected, WDL.Value.File)
+            self.assertEqual(selected.value, expected)
+
+
+BED_COLUMNS = ("#chr", "start", "end", "phenotype_id")
+MOMENT_COLUMNS = (
+    "region_id", "chrom", "start", "end", "retained_cpgs", "n_observed",
+    "transformed_mean", "transformed_variance",
+)
+
+
+class SplitWorkflowLocalizationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tasks = {
+            task.name: task
+            for wdl in (PROFILE, AGGREGATE, WDLS / "MethBat_profile_segments.wdl")
+            for task in WDL.load(str(wdl)).tasks
+        }
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(prefix="split methbat test ")
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.localized = {}
+
+    def cloud(self, path):
+        uri = f"gs://workspace/inputs/{len(self.localized)}"
+        self.localized[uri] = str(path)
+        return uri
+
+    def write_rows(self, name, header, rows):
+        path = self.root / name
+        opener = gzip.open if name.endswith(".gz") else open
+        with opener(path, "wt", newline="") as output:
+            writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+            writer.writerow(header)
+            writer.writerows(rows)
+        return path
+
+    def run_task(self, name, label, inputs, *, error=None):
+        directory = self.root / label
+        directory.mkdir()
+        task = self.tasks[name]
+        values = WDL.values_from_json(inputs, task.available_inputs, required=task.required_inputs)
+        values = WDL.Value.rewrite_env_paths(values, lambda file: self.localized.get(file.value, file.value))
+        stdlib = CloudGeneratedFiles(directory)
+        for declaration in (*task.inputs, *task.postinputs):
+            if declaration.name not in values:
+                value = declaration.expr.eval(values, stdlib) if declaration.expr else WDL.Value.Null()
+                values = values.bind(declaration.name, value)
+
+        original_eval = WDL.Expr.Apply._eval
+
+        def map_generated_file(expression, env, library):
+            value = original_eval(expression, env, library)
+            if (
+                isinstance(expression.parent, WDL.Expr.Placeholder)
+                and isinstance(value, WDL.Value.File)
+                and value.value in library.paths
+            ):
+                return WDL.Value.File(library.paths[value.value])
+            return value
+
+        with patch.object(WDL.Expr.Apply, "_eval", map_generated_file):
+            command = task.command.eval(values, stdlib).value
+        self.assertNotIn("gs://execution-outputs/generated/", command)
+        if name == "FitMethBatVariability":
+            command = command.replace(
+                "/opt/conda/bin/methbat_filter_variability.R",
+                shlex.quote(str(ROOT / "tools/methbat/methbat_filter_variability.R")),
+            )
+        result = subprocess.run(
+            ["bash", "-c", command], cwd=directory, text=True, capture_output=True, timeout=60,
+        )
+        log = result.stdout + result.stderr
+        if error:
+            self.assertNotEqual(result.returncode, 0, log)
+            self.assertIn(error, log.lower())
+        else:
+            self.assertEqual(result.returncode, 0, log)
+        return directory
+
+    def metadata(self, chromosome, label, manifest, donor_count=4, **updates):
+        inputs = {
+            "manifest_file": manifest,
+            "chromosome": chromosome,
+            "donor_count": donor_count,
+            "min_combined_depth": 4,
+            "min_haplotype_depth": 4,
+            "min_profile_cpgs": 1,
+            "min_shared_cpg_coverage_percent": 80,
+            "weighted_profile_image": "test-methbat-image",
+            "docker_image": "test-driver-image",
+        }
+        return self.run_task("WriteProfileMetadata", label, inputs | updates) / "profile_metadata.tsv"
+
+    def test_validate_real_chromosome_metadata_from_localized_files(self):
+        chromosomes = ["chr2", "chr10"]
+        manifest = self.write_rows(
+            "donors manifest's.tsv", ("identifier", "filename"),
+            [(f"d{index}", f"gs://pileups/d{index}") for index in range(4)],
+        )
+        donor_manifest = self.cloud(manifest)
+        metadata = [
+            self.metadata(chromosome, f"metadata {chromosome}", donor_manifest)
+            for chromosome in chromosomes
+        ]
+        for file in metadata:
+            with file.open(newline="") as source:
+                [profile] = csv.DictReader(source, delimiter="\t")
+            self.assertEqual(profile["manifest_sha256"], hashlib.sha256(manifest.read_bytes()).hexdigest())
+
+        validation = {
+            "profile_metadata": [self.cloud(file) for file in metadata],
+            "chromosomes": chromosomes,
+            "profile_bed_count": 2,
+            "region_summary_count": 2,
+            "variability_moment_count": 2,
+            "docker_image": "test-driver-image",
+        }
+        output = self.run_task("ValidateMethBatProfileMetadata", "validation", validation)
+        self.assertEqual((output / "donor-count.txt").read_text().strip(), "4")
+        self.run_task("ValidateMethBatProfileMetadata", "both modes", validation | {
+            "legacy_bed_supplied": True,
+        }, error="choose either")
+
+        replacement = self.write_rows(
+            "different donors.tsv", ("identifier", "filename"),
+            [(f"other{index}", f"gs://pileups/other{index}") for index in range(4)],
+        )
+        changed_metadata = self.metadata("chr10", "different metadata", self.cloud(replacement))
+        self.run_task("ValidateMethBatProfileMetadata", "mismatched roster", validation | {
+            "profile_metadata": [validation["profile_metadata"][0], self.cloud(changed_metadata)],
+        }, error="manifest")
+        self.run_task("ValidateMethBatProfileMetadata", "unlocalized metadata", validation | {
+            "profile_metadata": [validation["profile_metadata"][0], "gs://workspace/unlocalized.tsv"],
+        }, error="localiz")
+        self.run_task("WriteProfileMetadata", "unlocalized manifest", {
+            "manifest_file": "gs://workspace/unlocalized.tsv",
+            "chromosome": chromosomes[0],
+            "donor_count": 4,
+            "min_combined_depth": 4,
+            "min_haplotype_depth": 4,
+            "min_profile_cpgs": 1,
+            "min_shared_cpg_coverage_percent": 80,
+            "weighted_profile_image": "test-methbat-image",
+            "docker_image": "test-driver-image",
+        }, error="localiz")
+
+    def profile_shards(self, chromosomes, donors, rows_by_chromosome):
+        beds, moments = [], []
+        for chromosome, rows in zip(chromosomes, rows_by_chromosome):
+            bed_rows, moment_rows = [], []
+            for start, stop, samples in rows:
+                region = f"{chromosome}:{start}-{stop}"
+                observed = [float(sample) for sample in samples if sample != "NA"]
+                transformed = [abs(math.log(ma / (1 - ma))) for ma in observed]
+                bed_rows.append((chromosome, start, stop, region, *samples))
+                moment_rows.append((
+                    region, chromosome, start, stop, 6, len(transformed),
+                    statistics.mean(transformed), statistics.variance(transformed),
+                ))
+            beds.append(self.write_rows(f"{chromosome} profile's.bed.gz", BED_COLUMNS + donors, bed_rows))
+            moments.append(self.write_rows(f"{chromosome} moments.tsv.gz", MOMENT_COLUMNS, moment_rows))
+        return beds, moments
+
+    def filter_inputs(self, chromosomes, donors, beds, moments, retained):
+        return {
+            "profile_beds": [self.cloud(file) for file in beds],
+            "variability_moments": [self.cloud(file) for file in moments],
+            "chromosomes": chromosomes,
+            "donor_count": len(donors),
+            "fit_status": "fitted",
+            "retained_bed": self.cloud(retained),
+            "prefix": "selected regions",
+            "docker_image": "test-driver-image",
+        }
+
+    def assert_filtered_bed(self, output, donors, expected):
+        with gzip.open(output / "selected regions.combined.profile.bed.gz", "rt") as handle:
+            header, *rows = csv.reader(handle, delimiter="\t")
+        self.assertEqual(header, [*BED_COLUMNS, *donors])
+        self.assertEqual([(row[0], int(row[1]), int(row[2])) for row in rows], expected)
+        return rows
+
+    def test_filter_donor_matrices_by_exact_retained_intervals(self):
+        chromosomes = ["chr2", "chr10"]
+        donors = ("d1", "d2", "d3", "d4")
+        beds, moments = self.profile_shards(chromosomes, donors, [
+            [(1, 101, (0.15, 0.55, "NA", 0.58)), (120, 220, (0.21, 0.30, 0.39, 0.48))],
+            [(1, 101, (0.33, 0.45, 0.48, 0.52)), (200, 300, (0.17, 0.50, 0.61, 0.80))],
+        ])
+        retained = self.write_rows("retained's.bed.gz", BED_COLUMNS, [
+            ("chr10", 200, 300, "chr10:200-300"), ("chr2", 1, 101, "chr2:1-101"),
+        ])
+        inputs = self.filter_inputs(chromosomes, donors, beds, moments, retained)
+        output = self.run_task("FilterMethBatCombinedProfiles", "filter", inputs)
+        rows = self.assert_filtered_bed(output, donors, [("chr2", 1, 101), ("chr10", 200, 300)])
+        with gzip.open(beds[0], "rt") as handle:
+            self.assertEqual(rows[0], next(csv.reader(handle.read().splitlines()[1:], delimiter="\t")))
+        with gzip.open(beds[1], "rt") as handle:
+            self.assertEqual(rows[1], list(csv.reader(handle, delimiter="\t"))[2])
+
+        reordered_profile = self.write_rows("reordered donors.bed.gz", BED_COLUMNS + ("d2", "d1", "d3", "d4"), [
+            ("chr10", 1, 101, "chr10:1-101", 0.45, 0.33, 0.48, 0.52),
+            ("chr10", 200, 300, "chr10:200-300", 0.50, 0.17, 0.61, 0.80),
+        ])
+        self.run_task("FilterMethBatCombinedProfiles", "wrong donor order", inputs | {
+            "profile_beds": [inputs["profile_beds"][0], self.cloud(reordered_profile)],
+        }, error="donor")
+        different_coverage = self.write_rows("different coverage.bed.gz", BED_COLUMNS + donors, [
+            ("chr10", 1, 101, "chr10:1-101", 0.33, 0.45, 0.48, 0.52),
+            ("chr10", 200, 300, "chr10:200-300", 0.17, "NA", 0.61, 0.80),
+        ])
+        self.run_task("FilterMethBatCombinedProfiles", "mismatched retained donor count", inputs | {
+            "profile_beds": [inputs["profile_beds"][0], self.cloud(different_coverage)],
+        }, error="observed donor count")
+        self.run_task("FilterMethBatCombinedProfiles", "unlocalized profile", inputs | {
+            "profile_beds": [inputs["profile_beds"][0], "gs://workspace/unlocalized.bed.gz"],
+        }, error="localiz")
+        self.run_task("FilterMethBatCombinedProfiles", "unlocalized retained file", inputs | {
+            "retained_bed": "gs://workspace/unlocalized.tsv.gz",
+        }, error="localiz")
+
+    @unittest.skipUnless(os.environ.get("METHBAT_REAL") == "1", "requires scrapper 1.8.0")
+    def test_real_variability_fit_selects_regions_on_both_chromosomes(self):
+        chromosomes = ["chr2", "chr10"]
+        donors = tuple(f"d{i}" for i in range(200))
+        rows_by_chromosome = []
+        expected = []
+        for index, chromosome in enumerate(chromosomes):
+            regions = []
+            # Base profile of 200 distinct means per chromosome with finite residual variation.
+            for marker in range(200):
+                site = index * 200 + marker
+                mean = 1.0 + site * 0.005
+                variance = (0.20 * mean + 0.15) * (1 + 0.12 * math.sin(site + 1))
+                spread = math.sqrt(variance * 199 / 200)
+                low, high = (1 / (1 + math.exp(mean + sign * spread)) for sign in (-1, 1))
+                start = marker * 1000
+                # Calibration rows contribute to the trend but fail the separate donor call-rate cutoff.
+                profiles = ((low, high) * 100)[:189] + ("NA",) * 11
+                regions.append((start, start + 1000, profiles))
+            # Same large variance. One passes the default 95% call-rate threshold, one fails it.
+            spread = math.sqrt(1.8 * 199 / 200)
+            low, high = (1 / (1 + math.exp(1.6 + sign * spread)) for sign in (-1, 1))
+            for marker, failure_count in ((200, 0), (201, 11)):
+                start = marker * 1000
+                profiles = ((low, high) * 100)[:200 - failure_count] + ("NA",) * failure_count
+                regions.append((start, start + 1000, profiles))
+                if not failure_count:
+                    expected.append((chromosome, start, start + 1000))
+            rows_by_chromosome.append(regions)
+        beds, moments = self.profile_shards(chromosomes, donors, rows_by_chromosome)
+        fitted = self.run_task("FitMethBatVariability", "real fit", {
+            "chromosome_moments": [self.cloud(file) for file in moments],
+            "chromosome_count": len(chromosomes),
+            "donor_count": len(donors),
+            "docker_image": "test-methbat-image",
+            "preemptible_tries": 0,
+        })
+        self.assertEqual((fitted / "variability-fit-status.txt").read_text().strip(), "fitted")
+        retained = fitted / "variable_regions.bed.gz"
+        filtered = self.run_task(
+            "FilterMethBatCombinedProfiles", "filter real pass set",
+            self.filter_inputs(chromosomes, donors, beds, moments, retained),
+        )
+        self.assert_filtered_bed(filtered, donors, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

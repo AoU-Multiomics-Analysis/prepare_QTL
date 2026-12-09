@@ -3,6 +3,7 @@ import "../common/ExportRegenie.wdl" as Regenie
 
 import "../common/calculate_phenotypePCs.wdl" as ComputePCs
 import "../common/MergeCovariates.wdl" as CovariateMerge
+import "MethBat_aggregate_profiles.wdl" as MethBatAggregation
 
 task PrepareMethylationData {
     input {
@@ -51,7 +52,16 @@ workflow mQTLPrepareData {
         String calculate_phenotypepcs__computep_cs_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:237c02268a4797c7ec72544a8584b16fc82cb5678958d59eb5cf1647e02b0993"
         String mergecovariates__merge_covariatesr_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:237c02268a4797c7ec72544a8584b16fc82cb5678958d59eb5cf1647e02b0993"
         String prepare_mqtl__prepare_methylation_data_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:237c02268a4797c7ec72544a8584b16fc82cb5678958d59eb5cf1647e02b0993"
-        File MethylationBed
+        File? MethylationBed
+
+        # Supply the aligned chromosome outputs to prepare QTL data from MethBat.
+        Array[File] MethBatProfileBeds = []
+        Array[File] MethBatRegionSummaries = []
+        Array[File] MethBatVariabilityMoments = []
+        Array[File] MethBatProfileMetadata = []
+        Array[String] MethBatChromosomes = []
+        Int MethBatMinDonorCallPercent = 95
+        String MethBatImage = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b5fc28fb07b1c007505a30194f160f2bedfee4f63966b554de1e296a1844e51f"
         File SampleList
         String OutputPrefix
         File? AdditionalCovariates
@@ -63,9 +73,39 @@ workflow mQTLPrepareData {
 
     }
 
+    parameter_meta {
+        MethylationBed: "Existing merged phenotype BED. Omit when supplying MethBat chromosome outputs."
+        MethBatProfileBeds: "One combined methylation donor matrix from each expected chromosome."
+        MethBatRegionSummaries: "One summary per chromosome in MethBatChromosomes order."
+        MethBatVariabilityMoments: "One folded-logit moments TSV per chromosome in MethBatChromosomes order."
+        MethBatProfileMetadata: "One profiling provenance TSV per chromosome in MethBatChromosomes order."
+        MethBatChromosomes: "Expected chromosome labels, in the order of all four MethBat file arrays."
+        MethBatMinDonorCallPercent: "Minimum percent of profiling donors with a combined phenotype after fitting the cohort trend."
+        MethBatImage: "Published image with Python, R and the MethBat scrapper variability fit."
+    }
+
+    Boolean use_methbat_profiles = !defined(MethylationBed) ||
+        length(MethBatProfileBeds) + length(MethBatRegionSummaries) + length(MethBatVariabilityMoments) +
+        length(MethBatProfileMetadata) + length(MethBatChromosomes) > 0
+
+    if (use_methbat_profiles) {
+        call MethBatAggregation.MethBatAggregateProfiles as AggregateMethBat {
+            input:
+                profile_beds = MethBatProfileBeds,
+                region_summaries = MethBatRegionSummaries,
+                variability_moments = MethBatVariabilityMoments,
+                profile_metadata = MethBatProfileMetadata,
+                chromosomes = MethBatChromosomes,
+                prefix = OutputPrefix,
+                min_donor_call_percent = MethBatMinDonorCallPercent,
+                docker_image = MethBatImage,
+                legacy_bed_supplied = defined(MethylationBed)
+        }
+    }
+
     call PrepareMethylationData {
         input:
-            MethylationBed = MethylationBed,
+            MethylationBed = select_first([AggregateMethBat.combined_bed, MethylationBed]),
             SampleList = SampleList,
             OutputPrefix = OutputPrefix,
             MissingnessThreshold = MissingnessThreshold,
@@ -152,6 +192,12 @@ workflow mQTLPrepareData {
     }
 
     output {
+        File? MethBatFilteredBed = AggregateMethBat.combined_bed
+        File? MethBatMergedRegionSummary = AggregateMethBat.merged_region_summary
+        File? MethBatVariabilityStatistics = AggregateMethBat.variability_statistics
+        String? MethBatVariabilityFitStatus = AggregateMethBat.variability_fit_status
+        File? MethBatVariableRegionsBed = AggregateMethBat.variable_regions_bed
+
         Array[File] IntRegeniePhenotypes = ExportIntRegenie.Phenotypes
         File? IntRegenieCovariates = ExportIntRegenie.CovariatesOut
         File IntRegenieTraitMap = ExportIntRegenie.TraitMap
