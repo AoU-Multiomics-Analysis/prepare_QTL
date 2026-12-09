@@ -74,8 +74,6 @@ workflows:
   - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/MethBat_jointseg_bychromosome.wdl
     name: MethBat_jointseg_bychromosome
-    otherFiles:
-      - /workflows/methylation/MethBat_jointseg_merge_files.wdl
   - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/MethBat_jointseg_merge.wdl
     name: MethBat_jointseg_merge

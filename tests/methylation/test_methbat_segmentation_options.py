@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -67,96 +68,48 @@ class SegmentationOptionsTest(unittest.TestCase):
                     self.assertIn(name, call.inputs)
                     self.assertEqual(str(call.inputs[name]), name)
 
-    def test_chromosome_adjacent_merge_is_opt_in_and_routes_native_track_files(self):
+    def test_chromosome_forwarding_runs_segmentation_and_optional_merge_in_one_call(self):
         workflow = self.chromosome.workflow
-        inputs = {decl.name: decl for decl in workflow.inputs}
+        calls = [node for node in workflow.body if isinstance(node, WDL.Tree.Call)]
+        self.assertEqual([call.name for call in calls], ["MethBat_joint_segmentation"])
+        self.assertFalse(any(isinstance(child, WDL.Tree.Call)
+                             for node in workflow.body if isinstance(node, WDL.Tree.Conditional)
+                             for child in node.body))
         defaults = {
             "merge_adjacent_segments": (WDL.Type.Boolean, False),
             "adjacent_merge_max_gap_bp": (WDL.Type.Int, 1000),
             "bgzip_and_index": (WDL.Type.Boolean, False),
         }
-        self.assertLessEqual(defaults.keys(), inputs.keys())
-        for name, (expected_type, expected_default) in defaults.items():
-            with self.subTest(input=name):
-                self.assertIsInstance(inputs[name].type, expected_type)
-                self.assertFalse(inputs[name].type.optional)
-                self.assertEqual(inputs[name].expr.literal.value, expected_default)
+        for node in (workflow, self.task):
+            inputs = {decl.name: decl for decl in node.inputs}
+            self.assertLessEqual(defaults.keys(), inputs.keys())
+            for name, (expected_type, expected_default) in defaults.items():
+                with self.subTest(node=node.name, input=name):
+                    self.assertIsInstance(inputs[name].type, expected_type)
+                    self.assertFalse(inputs[name].type.optional)
+                    self.assertEqual(inputs[name].expr.literal.value, expected_default)
+                    self.assertEqual(str(calls[0].inputs[name]), name)
 
-        calls = {
-            call.name: (node, call)
-            for node in workflow.body if isinstance(node, WDL.Tree.Conditional)
-            for call in node.body if isinstance(call, WDL.Tree.Call)
-        }
-        values = WDL.values_from_json({
-            "chromo": "chr21",
-            "merge_adjacent_segments": True,
-            "adjacent_merge_max_gap_bp": 350,
-            "bgzip_and_index": True,
-        }, workflow.available_inputs)
-        native_files = {
-            "combined_methyl_bedgraph": "gs://synthetic-bucket/combined.bedgraph",
-            "asm_bedgraph": "gs://synthetic-bucket/asm.bedgraph",
-            "meth_regions_bed": "gs://synthetic-bucket/native-labels.bed",
-            "segmentation_cpg_mask": "gs://synthetic-bucket/native-sites.bed.gz",
-        }
-        for name, path in native_files.items():
-            values = values.bind(f"MethBat_joint_segmentation.{name}", WDL.Value.File(path))
-        disabled = values.bind("merge_adjacent_segments", inputs["merge_adjacent_segments"].expr.literal)
-
-        with tempfile.TemporaryDirectory() as directory:
-            library = CloudGeneratedFiles(Path(directory))
-            for track in ("combined_methyl", "asm"):
-                with self.subTest(track=track):
-                    self.assertIn(f"merge_{track}", calls)
-                    gate, call = calls[f"merge_{track}"]
-                    self.assertEqual(call.callee.name, "MergeChromosomeFiles")
-                    self.assertFalse(gate.expr.eval(disabled, library).value)
-                    self.assertTrue(gate.expr.eval(values, library).value)
-                    routed_inputs = (
-                        "files", "segmentation_cpg_masks", "native_regions_bed", "expected_chromosomes",
-                        "merge_adjacent_segments", "adjacent_merge_mode", "adjacent_merge_max_gap_bp",
-                        "bgzip_and_index",
-                    )
-                    arguments = {name: call.inputs[name].eval(values, library) for name in routed_inputs}
-                    for name, expected_path in (
-                        ("files", native_files[f"{track}_bedgraph"]),
-                        ("segmentation_cpg_masks", native_files["segmentation_cpg_mask"]),
-                    ):
-                        (localized_file,) = arguments[name].value
-                        self.assertIsInstance(localized_file, WDL.Value.File)
-                        self.assertEqual(localized_file.value, expected_path)
-                    labels = arguments["native_regions_bed"]
-                    self.assertIsInstance(labels, WDL.Value.File)
-                    self.assertEqual(labels.value, native_files["meth_regions_bed"])
-                    self.assertEqual(arguments["expected_chromosomes"].json, ["chr21"])
-                    self.assertTrue(arguments["merge_adjacent_segments"].value)
-                    self.assertEqual(arguments["adjacent_merge_mode"].value, "two_pass")
-                    self.assertEqual(arguments["adjacent_merge_max_gap_bp"].value, 350)
-                    self.assertTrue(arguments["bgzip_and_index"].value)
-                    task_inputs = {decl.name: decl for decl in call.callee.inputs}
-                    class_mode = call.inputs.get("merge_methylation_classes",
-                                                 task_inputs["merge_methylation_classes"].expr)
-                    self.assertEqual(class_mode.eval(values, library).value, track == "combined_methyl")
-
-    def test_chromosome_adjacent_outputs_are_optional_and_leave_native_outputs_available(self):
+    def test_chromosome_forwards_native_and_optional_merge_outputs_from_the_same_task(self):
         workflow_outputs = {decl.name: decl for decl in self.chromosome.workflow.outputs}
-        for decl in self.task.outputs:
-            with self.subTest(native=decl.name):
-                output = workflow_outputs[decl.name]
+        task_outputs = {decl.name: decl for decl in self.task.outputs}
+        self.assertEqual(task_outputs.keys(), workflow_outputs.keys())
+        adjacent = {f"{track}_{name}" for track in ("combined_methyl", "asm") for name in ADJACENT_TRACK_OUTPUTS}
+        self.assertLessEqual(adjacent, task_outputs.keys())
+        for name, output in workflow_outputs.items():
+            with self.subTest(output=name):
                 self.assertIsInstance(output.type, WDL.Type.File)
-                self.assertFalse(output.type.optional)
-                self.assertEqual(str(output.expr), f"MethBat_joint_segmentation.{decl.name}")
+                self.assertIsInstance(task_outputs[name].type, WDL.Type.File)
+                self.assertEqual(output.type.optional, name in adjacent)
+                self.assertEqual(task_outputs[name].type.optional, name in adjacent)
+                self.assertEqual(str(output.expr), f"MethBat_joint_segmentation.{name}")
 
-        for track in ("combined_methyl", "asm"):
-            for name in ADJACENT_TRACK_OUTPUTS:
-                public_name = f"{track}_{name}"
-                with self.subTest(output=public_name):
-                    self.assertIn(public_name, workflow_outputs)
-                    output = workflow_outputs[public_name]
-                    self.assertIsInstance(output.type, WDL.Type.File)
-                    self.assertTrue(output.type.optional)
-                    if name != "adjacent_segmentation_cpg_mask":
-                        self.assertEqual(str(output.expr), f"merge_{track}.{name}")
+    def test_inline_merge_worker_matches_shared_worker(self):
+        sync = WORKFLOWS.parents[1] / "tools/methbat/sync_merge_worker.py"
+        self.assertTrue(sync.is_file(), sync)
+        result = subprocess.run([sys.executable, str(sync), "--check"], cwd=WORKFLOWS.parents[1],
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_genomewide_uses_its_own_adjacent_merge(self):
         workflow = self.genomewide.workflow
@@ -265,7 +218,7 @@ class SegmentationOptionsTest(unittest.TestCase):
             "segmentation_cpg_masks", "combined_methyl_adjacent_segmentation_cpg_masks",
             "asm_adjacent_segmentation_cpg_masks",
         }
-        for node, outputs in ((self.task, chromosome_outputs),
+        for node, outputs in ((self.task, chromosome_workflow_outputs),
                               (self.chromosome.workflow, chromosome_workflow_outputs),
                               (self.genomewide.workflow, genomewide_outputs)):
             with self.subTest(node=node.name):
@@ -276,7 +229,7 @@ class SegmentationOptionsTest(unittest.TestCase):
                 }
                 self.assertTrue(retired_inputs.isdisjoint(decl.name for decl in node.inputs))
 
-    def guard_fixture(self, root):
+    def guard_fixture(self, root, *, mask_positions=(10,)):
         tools = root / "bin"
         tools.mkdir()
         # Keep the executable names controlled when the tests run in the MethBat image.
@@ -305,6 +258,7 @@ if [[ "$3" == chr21 ]]; then
     printf 'chr21\t10\t11\t50\tTotal\t4\n'
 fi
 """)
+        mask_rows = "".join(f"chr21\t{position}\t{position + 1}\n" for position in mask_positions)
         stub("methbat_cpg_mask", r"""
 if [[ "$1" == --version ]]; then
     echo 'methbat_cpg_mask 3'
@@ -322,28 +276,45 @@ fi
         [[ "$#" == 9 ]]
     fi
     printf '#chrom\tstart\tend\n'
-    if [[ "$#" == 9 ]]; then printf 'chr21\t10\t11\n'; fi
+    if [[ "$#" == 9 ]]; then printf '%s' """ + shlex.quote(mask_rows) + r"""; fi
 } > "$9"
 """)
         return stub
 
-    def install_methbat(self, stub, name, version):
+    def install_methbat(self, stub, name, version, *, outputs=None):
+        if outputs is None:
+            outputs = {
+                "meth_regions.bed": "#chrom\tstart\tend\tsummary_label\nchr21\t10\t11\tMethylated\n",
+                "combined_methyl.bedgraph": "#chrom\tstart\tend\tscore\nchr21\t10\t11\t0.9\n",
+                "asm.bedgraph": "#chrom\tstart\tend\tscore\nchr21\t10\t11\t0.2\n",
+            }
+        writes = "\n".join(
+            f"printf '%s' {shlex.quote(contents)} > \"$2.{suffix}\"" for suffix, contents in outputs.items()
+        )
         stub(name, f"if [[ \"$1\" == --version ]]; then printf '%s\\n' {shlex.quote(version)}; exit 0; fi\n" + r"""
-case "$1" in
-    joint-segment)
-        printf '#chrom\tstart\tend\tsummary_label\nchr21\t10\t11\tMethylated\n' > output/result.meth_regions.bed
-        printf '#chrom\tstart\tend\tscore\nchr21\t10\t11\t0.9\n' > output/result.combined_methyl.bedgraph
-        printf '#chrom\tstart\tend\tscore\nchr21\t10\t11\t0.2\n' > output/result.asm.bedgraph
-        printf 'segmentation via %s\n' "${0##*/}"
-        ;;
-    *) exit 1 ;;
-esac
+[[ "$1" == joint-segment ]]
+while [[ "$1" != --output-prefix ]]; do shift; done
+""" + writes + "\n" + r"""
+printf 'segmentation via %s\n' "${0##*/}"
 """)
 
     def run_guard_task(self, root, *, manifest_body="identifier\tfilename\nfirst donor\tgs://fixtures/A\n", **overrides):
         command = self.render_command(root, manifest_body=manifest_body, **overrides)
         return subprocess.run(["bash", "-c", command], cwd=root, text=True, capture_output=True, timeout=30,
                               env=os.environ | {"PATH": str(root / "bin"), "FETCH_CALLS": str(root / "fetch.log")})
+
+    def install_merge_tools(self, root):
+        tools = root / "bin"
+        for name in ("bgzip", "cp", "rmdir"):
+            (tools / name).symlink_to(shutil.which(name))
+        tabix = tools / "tabix"
+        tabix.rename(tools / "tabix-fetch")
+        tabix.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$1\" == -h || \"$1\" == -l ]]; then exec tabix-fetch \"$@\"; fi\n"
+            f"exec {shlex.quote(shutil.which('tabix'))} \"$@\"\n"
+        )
+        tabix.chmod(0o700)
 
     def test_repeated_source_prefix_fails_before_fetch(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -387,6 +358,84 @@ esac
             with gzip.open(root / "output/result.segmentation_cpg_mask.bed.gz", "rt") as handle:
                 self.assertEqual(handle.read(), "#chromosome=chr21\n#min_sample_percent=90\n#donor_count=1\n"
                                  "#cohort_min_median_depth=5\n#chrom\tstart\tend\n")
+
+    def test_enabled_inline_merge_keeps_native_files_and_builds_both_tracks(self):
+        self.assertIn("merge_adjacent_segments", self.task.available_inputs)
+        header = "#methbat_version=0.17.0-7c5e249\n#chrom\tstart\tend\tscore\n"
+        files = {
+            "meth_regions.bed": (
+                "#chrom\tstart\tend\tsummary_label\nchr21\t10\t18\tMethylated\n"
+                "chr21\t10\t372\tAlleleSpecificMethylation\nchr21\t380\t384\tAlleleSpecificMethylation\n"
+            ),
+            "combined_methyl.bedgraph": header + (
+                "chr21\t10\t12\t0.80\nchr21\t14\t18\t0.815\n"
+                "chr21\t368\t372\t0.76\nchr21\t723\t724\t0.77\n"
+            ),
+            "asm.bedgraph": header + "chr21\t10\t12\t0.55\nchr21\t370\t372\t0.65\nchr21\t380\t384\t0.55\n",
+        }
+        positions = (10, 11, 12, 14, 17, 18, 367, 368, 369, 370, 371, 372, 380, 383, 723)
+        with tempfile.TemporaryDirectory(prefix="methbat inline ") as directory:
+            root = Path(directory)
+            stub = self.guard_fixture(root, mask_positions=positions)
+            self.install_merge_tools(root)
+            self.install_methbat(stub, "methbat-v0.17.0", "methbat 0.17.0-7c5e249", outputs=files)
+            prefix = "result's track"
+            result = self.run_guard_task(root, prefix=prefix, merge_adjacent_segments=True,
+                                         adjacent_merge_max_gap_bp=350, bgzip_and_index=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            output = root / "output"
+            for suffix, contents in files.items():
+                self.assertEqual((output / f"{prefix}.{suffix}").read_text(), contents)
+            with gzip.open(output / f"{prefix}.segmentation_cpg_mask.bed.gz", "rt") as handle:
+                self.assertEqual([int(row.split("\t")[1]) for row in handle if not row.startswith("#")],
+                                 list(positions))
+            for track, intervals, counts, kept, summary in (
+                ("combined_methyl", [(10, 372, .79), (723, 724, .77)], "chr21:10-372\t8\nchr21:723-724\t1\n",
+                 [10, 11, 14, 17, 368, 369, 370, 371, 723], "chr21\t4\t3\t2\t1\t11\t363\t352"),
+                ("asm", [(10, 384, .575)], "chr21:10-384\t6\n",
+                 [10, 11, 370, 371, 380, 383], "chr21\t3\t2\t1\t1\t8\t374\t366"),
+            ):
+                with self.subTest(track=track):
+                    base = f"{prefix}.{track}.native_then_5pp_350bp"
+                    bedgraph = output / f"{base}.bedgraph.gz"
+                    with gzip.open(bedgraph, "rt") as handle:
+                        rows = [row.split("\t") for row in handle if not row.startswith("#")]
+                    self.assertEqual([(int(start), int(end), float(score)) for _, start, end, score in rows],
+                                     intervals)
+                    self.assertEqual({row[0] for row in rows}, {"chr21"})
+                    indexed = subprocess.check_output(["tabix", str(bedgraph), "chr21:21-21"], text=True)
+                    self.assertEqual(indexed.split("\t", 3)[:3], ["chr21", "10", str(intervals[0][1])])
+                    self.assertEqual((output / f"{base}.summary.tsv").read_text().splitlines(), [
+                        "chrom\tnative_segments\tnative_class_segments\tmerged_segments\tjoined_groups"
+                        "\tnative_span_bp\tmerged_span_bp\tbridged_bp", summary,
+                    ])
+                    with gzip.open(output / f"{base}.cpg_counts.tsv.gz", "rt") as handle:
+                        self.assertEqual(handle.read(), "region_id\tn_shared_cpgs\n" + counts)
+                    with gzip.open(output / f"{prefix}.{track}.00000.segmentation_cpg_mask.bed.gz", "rt") as handle:
+                        self.assertEqual([int(row.split("\t")[1]) for row in handle if not row.startswith("#")],
+                                         kept)
+
+    def test_enabled_inline_merge_handles_empty_fitted_tracks_without_indexes(self):
+        self.assertIn("merge_adjacent_segments", self.task.available_inputs)
+        with tempfile.TemporaryDirectory(prefix="methbat inline empty ") as directory:
+            root = Path(directory)
+            stub = self.guard_fixture(root)
+            self.install_merge_tools(root)
+            self.install_methbat(stub, "methbat-v0.17.0", "methbat 0.17.0-7c5e249")
+            result = self.run_guard_task(root, min_cohort_median_depth=5, merge_adjacent_segments=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("no CpGs passed the cohort median depth cutoff", result.stdout)
+            self.assertNotIn("segmentation via", result.stdout)
+            output = root / "output"
+            for track in ("combined_methyl", "asm"):
+                with self.subTest(track=track):
+                    base = f"result.{track}.native_then_5pp_1000bp"
+                    for filename in (f"{base}.bedgraph.gz", f"result.{track}.00000.segmentation_cpg_mask.bed.gz"):
+                        with gzip.open(output / filename, "rt") as handle:
+                            self.assertFalse(any(row.strip() and not row.startswith("#") for row in handle))
+                    self.assertFalse((output / f"{base}.bedgraph.gz.tbi").exists())
+                    with gzip.open(output / f"{base}.cpg_counts.tsv.gz", "rt") as handle:
+                        self.assertEqual(handle.read(), "region_id\tn_shared_cpgs\n")
 
     def test_unfiltered_segmentation_uses_the_named_legacy_binary_without_local_indexes(self):
         with tempfile.TemporaryDirectory() as directory:
