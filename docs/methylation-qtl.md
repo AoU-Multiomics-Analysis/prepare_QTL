@@ -81,6 +81,8 @@ workflow runs joint segmentation before it collects the results. Both workflows
 produce an extra bedGraph and a per-chromosome summary for each supplied
 combined methylation and allele-specific methylation (ASM) bedGraph track.
 
+The following defaults apply to the manifest-based and genome-wide workflows.
+
 | Input | Default | Effect |
 | --- | --- | --- |
 | `merge_adjacent_segments` | `true` | Set to `false` to skip the adjacent segment merge. |
@@ -136,6 +138,22 @@ the original ASM fitted intervals for analyses on the ASM coordinates.
 Use `combined_methyl_bedgraph_gz` with the original segmentation masks to profile
 the original fitted regions. `meth_regions_bed_gz` contains the native labels
 and ASM call coordinates.
+
+### Merge segments for one chromosome
+
+Use [`MethBat_jointseg_bychromosome`](../workflows/methylation/MethBat_jointseg_bychromosome.wdl)
+to run joint segmentation on one chromosome. Set `merge_adjacent_segments` to
+`true` to add the two-pass merge for both tracks. The default is `false`.
+`adjacent_merge_max_gap_bp` defaults to `1000` for the second pass.
+Set `bgzip_and_index` to `true` to add Tabix indexes. The default is `false`.
+
+When enabled, the merge returns the adjacent bedGraphs, summaries, and CpG
+count tables listed above. Pair `combined_methyl_adjacent_bedgraph_gz` with
+`combined_methyl_adjacent_segmentation_cpg_mask`. Pair
+`asm_adjacent_bedgraph_gz` with `asm_adjacent_segmentation_cpg_mask` for analyses
+on the separately fitted ASM coordinates.
+Use the native `meth_regions_bed`, `combined_methyl_bedgraph`, `asm_bedgraph`,
+and `segmentation_cpg_mask` outputs in the genome-wide merge manifest.
 
 ### Reproduce the two-pass merge locally
 
@@ -217,6 +235,11 @@ manifest and profiling settings for every chromosome.
 | `chromosome` | The chromosome row's `chromosome`. |
 | `prefix` | An output prefix that includes the chromosome name. |
 
+For profiles on merged regions, use `combined_methyl_adjacent_bedgraph_gz` and
+`combined_methyl_adjacent_segmentation_cpg_mask` from the same chromosome run.
+Supply the combined bedGraph on the 0–1 fraction scale. The profiler uses the
+combined regions for both donor combined methylation and donor ASM.
+
 The workflow uses equal CpG weights for combined methylation. The defaults
 require at least four reads at 80% of a segment's masked CpGs per donor.
 It returns the combined and absolute ASM donor matrices, detailed donor batch
@@ -226,9 +249,10 @@ count, and the mean and variance used to fit the cohort trend.
 
 Run [`prepare_mQTL`](../workflows/methylation/prepare_mQTL.wdl) once for the
 cohort. For MethBat mode, use the following inputs and leave `MethylationBed`
-blank. Supply one valid profile for each expected chromosome, in the same order
-in all four arrays. Take all four files for a chromosome from the same profiler
-submission. A chromosome with no fitted intervals has no profile output.
+blank. Use one coordinate mode for all chromosomes in the cohort. Supply one
+valid profile for each expected chromosome, in the same order in all four
+arrays. Take all four files for a chromosome from the same profiler submission.
+A chromosome with no fitted intervals has no profile output.
 
 | mQTL input | Chromosome profiler output or value |
 | --- | --- |
