@@ -40,8 +40,17 @@ workflow MethBat_jointseg_genomewide {
         Boolean enable_nodata_segments = false
         # Add tabix indexes to the compressed genome-wide BED and bedGraph files.
         Boolean bgzip_and_index = false
+        Boolean merge_adjacent_segments = true
+        String adjacent_merge_mode = "two_pass"
+        Int adjacent_merge_max_gap_bp = 1000
         # Restrict the ASM bedGraph output to autosomes.
         Boolean autosomal_asm_only = false
+    }
+
+    parameter_meta {
+        merge_adjacent_segments: "Write extra bedGraphs after merging nearby fitted intervals."
+        adjacent_merge_mode: "Use two_pass for the native labeled groups followed by a five-point merge. Use one_pass for the earlier workflow rule."
+        adjacent_merge_max_gap_bp: "Maximum gap in base pairs for score-based joins on the same chromosome."
     }
 
     scatter (chromosome in chromosomes) {
@@ -78,6 +87,7 @@ workflow MethBat_jointseg_genomewide {
             meth_regions_beds = segment_chromosome.meth_regions_bed,
             combined_methyl_bedgraphs = segment_chromosome.combined_methyl_bedgraph,
             asm_bedgraphs = select_all(selected_asm_bedgraph),
+            segmentation_cpg_masks = segment_chromosome.segmentation_cpg_mask,
             chromosome_labels = object {
                 meth_regions: chromosomes,
                 combined_methyl: chromosomes,
@@ -85,6 +95,9 @@ workflow MethBat_jointseg_genomewide {
             },
             prefix = prefix,
             bgzip_and_index = bgzip_and_index,
+            merge_adjacent_segments = merge_adjacent_segments,
+            adjacent_merge_mode = adjacent_merge_mode,
+            adjacent_merge_max_gap_bp = adjacent_merge_max_gap_bp,
             unversioned_bedgraph_score_units = "fraction",
             runtime_attr_override = merge_runtime_attr_override
     }
@@ -97,8 +110,18 @@ workflow MethBat_jointseg_genomewide {
         File? meth_regions_bed_tbi = merge_chromosomes.meth_regions_bed_tbi
         File combined_methyl_bedgraph_gz = select_first([merge_chromosomes.combined_methyl_bedgraph_gz])
         File? combined_methyl_bedgraph_tbi = merge_chromosomes.combined_methyl_bedgraph_tbi
+        File? combined_methyl_adjacent_bedgraph_gz = merge_chromosomes.combined_methyl_adjacent_bedgraph_gz
+        File? combined_methyl_adjacent_bedgraph_tbi = merge_chromosomes.combined_methyl_adjacent_bedgraph_tbi
+        File? combined_methyl_adjacent_merge_summary_tsv = merge_chromosomes.combined_methyl_adjacent_merge_summary_tsv
+        File? combined_methyl_adjacent_cpg_counts_tsv_gz = merge_chromosomes.combined_methyl_adjacent_cpg_counts_tsv_gz
+        Array[File] combined_methyl_adjacent_segmentation_cpg_masks = merge_chromosomes.combined_methyl_adjacent_segmentation_cpg_masks
         File? asm_bedgraph_gz = merge_chromosomes.asm_bedgraph_gz
         File? asm_bedgraph_tbi = merge_chromosomes.asm_bedgraph_tbi
+        File? asm_adjacent_bedgraph_gz = merge_chromosomes.asm_adjacent_bedgraph_gz
+        File? asm_adjacent_bedgraph_tbi = merge_chromosomes.asm_adjacent_bedgraph_tbi
+        File? asm_adjacent_merge_summary_tsv = merge_chromosomes.asm_adjacent_merge_summary_tsv
+        File? asm_adjacent_cpg_counts_tsv_gz = merge_chromosomes.asm_adjacent_cpg_counts_tsv_gz
+        Array[File] asm_adjacent_segmentation_cpg_masks = merge_chromosomes.asm_adjacent_segmentation_cpg_masks
 
         Array[File] jointseg_logs = segment_chromosome.jointseg_log
         Array[File] segmentation_cpg_masks = segment_chromosome.segmentation_cpg_mask

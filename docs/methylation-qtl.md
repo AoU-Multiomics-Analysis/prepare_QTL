@@ -72,6 +72,94 @@ and never depends on parallel task boundaries. The threshold is evaluated separa
 
 This chromosome-specific reduction also avoids the `data.table` limit of 2,147,483,647 rows that can be reached when all sample/site calls across the genome are combined into one long table. Each chromosome task localizes one call file per shard plus one consolidated cohort sample-QC table; the original shard sample-QC files are localized only once to build that consolidated table.
 
+## Merge adjacent MethBat segments
+
+Use [`MethBat_jointseg_merge`](../workflows/methylation/MethBat_jointseg_merge.wdl)
+to collect chromosome results from a manifest. The
+[`MethBat_jointseg_genomewide`](../workflows/methylation/MethBat_jointseg_genomewide.wdl)
+workflow runs joint segmentation before it collects the results. Both workflows
+produce an extra bedGraph and a per-chromosome summary for each supplied
+combined methylation and allele-specific methylation (ASM) bedGraph track.
+
+| Input | Default | Effect |
+| --- | --- | --- |
+| `merge_adjacent_segments` | `true` | Set to `false` to skip the adjacent segment merge. |
+| `adjacent_merge_mode` | `two_pass` | Use MethBat's native labeled groups, then apply the score rule. Select `one_pass` to reproduce the earlier workflow rule. |
+| `adjacent_merge_max_gap_bp` | `1000` | Maximum gap for a score-based join on the same chromosome. |
+| `bgzip_and_index` | `false` | Set to `true` to produce Tabix indexes. |
+
+In `two_pass` mode, the first pass combines fitted segments inside each region
+in the native MethBat BED. It uses the methylated and unmethylated labels for
+the combined track and the ASM labels for the ASM track. Every other fitted
+segment enters the second pass as a separate group. The second pass compares
+neighboring first-pass groups on the same chromosome. It joins pairs with a
+score difference of at most five percentage points and a gap of at most the
+configured limit. The pair can cross a methylation class boundary.
+
+In `one_pass` mode, the task compares original fitted neighbors. The combined
+track can join two scores within the unmethylated class (at most 20%) or the
+methylated class (at least 80%). For two intermediate scores and for ASM, the
+maximum score difference is five percentage points. In both modes, a series
+of qualifying pairs can form one interval. The merged score uses the original
+fitted lengths as weights. Gap bases have zero weight.
+
+| Workflow output | Default file suffix |
+| --- | --- |
+| `combined_methyl_adjacent_bedgraph_gz` | `.combined_methyl.native_then_5pp_1000bp.bedgraph.gz` |
+| `combined_methyl_adjacent_bedgraph_tbi` | `.combined_methyl.native_then_5pp_1000bp.bedgraph.gz.tbi` |
+| `combined_methyl_adjacent_merge_summary_tsv` | `.combined_methyl.native_then_5pp_1000bp.summary.tsv` |
+| `combined_methyl_adjacent_cpg_counts_tsv_gz` | `.combined_methyl.native_then_5pp_1000bp.cpg_counts.tsv.gz` |
+| `asm_adjacent_bedgraph_gz` | `.asm.native_then_5pp_1000bp.bedgraph.gz` |
+| `asm_adjacent_bedgraph_tbi` | `.asm.native_then_5pp_1000bp.bedgraph.gz.tbi` |
+| `asm_adjacent_merge_summary_tsv` | `.asm.native_then_5pp_1000bp.summary.tsv` |
+| `asm_adjacent_cpg_counts_tsv_gz` | `.asm.native_then_5pp_1000bp.cpg_counts.tsv.gz` |
+
+The summary counts the original fitted segments, the segments after joining
+native labeled groups in `two_pass` mode, and the final merged intervals.
+
+The genome-wide workflow supplies the original segmentation masks to the merge.
+For the manifest-based workflow, add a `segmentation_cpg_mask` column with one
+original chromosome mask per fitted shard. The parser also accepts `cpg_mask`
+from the Terra table export. Supply the masks to get one retained CpG count per
+merged region, including zero counts. With no source masks, the workflow returns
+the fitted tracks and empty mask arrays.
+
+Use `combined_methyl_adjacent_segmentation_cpg_masks` with
+`combined_methyl_adjacent_bedgraph_gz` for donor profiles of the merged combined
+regions. Supply a combined bedGraph with scores on the 0–1 fraction scale.
+The merge preserves the input score scale. The profiler reads the masks per
+chromosome and counts retained CpGs for the new region IDs. The mask contains
+eligible CpG sites inside the original fitted intervals for that track. Gap bases that the merge bridges cannot add
+CpGs to the denominator. The `asm_adjacent_segmentation_cpg_masks` array uses
+the original ASM fitted intervals for analyses on the ASM coordinates.
+
+Use `combined_methyl_bedgraph_gz` with the original segmentation masks to profile
+the original fitted regions. `meth_regions_bed_gz` contains the native labels
+and ASM call coordinates.
+
+### Reproduce the two-pass merge locally
+
+Use Python with MiniWDL and HTSlib's `bgzip`. Supply the original genome-wide
+bedGraphs, native region BED, and one original segmentation CpG mask per
+chromosome. The mask filenames must end in `.segmentation_cpg_mask.bed` or
+`.segmentation_cpg_mask.bed.gz`. The command runs the same task as Terra.
+Use `--index` with `tabix` on `PATH` to make indexes. Choose a new output
+directory.
+
+```bash
+python3 tools/methbat/run_two_pass_merge.py \
+  --combined-bedgraph combined_methyl.bedgraph.gz \
+  --asm-bedgraph asm.bedgraph.gz \
+  --native-regions-bed meth_regions.bed.gz \
+  --mask-dir source_masks \
+  --output-dir two_pass_profile_inputs \
+  --index
+```
+
+The output directory has separate `combined_methyl/` and `asm/` folders, with
+the merged bedGraphs, masks, summaries and region counts. The run manifest
+records settings and SHA-256 digests of the WDL, input files and outputs.
+
 ## Donor profiles for MethBat segments
 
 Use [`MethBat_profile_segments`](../workflows/methylation/MethBat_profile_segments.wdl) to quantify fitted segments from a completed joint segmentation. Supply the combined methylation bedGraph, the segmentation CpG masks, and the original sample manifest. Each row must have a unique donor identifier and BED prefix. Both workflows reject repeated prefixes before staging. Both also check for chromosome aliases when an indexed chromosome query returns no rows. A mismatch such as `chr21` and `21` stops the task. The profile uses the same segment coordinates for combined methylation and ASM.
@@ -124,7 +212,7 @@ manifest and profiling settings for every chromosome.
 | Profiler input | Terra value |
 | --- | --- |
 | `manifest_file` | The original joint segmentation donor manifest. |
-| `combined_methyl_bedgraph` | The chromosome row's `combined_methyl_bedgraph`. |
+| `combined_methyl_bedgraph` | The chromosome row's `combined_methyl_bedgraph` with scores on the 0–1 fraction scale. |
 | `segmentation_cpg_mask` | The chromosome row's `cpg_mask`. |
 | `chromosome` | The chromosome row's `chromosome`. |
 | `prefix` | An output prefix that includes the chromosome name. |
