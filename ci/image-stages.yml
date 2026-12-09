@@ -665,6 +665,7 @@ workflow_groups:
   - workflows/methylation/MethBat_jointseg_merge_files.wdl
   - workflows/methylation/MethBat_jointseg_genomewide.wdl
   - workflows/methylation/MethBat_profile_segments.wdl
+  - workflows/methylation/MethBat_deconvolve_blood.wdl
   - workflows/methylation/PbCpgDownsample.wdl
   - workflows/methylation/PbCpgDownsampleCohort.wdl
   - workflows/methylation/PbCpgCoverageAnalysis.wdl
