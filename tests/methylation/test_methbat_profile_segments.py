@@ -623,6 +623,35 @@ for pos, methylated, unmethylated in rows:
                     for path in sorted(prepared.glob("regions-*.tsv"))]
         self.assertEqual(observed, ["chr1", "chr21"])
 
+    def test_merged_profile_requires_fractional_scores_to_count_cpgs(self):
+        manifest = self.root / "cohort.tsv"
+        manifest.write_text("donor\tgs://pileups/covered\n")
+        bedgraph = self.root / "merged.bedgraph.gz"
+        merged_rows = ("#postprocess=adjacent_merge;max_gap_bp=1000;rule=class_aware\n"
+                       "#chrom\tstart\tend\tscore\nchr21\t10\t40\t0.405\n")
+        with gzip.open(bedgraph, "wt") as out:
+            out.write("#score_units=fraction\n" + merged_rows)
+        mask = self.root / "merged chr21 mask's sites.bed.gz"
+        with gzip.open(mask, "wt") as out:
+            out.write("#chromosome=chr21\n#min_sample_percent=90\n#donor_count=1\n"
+                      "#postprocess=adjacent_profile_mask;site_filter=canonical_sites_in_native_fitted_intervals\n"
+                      "#chrom\tstart\tend\nchr21\t10\t11\nchr21\t19\t20\nchr21\t30\t31\nchr21\t39\t40\n")
+        prepared = self.root / "prepared merged"
+        inputs = {
+            "manifest_file": self.cloud(manifest), "combined_methyl_bedgraph": self.cloud(bedgraph),
+            "segmentation_cpg_masks": [self.cloud(mask)], "chromosomes": ["chr21"],
+            "samples_per_batch": 1, "docker_image": "unused", "use_weighted_profile": True,
+        }
+        self.run_task("PrepareProfileInputs", prepared, inputs)
+        self.assertEqual((prepared / "shared-counts-00000.tsv").read_text(),
+                         "region_id\tn_shared_cpgs\nchr21:10-40\t4\n")
+
+        with gzip.open(bedgraph, "wt") as out:
+            out.write("#score_units=percent\n" + merged_rows)
+        rejected = self.root / "rejected merged"
+        self.run_task("PrepareProfileInputs", rejected, inputs, want_error="expected fractional bedGraph scores")
+        self.assertEqual(list(rejected.glob("shared-counts-*.tsv")), [])
+
     def test_localized_cpg_masks_follow_chromosome_order_and_allow_empty_chromosomes(self):
         bedgraph = self.root / "segments.bedgraph"
         bedgraph.write_text("#score_units=fraction\nchr21\t10\t20\t0.42\nchr1\t20\t30\t0.51\n")

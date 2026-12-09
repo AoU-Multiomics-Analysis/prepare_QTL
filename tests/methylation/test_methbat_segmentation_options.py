@@ -142,7 +142,12 @@ class SegmentationOptionsTest(unittest.TestCase):
             "meth_regions_profile_tsv", "meth_regions_bed_gz", "meth_regions_bed_tbi",
             "combined_methyl_bedgraph_gz", "combined_methyl_bedgraph_tbi",
             "asm_bedgraph_gz", "asm_bedgraph_tbi", "jointseg_logs",
-            "segmentation_cpg_masks",
+            "combined_methyl_adjacent_bedgraph_gz", "combined_methyl_adjacent_bedgraph_tbi",
+            "combined_methyl_adjacent_merge_summary_tsv",
+            "combined_methyl_adjacent_cpg_counts_tsv_gz", "asm_adjacent_cpg_counts_tsv_gz",
+            "asm_adjacent_bedgraph_gz", "asm_adjacent_bedgraph_tbi", "asm_adjacent_merge_summary_tsv",
+            "segmentation_cpg_masks", "combined_methyl_adjacent_segmentation_cpg_masks",
+            "asm_adjacent_segmentation_cpg_masks",
         }
         for node, outputs in ((self.task, chromosome_outputs),
                               (self.chromosome.workflow, chromosome_outputs),

@@ -37,7 +37,7 @@ workflow MethBat_profile_segments {
 
     parameter_meta {
         manifest_file: "The same sample manifest used for joint segmentation, with sample IDs and pb-CpG-tools BED prefixes."
-        combined_methyl_bedgraph: "Fitted combined methylation bedGraph from a completed joint segmentation. A merged, gzip-compressed bedGraph is accepted."
+        combined_methyl_bedgraph: "Fitted combined methylation bedGraph from a completed joint segmentation. A merged, gzip-compressed bedGraph is accepted. Scores must be fractions from 0 to 1."
         unversioned_bedgraph_score_units: "Set to fraction for an older bedGraph with scores on the 0 to 1 scale and no score-unit or MethBat version metadata."
         chromosomes: "An empty array profiles all chromosomes present in the bedGraph."
         samples_per_batch: "Number of donors in each profiling task for one chromosome."

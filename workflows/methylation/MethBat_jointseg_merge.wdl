@@ -11,11 +11,17 @@ workflow MethBat_jointseg_merge {
         File manifest_file
         String prefix
         Boolean bgzip_and_index = false
+        Boolean merge_adjacent_segments = true
+        String adjacent_merge_mode = "two_pass"
+        Int adjacent_merge_max_gap_bp = 1000
         String? unversioned_bedgraph_score_units
         MergeRuntimeAttr? runtime_attr_override
     }
 
     parameter_meta {
+        merge_adjacent_segments: "Write extra bedGraphs after merging nearby fitted intervals."
+        adjacent_merge_mode: "Use two_pass for the native labeled groups followed by a five-point merge. Use one_pass for the earlier workflow rule."
+        adjacent_merge_max_gap_bp: "Maximum gap in base pairs for score-based joins on the same chromosome."
         unversioned_bedgraph_score_units: "Score scale of nonempty bedGraphs without metadata. Use fraction for 0 to 1 or percent for 0 to 100."
     }
 
@@ -28,6 +34,7 @@ workflow MethBat_jointseg_merge {
     Array[File] meth_regions_beds = ReadAggregationManifest.meth_regions_beds
     Array[File] combined_methyl_bedgraphs = ReadAggregationManifest.combined_methyl_bedgraphs
     Array[File] asm_bedgraphs = ReadAggregationManifest.asm_bedgraphs
+    Array[File] segmentation_cpg_masks = ReadAggregationManifest.segmentation_cpg_masks
     Array[File] profile_beds = ReadAggregationManifest.profile_beds
     Array[File] asm_profile_beds = ReadAggregationManifest.asm_profile_beds
     Array[File] region_summaries = ReadAggregationManifest.region_summaries
@@ -38,6 +45,7 @@ workflow MethBat_jointseg_merge {
             meth_regions_beds = meth_regions_beds,
             combined_methyl_bedgraphs = combined_methyl_bedgraphs,
             asm_bedgraphs = asm_bedgraphs,
+            segmentation_cpg_masks = segmentation_cpg_masks,
             profile_beds = profile_beds,
             asm_profile_beds = asm_profile_beds,
             region_summaries = region_summaries,
@@ -45,6 +53,9 @@ workflow MethBat_jointseg_merge {
             chromosome_labels = ReadAggregationManifest.chromosome_labels,
             prefix = prefix,
             bgzip_and_index = bgzip_and_index,
+            merge_adjacent_segments = merge_adjacent_segments,
+            adjacent_merge_mode = adjacent_merge_mode,
+            adjacent_merge_max_gap_bp = adjacent_merge_max_gap_bp,
             unversioned_bedgraph_score_units = unversioned_bedgraph_score_units,
             runtime_attr_override = runtime_attr_override
     }
@@ -55,8 +66,18 @@ workflow MethBat_jointseg_merge {
         File? meth_regions_bed_tbi = merge_chromosomes.meth_regions_bed_tbi
         File? combined_methyl_bedgraph_gz = merge_chromosomes.combined_methyl_bedgraph_gz
         File? combined_methyl_bedgraph_tbi = merge_chromosomes.combined_methyl_bedgraph_tbi
+        File? combined_methyl_adjacent_bedgraph_gz = merge_chromosomes.combined_methyl_adjacent_bedgraph_gz
+        File? combined_methyl_adjacent_bedgraph_tbi = merge_chromosomes.combined_methyl_adjacent_bedgraph_tbi
+        File? combined_methyl_adjacent_merge_summary_tsv = merge_chromosomes.combined_methyl_adjacent_merge_summary_tsv
+        File? combined_methyl_adjacent_cpg_counts_tsv_gz = merge_chromosomes.combined_methyl_adjacent_cpg_counts_tsv_gz
+        Array[File] combined_methyl_adjacent_segmentation_cpg_masks = merge_chromosomes.combined_methyl_adjacent_segmentation_cpg_masks
         File? asm_bedgraph_gz = merge_chromosomes.asm_bedgraph_gz
         File? asm_bedgraph_tbi = merge_chromosomes.asm_bedgraph_tbi
+        File? asm_adjacent_bedgraph_gz = merge_chromosomes.asm_adjacent_bedgraph_gz
+        File? asm_adjacent_bedgraph_tbi = merge_chromosomes.asm_adjacent_bedgraph_tbi
+        File? asm_adjacent_merge_summary_tsv = merge_chromosomes.asm_adjacent_merge_summary_tsv
+        File? asm_adjacent_cpg_counts_tsv_gz = merge_chromosomes.asm_adjacent_cpg_counts_tsv_gz
+        Array[File] asm_adjacent_segmentation_cpg_masks = merge_chromosomes.asm_adjacent_segmentation_cpg_masks
         File? profile_bed_gz = merge_chromosomes.profile_bed_gz
         File? profile_bed_tbi = merge_chromosomes.profile_bed_tbi
         File? asm_profile_bed_gz = merge_chromosomes.asm_profile_bed_gz
@@ -82,7 +103,7 @@ from urllib.parse import urlsplit
 
 FILE_COLUMNS = (
     "meth_regions_bed", "combined_methyl_bedgraph", "asm_bedgraph", "profile_bed",
-    "asm_profile_bed", "region_summary", "profile_table",
+    "asm_profile_bed", "region_summary", "profile_table", "segmentation_cpg_mask",
 )
 
 
@@ -124,6 +145,12 @@ with open(manifest, encoding="utf-8-sig", newline="") as source:
         if not values.get("meth_regions_bed", "").strip():
             fail(f"manifest line {line_number} ({chromosome}): missing meth_regions_bed")
 
+        mask = values.get("segmentation_cpg_mask", "").strip()
+        terra_mask = values.get("cpg_mask", "").strip()
+        if mask and terra_mask and mask != terra_mask:
+            fail(f"manifest line {line_number} ({chromosome}): conflicting CpG mask columns")
+        values["segmentation_cpg_mask"] = mask or terra_mask
+
         for column in FILE_COLUMNS:
             path = values.get(column, "").strip()
             if not path:
@@ -153,6 +180,7 @@ PYTHON
         Array[String] meth_regions_beds = read_lines("meth_regions_bed.list")
         Array[String] combined_methyl_bedgraphs = read_lines("combined_methyl_bedgraph.list")
         Array[String] asm_bedgraphs = read_lines("asm_bedgraph.list")
+        Array[String] segmentation_cpg_masks = read_lines("segmentation_cpg_mask.list")
         Array[String] profile_beds = read_lines("profile_bed.list")
         Array[String] asm_profile_beds = read_lines("asm_profile_bed.list")
         Array[String] region_summaries = read_lines("region_summary.list")

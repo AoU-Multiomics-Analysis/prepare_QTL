@@ -33,7 +33,7 @@ workflow MethBat_profile_chromosome {
 
     parameter_meta {
         manifest_file: "Sample manifest used for joint segmentation. Use identical file contents for all chromosomes in the cohort."
-        combined_methyl_bedgraph: "Fitted combined methylation bedGraph from joint segmentation. Supply the chromosome file or a merged file. Gzip files are accepted."
+        combined_methyl_bedgraph: "Fitted combined methylation bedGraph from joint segmentation. Supply the chromosome file or a merged file. Gzip files are accepted. Scores must be fractions from 0 to 1."
         segmentation_cpg_mask: "Final segmentation CpG mask for the selected chromosome."
         chromosome: "Chromosome name as it appears in the bedGraph and CpG mask."
         prefix: "Output prefix for this chromosome. Include the chromosome name to distinguish outputs in Terra."
