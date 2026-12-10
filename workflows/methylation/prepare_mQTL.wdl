@@ -8,9 +8,7 @@ import "MethBat_aggregate_profiles.wdl" as MethBatAggregation
 task PrepareMethylationData {
     input {
         File MethylationBed
-        File? SampleList
         String OutputPrefix
-        Float MissingnessThreshold = 5.0
 
         Int memory
         Int disk_space
@@ -30,15 +28,8 @@ task PrepareMethylationData {
             exit 1
         fi
 
-        if [[ "~{defined(SampleList)}" == true ]]; then
-            IFS= read -r sample_list < '~{write_lines(select_all([SampleList]))}'
-            if [[ "$sample_list" == gs://* || ! -f "$sample_list" || ! -r "$sample_list" ]]; then
-                printf 'ERROR localization: cannot read sample list %s\n' "$sample_list" >&2
-                exit 1
-            fi
-        else
-            sample_list=all_samples.tsv
-            Rscript --vanilla -e '
+        sample_list=all_samples.tsv
+        Rscript --vanilla -e '
 args <- commandArgs(trailingOnly = TRUE)
 bed <- gzfile(args[[1L]], open = "rt", encoding = "UTF-8")
 header <- readLines(bed, n = 1L, warn = FALSE)
@@ -56,16 +47,15 @@ if (length(columns) < 6L) {
     stop("The methylation BED must have four interval columns and at least two donor columns")
 }
 writeLines(c("sample_id", columns[-seq_len(4L)]), args[[2L]])
-            ' "$methylation_bed" "$sample_list"
-            echo "Using all donor columns from the methylation BED"
-        fi
+        ' "$methylation_bed" "$sample_list"
+        echo "Using the donor columns selected during MethBat filtering"
 
-        echo "Using a strict feature missingness threshold of < ~{MissingnessThreshold}%"
+        # The bundled R driver still needs a limit. This admits every region with a call.
         Rscript /tmp/PrepareMethylation.R \
             --MethylationBed "$methylation_bed" \
             --SampleList "$sample_list" \
             --OutputPrefix "$output_prefix" \
-            --MissingnessThreshold "~{MissingnessThreshold}"
+            --MissingnessThreshold 100
         printf 'stage=%s completion_time=%s dimensions=complete outputs=raw,INT,scaled methylation BEDs\n' \
             "$stage" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     >>>
@@ -88,25 +78,17 @@ writeLines(c("sample_id", columns[-seq_len(4L)]), args[[2L]])
 
 workflow mQTLPrepareData {
     input {
+        Boolean PrepareRegeniePhenotypes = true
         Int RegeniePhenotypesPerFile = 100
         String calculate_phenotypepcs__computep_cs_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b2791470359499910eb62cbdb69489e62892bf9c2b7b1b4cd58aa7d1d34bf578"
         String mergecovariates__merge_covariatesr_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b2791470359499910eb62cbdb69489e62892bf9c2b7b1b4cd58aa7d1d34bf578"
         String prepare_mqtl__prepare_methylation_data_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b2791470359499910eb62cbdb69489e62892bf9c2b7b1b4cd58aa7d1d34bf578"
-        File? MethylationBed
-
-        File? MethBatProfileManifest
-        # Existing configurations can supply the aligned output arrays directly.
-        Array[File] MethBatProfileBeds = []
-        Array[File] MethBatRegionSummaries = []
-        Array[File] MethBatVariabilityMoments = []
-        Array[File] MethBatProfileMetadata = []
-        Array[String] MethBatChromosomes = []
-        Int MethBatMinDonorCallPercent = 95
+        File MethBatProfileManifest
+        Int MethBatMinDonorCallPercent
         String MethBatImage = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b5fc28fb07b1c007505a30194f160f2bedfee4f63966b554de1e296a1844e51f"
         File? SampleList
         String OutputPrefix
         File? AdditionalCovariates
-        Float MissingnessThreshold = 5.0
 
         Int memory
         Int disk_space
@@ -115,59 +97,43 @@ workflow mQTLPrepareData {
     }
 
     parameter_meta {
-        MethylationBed: "Existing merged phenotype BED. Omit when supplying MethBat chromosome outputs."
-        MethBatProfileManifest: "TSV with chromosome, profile_bed, region_summary, variability_moments, and profile_metadata columns. Leave the explicit MethBat arrays empty when using a manifest."
-        SampleList: "Optional TSV of analysis donor IDs. If omitted, use all donor columns in the phenotype BED."
-        MethBatProfileBeds: "One combined methylation donor matrix from each expected chromosome."
-        MethBatRegionSummaries: "One summary per chromosome in MethBatChromosomes order."
-        MethBatVariabilityMoments: "One signed log2 M-value moments TSV per chromosome in MethBatChromosomes order. Older profile BEDs and folded-logit moments are accepted together for recomputation."
-        MethBatProfileMetadata: "One profiling provenance TSV per chromosome in MethBatChromosomes order."
-        MethBatChromosomes: "Expected chromosome labels, in the order of all four MethBat file arrays."
-        MethBatMinDonorCallPercent: "Minimum percent of profiling donors with a combined phenotype after fitting the cohort trend."
+        MethBatProfileManifest: "TSV with one row per chromosome and columns chromosome, profile_bed, region_summary, variability_moments, and profile_metadata."
+        SampleList: "Optional TSV of analysis donor IDs. If omitted, use all profiling donors."
+        MethBatMinDonorCallPercent: "Minimum percentage of the selected analysis donors with a combined methylation estimate. The cutoff is inclusive and accepts integers from 0 to 100."
+        PrepareRegeniePhenotypes: "Enable the raw, scaled, and inverse-normal REGENIE exports."
+        RegeniePhenotypesPerFile: "Maximum number of phenotypes per REGENIE file when export is enabled."
         MethBatImage: "Published runtime with Python 3, R, scrapper 1.8.0, dplyr, and limma."
     }
 
-    Boolean has_methbat_arrays =
-        length(MethBatProfileBeds) + length(MethBatRegionSummaries) + length(MethBatVariabilityMoments) +
-        length(MethBatProfileMetadata) + length(MethBatChromosomes) > 0
-    Boolean use_methbat_profiles = defined(MethBatProfileManifest) || has_methbat_arrays || !defined(MethylationBed)
-
-    if (defined(MethBatProfileManifest)) {
-        call MethBatAggregation.ReadMethBatProfileManifest {
-            input:
-                manifest_file = select_first([MethBatProfileManifest]),
-                conflicting_inputs = has_methbat_arrays || defined(MethylationBed),
-                docker_image = MethBatImage
-        }
-
-        # Declare manifest paths as Files before Cromwell localizes the downstream tasks.
-        Array[File] manifest_profile_beds = ReadMethBatProfileManifest.profile_beds
-        Array[File] manifest_region_summaries = ReadMethBatProfileManifest.region_summaries
-        Array[File] manifest_variability_moments = ReadMethBatProfileManifest.variability_moments
-        Array[File] manifest_profile_metadata = ReadMethBatProfileManifest.profile_metadata
+    call MethBatAggregation.ReadMethBatProfileManifest {
+        input:
+            manifest_file = MethBatProfileManifest,
+            docker_image = MethBatImage
     }
 
-    if (use_methbat_profiles) {
-        call MethBatAggregation.MethBatAggregateProfiles as AggregateMethBat {
-            input:
-                profile_beds = select_first([manifest_profile_beds, MethBatProfileBeds]),
-                region_summaries = select_first([manifest_region_summaries, MethBatRegionSummaries]),
-                variability_moments = select_first([manifest_variability_moments, MethBatVariabilityMoments]),
-                profile_metadata = select_first([manifest_profile_metadata, MethBatProfileMetadata]),
-                chromosomes = select_first([ReadMethBatProfileManifest.chromosomes, MethBatChromosomes]),
-                prefix = OutputPrefix,
-                min_donor_call_percent = MethBatMinDonorCallPercent,
-                docker_image = MethBatImage,
-                legacy_bed_supplied = defined(MethylationBed)
-        }
+    # Declare the manifest paths as Files for downstream localization.
+    Array[File] profile_beds = ReadMethBatProfileManifest.profile_beds
+    Array[File] region_summaries = ReadMethBatProfileManifest.region_summaries
+    Array[File] variability_moments = ReadMethBatProfileManifest.variability_moments
+    Array[File] profile_metadata = ReadMethBatProfileManifest.profile_metadata
+
+    call MethBatAggregation.MethBatAggregateProfiles as AggregateMethBat {
+        input:
+            profile_beds = profile_beds,
+            region_summaries = region_summaries,
+            variability_moments = variability_moments,
+            profile_metadata = profile_metadata,
+            chromosomes = ReadMethBatProfileManifest.chromosomes,
+            sample_list = SampleList,
+            prefix = OutputPrefix,
+            min_donor_call_percent = MethBatMinDonorCallPercent,
+            docker_image = MethBatImage
     }
 
     call PrepareMethylationData {
         input:
-            MethylationBed = select_first([AggregateMethBat.combined_bed, MethylationBed]),
-            SampleList = SampleList,
+            MethylationBed = AggregateMethBat.combined_bed,
             OutputPrefix = OutputPrefix,
-            MissingnessThreshold = MissingnessThreshold,
             memory = memory,
             disk_space = disk_space,
             num_threads = num_threads,
@@ -220,34 +186,36 @@ workflow mQTLPrepareData {
   }
     }
 
-    call Regenie.ExportRegenie as ExportIntRegenie {
-        input:
-            Bed = PrepareMethylationData.IntMethylationBed,
-            Covariates = select_first([MergeIntAdditionalCovariates.QtlCovariates, IntPhenotypePCs.OutPhenotypePCs]),
-            CovariateFormat = if defined(AdditionalCovariates) then "tensor" else "sample",
-            OutputPrefix = OutputPrefix + ".methylation.INT",
-            PhenotypesPerFile = RegeniePhenotypesPerFile,
-            DiskGB = disk_space
-    }
+    if (PrepareRegeniePhenotypes) {
+        call Regenie.ExportRegenie as ExportIntRegenie {
+            input:
+                Bed = PrepareMethylationData.IntMethylationBed,
+                Covariates = select_first([MergeIntAdditionalCovariates.QtlCovariates, IntPhenotypePCs.OutPhenotypePCs]),
+                CovariateFormat = if defined(AdditionalCovariates) then "tensor" else "sample",
+                OutputPrefix = OutputPrefix + ".methylation.INT",
+                PhenotypesPerFile = RegeniePhenotypesPerFile,
+                DiskGB = disk_space
+        }
 
-    call Regenie.ExportRegenie as ExportScaledRegenie {
-        input:
-            Bed = PrepareMethylationData.ScaledMethylationBed,
-            Covariates = select_first([MergeScaledAdditionalCovariates.QtlCovariates, ScaledPhenotypePCs.OutPhenotypePCs]),
-            CovariateFormat = if defined(AdditionalCovariates) then "tensor" else "sample",
-            OutputPrefix = OutputPrefix + ".methylation.scaled",
-            PhenotypesPerFile = RegeniePhenotypesPerFile,
-            DiskGB = disk_space
-    }
+        call Regenie.ExportRegenie as ExportScaledRegenie {
+            input:
+                Bed = PrepareMethylationData.ScaledMethylationBed,
+                Covariates = select_first([MergeScaledAdditionalCovariates.QtlCovariates, ScaledPhenotypePCs.OutPhenotypePCs]),
+                CovariateFormat = if defined(AdditionalCovariates) then "tensor" else "sample",
+                OutputPrefix = OutputPrefix + ".methylation.scaled",
+                PhenotypesPerFile = RegeniePhenotypesPerFile,
+                DiskGB = disk_space
+        }
 
-    call Regenie.ExportRegenie as ExportRawRegenie {
-        input:
-            Bed = PrepareMethylationData.RawMethylationBed,
-            Covariates = AdditionalCovariates,
-            CovariateFormat = "sample",
-            OutputPrefix = OutputPrefix + ".methylation.raw",
-            PhenotypesPerFile = RegeniePhenotypesPerFile,
-            DiskGB = disk_space
+        call Regenie.ExportRegenie as ExportRawRegenie {
+            input:
+                Bed = PrepareMethylationData.RawMethylationBed,
+                Covariates = AdditionalCovariates,
+                CovariateFormat = "sample",
+                OutputPrefix = OutputPrefix + ".methylation.raw",
+                PhenotypesPerFile = RegeniePhenotypesPerFile,
+                DiskGB = disk_space
+        }
     }
 
     output {
@@ -257,24 +225,24 @@ workflow mQTLPrepareData {
         String? MethBatVariabilityFitStatus = AggregateMethBat.variability_fit_status
         File? MethBatVariableRegionsBed = AggregateMethBat.variable_regions_bed
 
-        Array[File] IntRegeniePhenotypes = ExportIntRegenie.Phenotypes
+        Array[File] IntRegeniePhenotypes = select_first([ExportIntRegenie.Phenotypes, []])
         File? IntRegenieCovariates = ExportIntRegenie.CovariatesOut
-        File IntRegenieTraitMap = ExportIntRegenie.TraitMap
-        File IntRegenieBatches = ExportIntRegenie.Batches
-        File IntRegenieExcludedSamples = ExportIntRegenie.ExcludedSamples
-        File IntRegenieLog = ExportIntRegenie.Log
-        Array[File] ScaledRegeniePhenotypes = ExportScaledRegenie.Phenotypes
+        File? IntRegenieTraitMap = ExportIntRegenie.TraitMap
+        File? IntRegenieBatches = ExportIntRegenie.Batches
+        File? IntRegenieExcludedSamples = ExportIntRegenie.ExcludedSamples
+        File? IntRegenieLog = ExportIntRegenie.Log
+        Array[File] ScaledRegeniePhenotypes = select_first([ExportScaledRegenie.Phenotypes, []])
         File? ScaledRegenieCovariates = ExportScaledRegenie.CovariatesOut
-        File ScaledRegenieTraitMap = ExportScaledRegenie.TraitMap
-        File ScaledRegenieBatches = ExportScaledRegenie.Batches
-        File ScaledRegenieExcludedSamples = ExportScaledRegenie.ExcludedSamples
-        File ScaledRegenieLog = ExportScaledRegenie.Log
-        Array[File] RawRegeniePhenotypes = ExportRawRegenie.Phenotypes
+        File? ScaledRegenieTraitMap = ExportScaledRegenie.TraitMap
+        File? ScaledRegenieBatches = ExportScaledRegenie.Batches
+        File? ScaledRegenieExcludedSamples = ExportScaledRegenie.ExcludedSamples
+        File? ScaledRegenieLog = ExportScaledRegenie.Log
+        Array[File] RawRegeniePhenotypes = select_first([ExportRawRegenie.Phenotypes, []])
         File? RawRegenieCovariates = ExportRawRegenie.CovariatesOut
-        File RawRegenieTraitMap = ExportRawRegenie.TraitMap
-        File RawRegenieBatches = ExportRawRegenie.Batches
-        File RawRegenieExcludedSamples = ExportRawRegenie.ExcludedSamples
-        File RawRegenieLog = ExportRawRegenie.Log
+        File? RawRegenieTraitMap = ExportRawRegenie.TraitMap
+        File? RawRegenieBatches = ExportRawRegenie.Batches
+        File? RawRegenieExcludedSamples = ExportRawRegenie.ExcludedSamples
+        File? RawRegenieLog = ExportRawRegenie.Log
 
         File IntBedFile = PrepareMethylationData.IntMethylationBed
         File ScaledBedFile = PrepareMethylationData.ScaledMethylationBed

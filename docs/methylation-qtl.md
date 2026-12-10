@@ -245,8 +245,9 @@ The workflow also returns `variability_moments` with one row per fitted
 region. The row records the number of donors with an estimate, the retained
 CpG count, and the mean and variance for the cohort trend.
 
-Run [`prepare_mQTL`](../workflows/methylation/prepare_mQTL.wdl) once for the cohort. Set `MethBatProfileManifest` to a
-TSV with one row per chromosome and these columns:
+Run [`prepare_mQTL`](../workflows/methylation/prepare_mQTL.wdl) once for the
+cohort. Supply `MethBatProfileManifest` as a TSV with one row per chromosome
+and these columns:
 
 ```text
 chromosome	profile_bed	region_summary	variability_moments	profile_metadata
@@ -254,57 +255,62 @@ chromosome	profile_bed	region_summary	variability_moments	profile_metadata
 
 Use a `gs://` path for each file. Take each chromosome's four files from the
 same profiler submission and use the same coordinate mode across chromosomes.
-A chromosome with no fitted intervals has no profile output. Leave
-`MethylationBed` and the explicit MethBat arrays empty when using the manifest.
-Existing array-based configurations can supply the original arrays in
-`MethBatChromosomes` order.
+A chromosome with no fitted intervals has no profile output.
 
 | Other mQTL input | What to supply |
 | --- | --- |
-| `SampleList` | Optional TSV of analysis donor IDs. Leave blank to use all donor columns in the input BED. |
-| `OutputPrefix` | Prefix for the cohort outputs. |
-| `memory`, `disk_space`, `num_threads` | Task RAM in GB, disk in GB, and CPU threads. |
-| `MethBatMinDonorCallPercent` | Minimum call rate across all profiling donors. The default is 95%. |
+| `MethBatMinDonorCallPercent` | Required integer from 0 to 100. A candidate region must have a value for at least this percentage of analysis donors. |
+| `SampleList` | Optional TSV of analysis donor IDs. Leave blank to use all profiling donors. |
+| `OutputPrefix` | Required prefix for the cohort outputs. |
+| `memory`, `disk_space`, `num_threads` | Required task RAM in GB, disk in GB, and CPU threads. |
 | `AdditionalCovariates` | Optional existing genotype, technical, or other covariate table. |
+| `PrepareRegeniePhenotypes` | Optional Boolean. The default is `true`. Set to `false` to skip REGENIE export. |
+| `RegeniePhenotypesPerFile` | Optional. The default is 100. Applies when REGENIE export is enabled. |
+
+To update an existing configuration, move the chromosome labels and file paths
+into the manifest. Remove any `MethylationBed`, separate MethBat arrays, and
+`MissingnessThreshold` settings. Enter the donor call-rate percentage
+explicitly.
 
 The workflow checks chromosome identity and cohort provenance, merges the
-region summaries, and fits one scrapper trend across the selected chromosomes.
-The trend uses signed M-values, `log2(beta / (1 - beta))`, with each beta
-clipped to 0.5–99.5%. A region must have more than five retained CpGs per
-kb and at least two donor estimates to enter the fit. The smoother fits
-M-value variance across the full range of mean M-values. A region passes
-the variability screen when its observed variance exceeds its fitted
-variance times `1 + 3 × residual spread / sqrt(observed donors)`.
+region summaries, and fits one scrapper trend across the selected chromosomes
+using the stored moments from the full profiling cohort. The trend uses signed
+M-values, `log2(beta / (1 - beta))`, with each beta clipped to 0.5–99.5%. A region
+must have more than five retained CpGs per kb and at least two donor estimates
+to enter the fit. The smoother fits M-value variance across the full range of
+mean M-values. A region becomes a candidate when its observed variance exceeds
+its fitted variance times `1 + 3 × residual spread / sqrt(observed donors)`.
 
 For profiles from the earlier folded-logit workflow, `prepare_mQTL`
 recomputes signed moments from the saved beta BED and uses the existing
 moments file for the region CpG counts. Supply the same four files per
-chromosome. The retained phenotype BED uses beta values.
+chromosome.
 [scrapper reference manual](https://bioc-release.r-universe.dev/scrapper/doc/manual.html#fitVarianceTrend)
 
-The workflow applies the variability and donor call-rate filters and passes
-the combined matrix of retained regions to the existing mQTL steps. Set
-`MethBatMinDonorCallPercent` to 0 to select regions by variability alone.
+The workflow streams the beta BEDs and selects the analysis donors before
+counting calls in each candidate region. A region with a call rate equal to
+`MethBatMinDonorCallPercent` passes the call-rate check. Set the percentage to
+0 to skip this check. The filtered BED contains beta values for the selected
+donors and the regions that pass both screens.
+
 `MethBatMergedRegionSummary` summarizes all fitted regions.
 `MethBatFilteredBed`, `MethBatVariabilityStatistics`,
 `MethBatVariabilityFitStatus`, and `MethBatVariableRegionsBed` expose the
-screen outputs. If the trend cannot be fit or fewer than two regions pass,
-the workflow stops before QTL preparation. Inspect the fit task's outputs in
-Terra for its status and statistics.
+screen outputs. In the statistics, `n_observed` counts calls in the full
+profiling cohort and `analysis_n_observed` counts calls in the selected
+donors for each candidate. If the trend cannot be fit, inspect the fit task
+in Terra. If fewer than two regions pass, inspect the filter task log for
+the number of regions that pass on each chromosome.
 
-The cohort screen requires a value for at least 95% of profiling donors by
-default. mQTL preparation then selects the donors in `SampleList` and checks
-the chromosome, missingness and variability of each region. The default
-`MissingnessThreshold` requires less than 5% missingness in these donors.
-Each retained region must have finite observed values and at least two
-distinct values. Preparation stops before writing BEDs if fewer than two
-regions pass.
-
-The workflow writes raw, scaled and inverse-normalized phenotype BEDs.
-It computes PCs for the scaled and inverse-normalized matrices, merges
-additional covariates when supplied, and writes REGENIE inputs. The PC
-tables keep the exact donor IDs from their input BEDs. The single-BED mode
-applies the same preparation checks to `MethylationBed`.
+Phenotype preparation drops unsupported chromosomes and regions without
+finite, nonconstant values. It then fills remaining missing betas with the
+mean beta for that region. The workflow writes raw, scaled, and
+inverse-normalized phenotype BEDs. It computes PCs for the scaled and
+inverse-normalized matrices and merges additional covariates when supplied.
+The PC tables keep the exact donor IDs from their input BEDs. Set
+`PrepareRegeniePhenotypes` to `false` to skip the raw, scaled, and
+inverse-normalized REGENIE exports. The workflow then returns empty
+REGENIE phenotype arrays and no REGENIE metadata files.
 
 ## Blood cell composition from bulk methylation
 
