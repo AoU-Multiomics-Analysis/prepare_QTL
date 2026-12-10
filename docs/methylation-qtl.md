@@ -245,22 +245,26 @@ The workflow also returns `variability_moments` with one row per fitted
 region. The row records the number of donors with an estimate, the retained
 CpG count, and the mean and variance for the cohort trend.
 
-Run [`prepare_mQTL`](../workflows/methylation/prepare_mQTL.wdl) once for the
-cohort. For MethBat mode, use the following inputs and leave `MethylationBed`
-blank. Use one coordinate mode for all chromosomes in the cohort. Supply one
-valid profile for each expected chromosome, in the same order in all four
-arrays. Take all four files for a chromosome from the same profiler submission.
-A chromosome with no fitted intervals has no profile output.
+Run [`prepare_mQTL`](../workflows/methylation/prepare_mQTL.wdl) once for the cohort. Set `MethBatProfileManifest` to a
+TSV with one row per chromosome and these columns:
 
-| mQTL input | Chromosome profiler output or value |
+```text
+chromosome	profile_bed	region_summary	variability_moments	profile_metadata
+```
+
+Use a `gs://` path for each file. Take each chromosome's four files from the
+same profiler submission and use the same coordinate mode across chromosomes.
+A chromosome with no fitted intervals has no profile output. Leave
+`MethylationBed` and the explicit MethBat arrays empty when using the manifest.
+Existing array-based configurations can supply the original arrays in
+`MethBatChromosomes` order.
+
+| Other mQTL input | What to supply |
 | --- | --- |
-| `MethBatChromosomes` | `profiled_chromosome` for each expected chromosome. |
-| `MethBatProfileBeds` | `profile_bed` |
-| `MethBatRegionSummaries` | `region_summary` |
-| `MethBatVariabilityMoments` | `variability_moments` |
-| `MethBatProfileMetadata` | `profile_metadata` |
+| `SampleList` | Optional TSV of analysis donor IDs. Leave blank to use all donor columns in the input BED. |
+| `OutputPrefix` | Prefix for the cohort outputs. |
+| `memory`, `disk_space`, `num_threads` | Task RAM in GB, disk in GB, and CPU threads. |
 | `MethBatMinDonorCallPercent` | Minimum call rate across all profiling donors. The default is 95%. |
-| `SampleList` | Analysis sample IDs for the existing mQTL preparation steps. |
 | `AdditionalCovariates` | Optional existing genotype, technical, or other covariate table. |
 
 The workflow checks chromosome identity and cohort provenance, merges the

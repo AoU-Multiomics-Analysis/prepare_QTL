@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import statistics
 import subprocess
@@ -50,44 +51,71 @@ class SplitWorkflowContractTest(unittest.TestCase):
 
     def test_mqtl_inputs_accept_legacy_or_methbat_file_mode(self):
         workflow = WDL.load(str(MQTL)).workflow
-        self.assertTrue(workflow.available_inputs["MethylationBed"].type.optional)
+        for name in ("MethylationBed", "SampleList", "MethBatProfileManifest"):
+            value_type = workflow.available_inputs[name].type
+            self.assertIsInstance(value_type, WDL.Type.File)
+            self.assertTrue(value_type.optional, name)
         for name in ("MethBatProfileBeds", "MethBatRegionSummaries", "MethBatVariabilityMoments",
                      "MethBatProfileMetadata"):
             value_type = workflow.available_inputs[name].type
             self.assertIsInstance(value_type, WDL.Type.Array)
             self.assertIsInstance(value_type.item_type, WDL.Type.File)
-        original_inputs = {
-            "MethylationBed": "gs://workspace/legacy.bed.gz",
-            "SampleList": "gs://workspace/samples.tsv",
+        shared_inputs = {
             "OutputPrefix": "test",
             "memory": 8,
             "disk_space": 20,
             "num_threads": 2,
         }
-        prepare = next(node for node in workflow.body if isinstance(node, WDL.Call)
-                       and node.name == "PrepareMethylationData")
-        for values in (
-            original_inputs,
-            {name: value for name, value in original_inputs.items() if name != "MethylationBed"} | {
+        modes = (
+            {"MethylationBed": "gs://workspace/legacy.bed.gz"},
+            {
                 "MethBatProfileBeds": ["gs://workspace/profile.bed.gz"],
                 "MethBatRegionSummaries": ["gs://workspace/summary.tsv.gz"],
                 "MethBatVariabilityMoments": ["gs://workspace/moments.tsv.gz"],
                 "MethBatProfileMetadata": ["gs://workspace/metadata.tsv"],
                 "MethBatChromosomes": ["chr1"],
             },
-        ):
-            bindings = WDL.values_from_json(values, workflow.available_inputs, required=workflow.required_inputs)
-            filtered = "gs://workspace/filtered-profile.bed.gz"
-            if "MethylationBed" in values:
-                expected = values["MethylationBed"]
-                bindings = bindings.bind("AggregateMethBat.combined_bed", WDL.Value.Null())
-            else:
-                expected = filtered
-                bindings = bindings.bind("MethylationBed", WDL.Value.Null())
-                bindings = bindings.bind("AggregateMethBat.combined_bed", WDL.Value.File(filtered))
-            selected = prepare.inputs["MethylationBed"].eval(bindings, WDL.StdLib.Base("1.0"))
-            self.assertIsInstance(selected, WDL.Value.File)
-            self.assertEqual(selected.value, expected)
+            {"MethBatProfileManifest": "gs://workspace/profiles.tsv"},
+        )
+        prepare = next(node for node in workflow.body if isinstance(node, WDL.Call)
+                       and node.name == "PrepareMethylationData")
+        stdlib = WDL.StdLib.Base("1.0")
+        for mode in modes:
+            for sample_list in ({}, {"SampleList": "gs://workspace/samples.tsv"}):
+                values = shared_inputs | mode | sample_list
+                bindings = WDL.values_from_json(values, workflow.available_inputs, required=workflow.required_inputs)
+                legacy_bed = mode.get("MethylationBed")
+                filtered = "gs://workspace/filtered-profile.bed.gz"
+                if legacy_bed:
+                    bindings = bindings.bind("AggregateMethBat.combined_bed", WDL.Value.Null())
+                else:
+                    bindings = bindings.bind("MethylationBed", WDL.Value.Null())
+                    bindings = bindings.bind("AggregateMethBat.combined_bed", WDL.Value.File(filtered))
+                if not sample_list:
+                    bindings = bindings.bind("SampleList", WDL.Value.Null())
+                selected = prepare.inputs["MethylationBed"].eval(bindings, stdlib)
+                self.assertIsInstance(selected, WDL.Value.File)
+                self.assertEqual(selected.value, legacy_bed or filtered)
+                selected_list = prepare.inputs["SampleList"].eval(bindings, stdlib)
+                self.assertEqual(selected_list.json, sample_list.get("SampleList"))
+
+    def test_profile_manifest_references_reach_mqtl_as_typed_files(self):
+        workflow = WDL.load(str(MQTL)).workflow
+        calls = [node for node in workflow.body if isinstance(node, WDL.Conditional)]
+        aggregate = next(
+            node for conditional in calls for node in conditional.body
+            if isinstance(node, WDL.Call) and node.name == "AggregateMethBat"
+        )
+        reader = next(
+            node for conditional in calls for node in conditional.body
+            if isinstance(node, WDL.Call) and node.name == "ReadMethBatProfileManifest"
+        )
+        self.assertIsInstance(reader.inputs["manifest_file"].type, WDL.Type.File)
+        for name in ("profile_beds", "region_summaries", "variability_moments", "profile_metadata"):
+            with self.subTest(name=name):
+                value_type = aggregate.inputs[name].type
+                self.assertIsInstance(value_type, WDL.Type.Array)
+                self.assertIsInstance(value_type.item_type, WDL.Type.File)
 
 
 BED_COLUMNS = ("#chr", "start", "end", "phenotype_id")
@@ -103,7 +131,7 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tasks = {
             task.name: task
-            for wdl in (PROFILE, AGGREGATE)
+            for wdl in (PROFILE, AGGREGATE, MQTL)
             for task in WDL.load(str(wdl)).tasks
         }
 
@@ -127,7 +155,7 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
             writer.writerows(rows)
         return path
 
-    def run_task(self, name, label, inputs, *, error=None):
+    def run_task(self, name, label, inputs, *, error=None, env=None):
         directory = self.root / label
         directory.mkdir()
         task = self.tasks[name]
@@ -155,7 +183,7 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
             command = task.command.eval(values, stdlib).value
         self.assertNotIn("gs://execution-outputs/generated/", command)
         result = subprocess.run(
-            ["bash", "-c", command], cwd=directory, text=True, capture_output=True, timeout=60,
+            ["bash", "-c", command], cwd=directory, env=env, text=True, capture_output=True, timeout=60,
         )
         log = result.stdout + result.stderr
         if error:
@@ -164,6 +192,103 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 0, log)
         return directory
+
+    def test_read_profile_manifest_from_localized_file(self):
+        fields = ("chromosome", "profile_bed", "region_summary", "variability_moments", "profile_metadata")
+        chromosomes = ("chr2", "chr1")
+        rows = [
+            (chrom, *(f"gs://workspace/{chrom}/{name}.tsv.gz" for name in fields[1:]))
+            for chrom in chromosomes
+        ]
+        manifest = self.write_rows(
+            "profiles table's export.tsv", ("entity:chromosome_id", *fields),
+            [(f"row-{index}", *row) for index, row in enumerate(rows)],
+        )
+        inputs = {"manifest_file": self.cloud(manifest), "docker_image": "test-driver-image"}
+        output = self.run_task("ReadMethBatProfileManifest", "profile manifest", inputs)
+        for column, values in zip(fields, zip(*rows)):
+            self.assertEqual((output / f"{column}.list").read_text().splitlines(), list(values))
+
+        missing_column = self.write_rows("missing column.tsv", fields[:-1], [row[:-1] for row in rows])
+        self.run_task("ReadMethBatProfileManifest", "missing column", inputs | {
+            "manifest_file": self.cloud(missing_column),
+        }, error="profile_metadata")
+        invalid_path = self.write_rows(
+            "invalid uri.tsv", fields, [(rows[0][0], "relative.bed.gz", *rows[0][2:])],
+        )
+        self.run_task("ReadMethBatProfileManifest", "invalid URI", inputs | {
+            "manifest_file": self.cloud(invalid_path),
+        }, error="profile_bed")
+        self.run_task("ReadMethBatProfileManifest", "unlocalized profile input", inputs | {
+            "manifest_file": "gs://workspace/unlocalized.tsv",
+        }, error="localiz")
+        self.run_task("ReadMethBatProfileManifest", "both profile inputs", inputs | {
+            "conflicting_inputs": True,
+        }, error="cannot be combined")
+
+    @unittest.skipUnless(shutil.which("Rscript"), "requires R for reading BED headers")
+    def test_prepare_uses_supplied_samples_or_all_bed_donors(self):
+        rscript_path = shutil.which("Rscript")
+        probe = subprocess.run(
+            [rscript_path, "--vanilla", "-e", "quit(status = !requireNamespace('data.table', quietly = TRUE))"],
+            capture_output=True, timeout=15,
+        )
+        if probe.returncode:
+            self.skipTest("requires data.table for reading BED headers")
+        bed = self.write_rows("profile's donor betas.bed.gz", BED_COLUMNS + ("sample_id", "donor2", 'donor"3'), [
+            ("chr2", 10, 20, "chr2:10-20", 0.3, 0.5, 0.2),
+        ])
+        samples = self.write_rows("analysis donor's list.tsv", ("sample_id",), [("donor2",)])
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        rscript = bin_dir / "Rscript"
+        rscript.write_text(f"""#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "/tmp/PrepareMethylation.R" not in args:
+    rscript = {shutil.which("Rscript")!r}
+    os.execv(rscript, [rscript, *args])
+sample_list = Path(args[args.index("--SampleList") + 1])
+Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
+""")
+        rscript.chmod(0o755)
+        env = os.environ | {"PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}
+        inputs = {
+            "MethylationBed": self.cloud(bed),
+            "OutputPrefix": "prepared",
+            "memory": 8,
+            "disk_space": 20,
+            "num_threads": 2,
+        }
+        supplied = self.run_task("PrepareMethylationData", "provided samples", inputs | {
+            "SampleList": self.cloud(samples),
+        }, env=env)
+        self.assertEqual((supplied / "passed-samples.tsv").read_text(), samples.read_text())
+
+        inferred = self.run_task("PrepareMethylationData", "inferred samples", inputs, env=env)
+        # Compare how the preparation script reads the inferred IDs and the original BED header.
+        plain_bed = self.root / "original.bed"
+        with gzip.open(bed, "rb") as handle:
+            plain_bed.write_bytes(handle.read())
+        subprocess.run(
+            [rscript_path, "--vanilla", "-", str(plain_bed), str(inferred / "passed-samples.tsv")],
+            input=(
+                "args <- commandArgs(trailingOnly = TRUE)\n"
+                "expected <- names(data.table::fread(args[[1L]], header = TRUE))[-seq_len(4L)]\n"
+                "actual <- data.table::fread(args[[2L]], header = FALSE, colClasses = 'character')[[1L]][-1L]\n"
+                "stopifnot(identical(actual, expected))\n"
+            ),
+            text=True, check=True, timeout=15,
+        )
+        self.run_task("PrepareMethylationData", "unlocalized profile BED", inputs | {
+            "MethylationBed": "gs://workspace/unlocalized.bed.gz",
+        }, env=env, error="localiz")
+        self.run_task("PrepareMethylationData", "unlocalized sample list", inputs | {
+            "SampleList": "gs://workspace/unlocalized.samples.tsv",
+        }, env=env, error="localiz")
 
     def metadata(self, chromosome, label, manifest, donor_count=4, **updates):
         inputs = {

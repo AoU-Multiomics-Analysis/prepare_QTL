@@ -19,6 +19,9 @@ from script_stages import source_for_runtime, stages_for_script
 INLINE_EXTERNAL_TASK_CONTRACTS = {
     ('workflows/methylation/merge_methylation.wdl', 'ShardMethylationManifest'):
         ('methylation', 'Rscript', '-e'),
+    # The inline R program reads the BED header to generate the default sample list.
+    ('workflows/methylation/prepare_mQTL.wdl', 'PrepareMethylationData'):
+        ('prepare_mqtl__prepare_methylation_data', 'Rscript', '-e'),
     ('workflows/methylation/ProcessMethylationSample.wdl', 'FilterMethylationSample'):
         ('methylation_rust', 'methylation-filter', None),
     ('workflows/methylation/cohort_aggregation.wdl', 'MergeMethylationChromosome'):
