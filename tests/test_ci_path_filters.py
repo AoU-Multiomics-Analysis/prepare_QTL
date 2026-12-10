@@ -74,7 +74,9 @@ class CiPathTests(unittest.TestCase):
                                      {'smoke_methbat_image'})
             for path in ('workflows/methylation/MethBat_jointseg_chromosome_subsets.wdl',
                          'tests/methylation/test_methbat_chromosome_subsets.py',
-                         'workflows/methylation/MethBat_profile_segments.wdl',
+                         'workflows/methylation/MethBat_profile_chromosome.wdl',
+                         'workflows/methylation/MethBat_aggregate_profiles.wdl',
+                         'workflows/methylation/prepare_mQTL.wdl',
                          'tests/methylation/test_methbat_profile_segments.py',
                          'tests/methylation/test_methbat_shared_cpg_profile.py',
                          'tests/methylation/test_methbat_cpg_mask.py',

@@ -664,6 +664,7 @@ workflow_groups:
   - workflows/methylation/MethBat_jointseg_merge.wdl
   - workflows/methylation/MethBat_jointseg_merge_files.wdl
   - workflows/methylation/MethBat_jointseg_genomewide.wdl
+  # Classify the retired descriptor when the release plan sees its deletion.
   - workflows/methylation/MethBat_profile_segments.wdl
   - workflows/methylation/MethBat_profile_chromosome.wdl
   - workflows/methylation/MethBat_aggregate_profiles.wdl
