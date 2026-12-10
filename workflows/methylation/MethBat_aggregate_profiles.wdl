@@ -88,6 +88,125 @@ workflow MethBatAggregateProfiles {
     }
 }
 
+task ReadMethBatProfileManifest {
+    input {
+        File manifest_file
+        Boolean conflicting_inputs = false
+        String docker_image
+    }
+
+    command <<<
+        set -euo pipefail
+        stage=read_methbat_profile_manifest
+        printf 'stage=%s start_time=%s dimensions=manifest:1 outputs=chromosome.list,profile_bed.list,region_summary.list,variability_moments.list,profile_metadata.list\n' \
+            "$stage" "$(date -u +%FT%TZ)"
+        if ~{true="true" false="false" conflicting_inputs}; then
+            echo 'ERROR: MethBatProfileManifest cannot be combined with MethylationBed or explicit MethBat profile arrays' >&2
+            exit 1
+        fi
+
+        python3 - --manifest-list '~{write_lines([manifest_file])}' <<'PYTHON'
+import argparse
+import csv
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+
+FILE_COLUMNS = ("profile_bed", "region_summary", "variability_moments", "profile_metadata")
+REQUIRED_COLUMNS = ("chromosome", *FILE_COLUMNS)
+
+
+def local_path(value):
+    path = Path(value)
+    if not value or value.startswith("gs://") or not path.is_file():
+        raise ValueError(f"localization error: cannot read {value!r}")
+    return path
+
+
+def read_manifest(list_path):
+    paths = local_path(list_path).read_text(encoding="utf-8").splitlines()
+    if len(paths) != 1:
+        raise ValueError("Expected one localized MethBat profile manifest")
+    columns = {name: [] for name in REQUIRED_COLUMNS}
+    seen_chromosomes = set()
+    with local_path(paths[0]).open(encoding="utf-8-sig", newline="") as handle:
+        rows = csv.reader(handle, delimiter="\t", strict=True)
+        header = next(rows, [])
+        if len(set(header)) != len(header):
+            raise ValueError("Duplicate column names in the MethBat profile manifest")
+        if any(not name for name in header):
+            raise ValueError("Blank column name in the MethBat profile manifest")
+        missing = [name for name in REQUIRED_COLUMNS if name not in header]
+        if missing:
+            raise ValueError(f"MethBat profile manifest is missing columns {', '.join(missing)}")
+
+        for row in rows:
+            if not any(field.strip() for field in row):
+                continue
+            where = f"Manifest line {rows.line_num}"
+            if len(row) != len(header):
+                raise ValueError(f"{where}: expected {len(header)} fields, found {len(row)}")
+            values = dict(zip(header, row))
+            chromosome = values["chromosome"].strip()
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", chromosome):
+                raise ValueError(f"{where}: missing or invalid chromosome {chromosome!r}")
+            name = chromosome.casefold()
+            if name in seen_chromosomes:
+                raise ValueError(f"{where}: duplicate chromosome {chromosome}")
+            seen_chromosomes.add(name)
+            columns["chromosome"].append(chromosome)
+            for column in FILE_COLUMNS:
+                raw = values[column]
+                path = raw.strip()
+                uri = urlsplit(path) if path.startswith("gs://") else None
+                valid_gcs = uri and uri.netloc and uri.path.strip("/") and not uri.query and not uri.fragment
+                if any(char in raw for char in "\0\t\r\n") or not (valid_gcs or Path(path).is_absolute()):
+                    raise ValueError(f"{where} ({chromosome}): {column} must contain a gs:// URI or absolute path")
+                columns[column].append(path)
+
+    if not seen_chromosomes:
+        raise ValueError("MethBat profile manifest has no chromosome rows")
+    for column in FILE_COLUMNS:
+        if len(set(columns[column])) != len(columns[column]):
+            raise ValueError(f"{column} contains the same file more than once")
+    return columns
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest-list", required=True)
+    args = parser.parse_args()
+    for name, values in read_manifest(args.manifest_list).items():
+        Path(f"{name}.list").write_text("\n".join(values) + "\n", encoding="utf-8")
+
+
+try:
+    main()
+except (OSError, ValueError, csv.Error) as error:
+    raise SystemExit(f"ERROR: {error}")
+PYTHON
+
+        printf 'stage=%s completion_time=%s dimensions=chromosomes:%s outputs=chromosome.list,profile_bed.list,region_summary.list,variability_moments.list,profile_metadata.list\n' \
+            "$stage" "$(date -u +%FT%TZ)" "$(awk 'END { print NR }' chromosome.list)"
+    >>>
+
+    output {
+        Array[String] chromosomes = read_lines("chromosome.list")
+        Array[String] profile_beds = read_lines("profile_bed.list")
+        Array[String] region_summaries = read_lines("region_summary.list")
+        Array[String] variability_moments = read_lines("variability_moments.list")
+        Array[String] profile_metadata = read_lines("profile_metadata.list")
+    }
+
+    runtime {
+        cpu: 1
+        memory: "2 GiB"
+        disks: "local-disk 10 HDD"
+        docker: docker_image
+    }
+}
+
 task FitMethBatVariability {
     input {
         Array[File] chromosome_moments
