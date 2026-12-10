@@ -22,7 +22,7 @@ task PrepareMethylationData {
         set -euo pipefail
         stage=prepare_methylation_data
         printf 'stage=%s start_time=%s dimensions=per-region outputs=raw,INT,scaled methylation BEDs\n' \
-            "$stage" "$(date -u +%FT%TZ)"
+            "$stage" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         IFS= read -r methylation_bed < '~{write_lines([MethylationBed])}'
         IFS= read -r output_prefix < '~{write_lines([OutputPrefix])}'
         if [[ "$methylation_bed" == gs://* || ! -f "$methylation_bed" || ! -r "$methylation_bed" ]]; then
@@ -30,7 +30,7 @@ task PrepareMethylationData {
             exit 1
         fi
 
-        if ~{true="true" false="false" defined(SampleList)}; then
+        if [[ "~{defined(SampleList)}" == true ]]; then
             IFS= read -r sample_list < '~{write_lines(select_all([SampleList]))}'
             if [[ "$sample_list" == gs://* || ! -f "$sample_list" || ! -r "$sample_list" ]]; then
                 printf 'ERROR localization: cannot read sample list %s\n' "$sample_list" >&2
@@ -38,7 +38,7 @@ task PrepareMethylationData {
             fi
         else
             sample_list=all_samples.tsv
-            Rscript --vanilla - "$methylation_bed" "$sample_list" <<'SAMPLE_LIST_R'
+            Rscript --vanilla -e '
 args <- commandArgs(trailingOnly = TRUE)
 bed <- gzfile(args[[1L]], open = "rt", encoding = "UTF-8")
 header <- readLines(bed, n = 1L, warn = FALSE)
@@ -56,7 +56,7 @@ if (length(columns) < 6L) {
     stop("The methylation BED must have four interval columns and at least two donor columns")
 }
 writeLines(c("sample_id", columns[-seq_len(4L)]), args[[2L]])
-SAMPLE_LIST_R
+            ' "$methylation_bed" "$sample_list"
             echo "Using all donor columns from the methylation BED"
         fi
 
@@ -67,7 +67,7 @@ SAMPLE_LIST_R
             --OutputPrefix "$output_prefix" \
             --MissingnessThreshold "~{MissingnessThreshold}"
         printf 'stage=%s completion_time=%s dimensions=complete outputs=raw,INT,scaled methylation BEDs\n' \
-            "$stage" "$(date -u +%FT%TZ)"
+            "$stage" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     >>>
 
     runtime {
