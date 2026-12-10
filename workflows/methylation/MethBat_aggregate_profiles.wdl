@@ -10,14 +10,15 @@ workflow MethBatAggregateProfiles {
         Array[File] profile_metadata
         Array[String] chromosomes
         String prefix
-        Int min_donor_call_percent = 95
+        File? sample_list
+        Int min_donor_call_percent
         String docker_image = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:b5fc28fb07b1c007505a30194f160f2bedfee4f63966b554de1e296a1844e51f"
-        Boolean legacy_bed_supplied = false
     }
 
     parameter_meta {
         chromosomes: "Expected chromosome labels in output order. Supply the files in each array in this same order."
-        min_donor_call_percent: "Minimum percentage of the profiling cohort with a combined methylation estimate for a retained region."
+        sample_list: "Optional TSV with sample IDs in the first column. Omit to use all donors in the profiles."
+        min_donor_call_percent: "Minimum percentage of selected donors with a combined methylation estimate for a retained region, from 0 to 100 inclusive."
         docker_image: "Runtime with Python 3, R, scrapper 1.8.0, dplyr, and limma."
     }
 
@@ -28,7 +29,6 @@ workflow MethBatAggregateProfiles {
             profile_bed_count = length(profile_beds),
             region_summary_count = length(region_summaries),
             variability_moment_count = length(variability_moments),
-            legacy_bed_supplied = legacy_bed_supplied,
             docker_image = docker_image
     }
 
@@ -51,7 +51,7 @@ workflow MethBatAggregateProfiles {
             chromosome_moments = signed_moments,
             chromosome_count = length(ValidateMethBatProfileMetadata.validated_chromosomes),
             donor_count = ValidateMethBatProfileMetadata.donor_count,
-            min_donor_call_percent = min_donor_call_percent,
+            min_donor_call_percent = 0,
             docker_image = docker_image,
             preemptible_tries = 3
     }
@@ -75,6 +75,9 @@ workflow MethBatAggregateProfiles {
             donor_count = ValidateMethBatProfileMetadata.donor_count,
             fit_status = FitMethBatVariability.fit_status,
             retained_bed = FitMethBatVariability.retained_bed,
+            fit_statistics = FitMethBatVariability.statistics,
+            sample_list = sample_list,
+            min_donor_call_percent = min_donor_call_percent,
             prefix = prefix,
             docker_image = docker_image
     }
@@ -82,16 +85,15 @@ workflow MethBatAggregateProfiles {
     output {
         File combined_bed = FilterMethBatCombinedProfiles.combined_bed
         File merged_region_summary = MergeRegionSummaries.merged_gz
-        File variability_statistics = FitMethBatVariability.statistics
+        File variability_statistics = FilterMethBatCombinedProfiles.variability_statistics
         String variability_fit_status = FitMethBatVariability.fit_status
-        File? variable_regions_bed = FitMethBatVariability.retained_bed
+        File? variable_regions_bed = FilterMethBatCombinedProfiles.retained_regions_bed
     }
 }
 
 task ReadMethBatProfileManifest {
     input {
         File manifest_file
-        Boolean conflicting_inputs = false
         String docker_image
     }
 
@@ -100,11 +102,6 @@ task ReadMethBatProfileManifest {
         stage=read_methbat_profile_manifest
         printf 'stage=%s start_time=%s dimensions=manifest:1 outputs=chromosome.list,profile_bed.list,region_summary.list,variability_moments.list,profile_metadata.list\n' \
             "$stage" "$(date -u +%FT%TZ)"
-        if ~{true="true" false="false" conflicting_inputs}; then
-            echo 'ERROR: MethBatProfileManifest cannot be combined with MethylationBed or explicit MethBat profile arrays' >&2
-            exit 1
-        fi
-
         python3 - --manifest-list '~{write_lines([manifest_file])}' <<'PYTHON'
 import argparse
 import csv
@@ -520,7 +517,6 @@ task ValidateMethBatProfileMetadata {
         Int profile_bed_count
         Int region_summary_count
         Int variability_moment_count
-        Boolean legacy_bed_supplied = false
         String docker_image
     }
 
@@ -534,8 +530,7 @@ task ValidateMethBatProfileMetadata {
             --chromosomes-list '~{write_lines(chromosomes)}' \
             --profile-bed-count ~{profile_bed_count} \
             --region-summary-count ~{region_summary_count} \
-            --variability-moment-count ~{variability_moment_count} \
-            ~{true="--legacy-bed-supplied" false="" legacy_bed_supplied} <<'PYTHON'
+            --variability-moment-count ~{variability_moment_count} <<'PYTHON'
 import argparse
 import csv
 import json
@@ -590,10 +585,7 @@ def main():
     parser.add_argument("--profile-bed-count", type=int, required=True)
     parser.add_argument("--region-summary-count", type=int, required=True)
     parser.add_argument("--variability-moment-count", type=int, required=True)
-    parser.add_argument("--legacy-bed-supplied", action="store_true")
     args = parser.parse_args()
-    if args.legacy_bed_supplied:
-        raise ValueError("Choose either an existing methylation BED or MethBat chromosome profile inputs")
     chromosomes = local_path(args.chromosomes_list).read_text(encoding="utf-8").splitlines()
     if (not chromosomes or len(set(chrom.casefold() for chrom in chromosomes)) != len(chromosomes)
             or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", chrom) for chrom in chromosomes)):
@@ -797,6 +789,9 @@ task FilterMethBatCombinedProfiles {
         Int donor_count
         String fit_status
         File? retained_bed
+        File fit_statistics
+        File? sample_list
+        Int min_donor_call_percent
         String prefix
         String docker_image
     }
@@ -805,8 +800,13 @@ task FilterMethBatCombinedProfiles {
         set -euo pipefail
         stage=filter_methbat_combined_profiles
         dimensions="chromosomes:~{length(chromosomes)},donors:~{donor_count}"
-        printf 'stage=%s start_time=%s dimensions=%s outputs=combined.profile.bed.gz\n' \
-            "$stage" "$(date -u +%FT%TZ)" "$dimensions"
+        outputs=combined.profile.bed.gz,retained-regions.bed.gz,variability.tsv.gz
+        printf 'stage=%s start_time=%s dimensions=%s outputs=%s\n' \
+            "$stage" "$(date -u +%FT%TZ)" "$dimensions" "$outputs"
+        sample_args=()
+        if ~{true="true" false="false" defined(sample_list)}; then
+            sample_args+=(--sample-list-file '~{write_lines(select_all([sample_list]))}')
+        fi
         python3 - \
             --profile-beds-list '~{write_lines(profile_beds)}' \
             --moments-list '~{write_lines(variability_moments)}' \
@@ -814,6 +814,9 @@ task FilterMethBatCombinedProfiles {
             --donor-count ~{donor_count} \
             --fit-status-file '~{write_lines([fit_status])}' \
             --retained-bed-list '~{write_lines(select_all([retained_bed]))}' \
+            --fit-statistics-list '~{write_lines([fit_statistics])}' \
+            --min-donor-call-percent ~{min_donor_call_percent} \
+            "${sample_args[@]}" \
             --prefix-file '~{write_lines([prefix])}' <<'PYTHON'
 import argparse
 import csv
@@ -828,6 +831,12 @@ MOMENTS_HEADER = [
     "region_id", "chrom", "start", "end", "retained_cpgs", "n_observed",
     "signed_m_mean", "signed_m_variance",
 ]
+FIT_COLUMNS = {
+    "region_id", "chrom", "start", "end", "passed", "status",
+    "variability_passed", "donor_call_rate_passed",
+}
+ANALYSIS_COLUMNS = ["analysis_n_observed", "analysis_donor_count"]
+MISSING_VALUES = {"", "NA", "NAN", "."}
 
 
 def local_path(value):
@@ -852,7 +861,7 @@ def open_table(filename):
     path = local_path(filename)
     with path.open("rb") as handle:
         opener = gzip.open if handle.read(2) == b"\x1f\x8b" else open
-    return opener(path, "rt", encoding="utf-8", newline="")
+    return opener(path, "rt", encoding="utf-8-sig", newline="")
 
 
 def region(fields, chromosome, where):
@@ -887,60 +896,140 @@ def read_retained(filename, chromosomes):
     return retained
 
 
-def filter_beds(beds, moments, chromosomes, donor_count, retained, destination):
-    writer = csv.writer(destination, delimiter="\t", lineterminator="\n")
+def read_sample_ids(filename):
+    with open_table(filename) as handle:
+        rows = csv.reader(handle, delimiter="\t", strict=True)
+        ids = [row[0].strip().removesuffix(".meth_region_stats") for row in rows if row]
+    if ids and ids[0] in {"sample_id", "SampleID", "ID"}:
+        ids = ids[1:]
+    if len(ids) < 2:
+        raise ValueError(f"{filename}: sample list must contain at least two IDs")
+    if not all(ids):
+        raise ValueError(f"{filename}: sample list contains an empty ID")
+    if len(ids) != len(set(ids)):
+        raise ValueError(f"{filename}: sample list contains duplicate IDs after suffix removal")
+    return ids
+
+
+def select_donor_columns(donors, sample_ids):
+    donor_ids = [donor.removesuffix(".meth_region_stats") for donor in donors]
+    if (not all(donor_ids) or len(set(BED_HEADER + donor_ids)) != len(BED_HEADER) + len(donor_ids)):
+        raise ValueError("Profile BED has empty or duplicate column names after suffix removal")
+    if len(donors) < 2:
+        raise ValueError("The profile BED must contain at least two donors")
+    donor_columns = {donor: index for index, donor in enumerate(donor_ids, start=len(BED_HEADER))}
+    requested = donor_ids if sample_ids is None else sample_ids
+    missing = [donor for donor in requested if donor not in donor_columns]
+    if missing:
+        raise ValueError(f"Profile BED is missing requested sample(s): {', '.join(missing)}")
+    return [donor_columns[donor] for donor in requested]
+
+
+def filter_beds(beds, moments, chromosomes, donor_count, retained, fit_file, sample_ids,
+                min_call_percent, combined_output, retained_output, stats_output):
+    bed_writer = csv.writer(combined_output, delimiter="\t", lineterminator="\n")
+    retained_writer = csv.writer(retained_output, delimiter="\t", lineterminator="\n")
+    retained_writer.writerow(BED_HEADER)
     donor_header = None
-    retained_count = len(retained)
-    for chromosome, bed_file, moments_file in zip(chromosomes, beds, moments):
-        with open_table(bed_file) as bed_handle, open_table(moments_file) as moments_handle:
-            bed_rows = csv.reader(bed_handle, delimiter="\t", strict=True)
-            moments_rows = csv.reader(moments_handle, delimiter="\t", strict=True)
-            header = next(bed_rows, [])
-            donors = header[4:]
-            if (header[:4] != BED_HEADER or len(donors) != donor_count
-                    or len(set(header)) != len(header) or any(not donor.strip() for donor in donors)):
-                raise ValueError(f"{bed_file}: invalid profile BED header or donor count")
-            if donor_header is None:
-                donor_header = donors
-                writer.writerow(header)
-            elif donors != donor_header:
-                raise ValueError(f"{bed_file}: profile BED donor headers differ in identity or order")
-            if next(moments_rows, None) != MOMENTS_HEADER:
-                raise ValueError(f"{moments_file}: unexpected variability moments header")
-            previous_end = 0
-            chromosome_total = 0
-            chromosome_retained = 0
-            for bed_row, moments_row in zip_longest(bed_rows, moments_rows):
-                if bed_row is None or moments_row is None:
-                    raise ValueError(f"{chromosome}: profile BED and variability moments have different row counts")
-                if len(bed_row) != len(header) or len(moments_row) != len(MOMENTS_HEADER):
-                    raise ValueError(f"{chromosome}: unexpected number of fields in profile BED or variability moments")
-                bed_key = region(bed_row[:4], chromosome, f"{bed_file}:{bed_rows.line_num}")
-                moments_key = region(moments_row[1:4] + moments_row[:1], chromosome,
-                                     f"{moments_file}:{moments_rows.line_num}")
-                if bed_key != moments_key:
-                    raise ValueError(f"{chromosome}: profile BED region {bed_key[3]} differs from moments region {moments_key[3]}")
-                if bed_key[1] < previous_end:
-                    raise ValueError(f"{bed_file}:{bed_rows.line_num}: overlapping or out-of-order region {bed_key[3]}")
-                previous_end = bed_key[2]
-                chromosome_total += 1
-                if bed_key in retained:
-                    observed = sum(value.upper() not in {"", "NA", "NAN", "."} for value in bed_row[4:])
-                    if observed != int(moments_row[5]):
-                        raise ValueError(
-                            f"{bed_key[3]}: observed donor count in profile BED ({observed}) "
-                            f"differs from variability moments ({moments_row[5]})"
-                        )
-                    writer.writerow(bed_row)
-                    retained.remove(bed_key)
-                    chromosome_retained += 1
-            if not chromosome_total:
-                raise ValueError(f"{chromosome}: profile BED and variability moments contain no regions")
-        print(f"{chromosome}: retained {chromosome_retained} of {chromosome_total} profiled regions", flush=True)
+    total_retained = 0
+
+    with open_table(fit_file) as fit_handle:
+        fit_rows = csv.DictReader(fit_handle, delimiter="\t", strict=True)
+        fit_fields = fit_rows.fieldnames or []
+        if (not FIT_COLUMNS.issubset(fit_fields) or len(set(fit_fields)) != len(fit_fields)
+                or set(ANALYSIS_COLUMNS).intersection(fit_fields)):
+            raise ValueError(f"{fit_file}: unexpected variability fit statistics header")
+        stats_writer = csv.DictWriter(stats_output, fieldnames=fit_fields + ANALYSIS_COLUMNS,
+                                      delimiter="\t", lineterminator="\n")
+        stats_writer.writeheader()
+        for chromosome, bed_file, moments_file in zip(chromosomes, beds, moments):
+            with open_table(bed_file) as bed_handle, open_table(moments_file) as moments_handle:
+                bed_rows = csv.reader(bed_handle, delimiter="\t", strict=True)
+                moments_rows = csv.reader(moments_handle, delimiter="\t", strict=True)
+                header = next(bed_rows, [])
+                donors = header[4:]
+                if (header[:4] != BED_HEADER or len(donors) != donor_count
+                        or len(set(header)) != len(header) or any(not donor.strip() for donor in donors)):
+                    raise ValueError(f"{bed_file}: invalid profile BED header or donor count")
+                if donor_header is None:
+                    donor_header = donors
+                    selected_columns = select_donor_columns(donors, sample_ids)
+                    selected_count = len(selected_columns)
+                    bed_writer.writerow(BED_HEADER + [header[column] for column in selected_columns])
+                    print(f"Selected {selected_count} of {donor_count} profiled donors with a "
+                          f"minimum call rate of {min_call_percent}%.", flush=True)
+                elif donors != donor_header:
+                    raise ValueError(f"{bed_file}: profile BED donor headers differ in identity or order")
+                if next(moments_rows, None) != MOMENTS_HEADER:
+                    raise ValueError(f"{moments_file}: unexpected variability moments header")
+                previous_end = 0
+                chromosome_total = 0
+                chromosome_retained = 0
+                for bed_row, moments_row in zip_longest(bed_rows, moments_rows):
+                    if bed_row is None or moments_row is None:
+                        raise ValueError(f"{chromosome}: profile BED and variability moments have different row counts")
+                    if len(bed_row) != len(header) or len(moments_row) != len(MOMENTS_HEADER):
+                        raise ValueError(f"{chromosome}: unexpected number of fields in profile BED or variability moments")
+                    bed_key = region(bed_row[:4], chromosome, f"{bed_file}:{bed_rows.line_num}")
+                    moments_key = region(moments_row[1:4] + moments_row[:1], chromosome,
+                                         f"{moments_file}:{moments_rows.line_num}")
+                    if bed_key != moments_key:
+                        raise ValueError(f"{chromosome}: profile BED region {bed_key[3]} differs "
+                                         f"from moments region {moments_key[3]}")
+                    if bed_key[1] < previous_end:
+                        raise ValueError(f"{bed_file}:{bed_rows.line_num}: overlapping or out-of-order region {bed_key[3]}")
+                    previous_end = bed_key[2]
+                    chromosome_total += 1
+
+                    stats = next(fit_rows, None)
+                    where = f"{fit_file}:{fit_rows.line_num}"
+                    if stats is None:
+                        raise ValueError(f"{fit_file}: missing variability fit statistics for {bed_key[3]}")
+                    if None in stats or None in stats.values():
+                        raise ValueError(f"{where}: unexpected number of fields in variability fit statistics")
+                    stats_key = region([stats[field] for field in ("chrom", "start", "end", "region_id")],
+                                       chromosome, where)
+                    if stats_key != bed_key:
+                        raise ValueError(f"{where}: fit statistics region {stats_key[3]} differs "
+                                         f"from profile BED region {bed_key[3]}")
+                    candidate = bed_key in retained
+                    if stats["variability_passed"] != str(int(candidate)):
+                        raise ValueError(f"{where}: variability pass flag differs from the retained BED for {bed_key[3]}")
+
+                    stats.update(passed="0", donor_call_rate_passed="NA", analysis_n_observed="NA",
+                                 analysis_donor_count=selected_count)
+                    if candidate:
+                        observed = sum(value.upper() not in MISSING_VALUES for value in bed_row[4:])
+                        if observed != int(moments_row[5]):
+                            raise ValueError(
+                                f"{bed_key[3]}: observed donor count in profile BED ({observed}) "
+                                f"differs from variability moments ({moments_row[5]})"
+                            )
+                        selected_values = [bed_row[column] for column in selected_columns]
+                        selected_observed = sum(value.upper() not in MISSING_VALUES for value in selected_values)
+                        passes_call_rate = 100 * selected_observed >= min_call_percent * selected_count
+                        stats.update(passed=int(passes_call_rate), donor_call_rate_passed=int(passes_call_rate),
+                                     analysis_n_observed=selected_observed,
+                                     status="passed" if passes_call_rate else "below_donor_call_rate")
+                        retained.remove(bed_key)
+                        if passes_call_rate:
+                            bed_writer.writerow(bed_row[:4] + selected_values)
+                            retained_writer.writerow(bed_row[:4])
+                            chromosome_retained += 1
+                    stats_writer.writerow(stats)
+                if not chromosome_total:
+                    raise ValueError(f"{chromosome}: profile BED and variability moments contain no regions")
+            total_retained += chromosome_retained
+            print(f"{chromosome}: retained {chromosome_retained} of {chromosome_total} profiled regions", flush=True)
+        if next(fit_rows, None) is not None:
+            raise ValueError(f"{fit_file}: variability fit statistics contain regions absent from the profile BEDs")
+
     if retained:
         missing = min(retained)[3]
         raise ValueError(f"{len(retained)} retained regions are missing from the profile BEDs, including {missing}")
-    return retained_count
+    if total_retained < 2:
+        raise ValueError("Variability and donor call-rate filtering must retain at least two regions before mQTL preparation")
+    return total_retained, selected_count
 
 
 def main():
@@ -951,12 +1040,19 @@ def main():
     parser.add_argument("--donor-count", type=int, required=True)
     parser.add_argument("--fit-status-file", required=True)
     parser.add_argument("--retained-bed-list", required=True)
+    parser.add_argument("--fit-statistics-list", required=True)
+    parser.add_argument("--sample-list-file")
+    parser.add_argument("--min-donor-call-percent", type=int, required=True)
     parser.add_argument("--prefix-file", required=True)
     args = parser.parse_args()
+    if not 0 <= args.min_donor_call_percent <= 100:
+        raise ValueError("Minimum donor call percent must be from 0 to 100")
     status = one_line(args.fit_status_file)
     if status != "fitted":
         raise ValueError(f"MethBat variability fit status is {status}; mQTL preparation requires a fitted trend")
     retained_file = one_line(args.retained_bed_list)
+    fit_file = one_line(args.fit_statistics_list)
+    sample_ids = read_sample_ids(one_line(args.sample_list_file)) if args.sample_list_file else None
     prefix = one_line(args.prefix_file)
     if Path(prefix).name != prefix or prefix in {".", ".."}:
         raise ValueError("Output prefix must be a filename without a directory")
@@ -966,13 +1062,24 @@ def main():
     if not len(beds) == len(moments) == len(chromosomes) or not chromosomes:
         raise ValueError("Expected one profile BED and variability moments file per chromosome")
     retained = read_retained(retained_file, set(chromosomes))
-    destination = Path(prefix + ".combined.profile.bed.gz")
+    destinations = [
+        Path(prefix + ".combined.profile.bed.gz"),
+        Path(prefix + ".retained-regions.bed.gz"),
+        Path(prefix + ".variability.tsv.gz"),
+    ]
     with TemporaryDirectory(prefix="filtered-methbat-", dir=".") as scratch:
-        partial = Path(scratch) / destination.name
-        with gzip.open(partial, "wt", encoding="utf-8", newline="", compresslevel=1) as handle:
-            count = filter_beds(beds, moments, chromosomes, args.donor_count, retained, handle)
-        partial.replace(destination)
-    print(f"Wrote {count} retained regions for {args.donor_count} donors to {destination}", flush=True)
+        partials = [Path(scratch) / destination.name for destination in destinations]
+        gzip_options = dict(encoding="utf-8", newline="", compresslevel=1)
+        with (gzip.open(partials[0], "wt", **gzip_options) as combined_output,
+              gzip.open(partials[1], "wt", **gzip_options) as retained_output,
+              gzip.open(partials[2], "wt", **gzip_options) as stats_output):
+            count, analysis_donor_count = filter_beds(
+                beds, moments, chromosomes, args.donor_count, retained, fit_file, sample_ids,
+                args.min_donor_call_percent, combined_output, retained_output, stats_output,
+            )
+        for partial, destination in zip(partials, destinations):
+            partial.replace(destination)
+    print(f"Wrote {count} retained regions for {analysis_donor_count} donors to {destinations[0]}", flush=True)
 
 
 try:
@@ -980,18 +1087,20 @@ try:
 except (OSError, ValueError, csv.Error) as error:
     raise SystemExit(f"ERROR: {error}")
 PYTHON
-        printf 'stage=%s completion_time=%s dimensions=%s outputs=combined.profile.bed.gz\n' \
-            "$stage" "$(date -u +%FT%TZ)" "$dimensions"
+        printf 'stage=%s completion_time=%s dimensions=%s outputs=%s\n' \
+            "$stage" "$(date -u +%FT%TZ)" "$dimensions" "$outputs"
     >>>
 
     output {
         File combined_bed = prefix + ".combined.profile.bed.gz"
+        File retained_regions_bed = prefix + ".retained-regions.bed.gz"
+        File variability_statistics = prefix + ".variability.tsv.gz"
     }
 
     runtime {
         cpu: 1
         memory: "4 GiB"
-        disks: "local-disk " + (ceil(size(profile_beds, "GB") * 3 + size(variability_moments, "GB")) + 20) + " SSD"
+        disks: "local-disk " + (ceil(size(profile_beds, "GB") * 3 + size(variability_moments, "GB") + size(fit_statistics, "GB")) + 20) + " SSD"
         docker: docker_image
     }
 }

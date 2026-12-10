@@ -49,73 +49,122 @@ class SplitWorkflowContractTest(unittest.TestCase):
         aggregate_tasks = {task.name for task in WDL.load(str(AGGREGATE)).tasks}
         self.assertIn("FitMethBatVariability", aggregate_tasks)
 
-    def test_mqtl_inputs_accept_legacy_or_methbat_file_mode(self):
+    def test_no_file_writes_at_workflow_scope(self):
+        for path in (MQTL, AGGREGATE):
+            with self.subTest(workflow=path.name):
+                document = WDL.load(str(path))
+                self.assertEqual(document.wdl_version, "1.0")
+                pending = [document.workflow]
+                while pending:
+                    node = pending.pop()
+                    if isinstance(node, WDL.Expr.Apply):
+                        self.assertFalse(node.function_name.startswith("write_"), node.pos)
+                    pending.extend(node.children)
+
+    def test_mqtl_requires_manifest_and_analysis_donor_call_rate(self):
         workflow = WDL.load(str(MQTL)).workflow
-        for name in ("MethylationBed", "SampleList", "MethBatProfileManifest"):
-            value_type = workflow.available_inputs[name].type
-            self.assertIsInstance(value_type, WDL.Type.File)
-            self.assertTrue(value_type.optional, name)
-        for name in ("MethBatProfileBeds", "MethBatRegionSummaries", "MethBatVariabilityMoments",
-                     "MethBatProfileMetadata"):
-            value_type = workflow.available_inputs[name].type
-            self.assertIsInstance(value_type, WDL.Type.Array)
-            self.assertIsInstance(value_type.item_type, WDL.Type.File)
-        shared_inputs = {
+        for name, value_type in (
+            ("MethBatProfileManifest", WDL.Type.File),
+            ("MethBatMinDonorCallPercent", WDL.Type.Int),
+        ):
+            with self.subTest(name=name):
+                self.assertIn(name, workflow.required_inputs)
+                self.assertIsInstance(workflow.required_inputs[name].type, value_type)
+        for name in (
+            "MethylationBed", "MethBatProfileBeds", "MethBatRegionSummaries",
+            "MethBatVariabilityMoments", "MethBatProfileMetadata", "MethBatChromosomes",
+            "MissingnessThreshold",
+        ):
+            self.assertNotIn(name, workflow.available_inputs)
+        sample_list = workflow.available_inputs["SampleList"].type
+        self.assertIsInstance(sample_list, WDL.Type.File)
+        self.assertTrue(sample_list.optional)
+
+    def test_mqtl_routes_the_sample_list_to_combined_profile_filtering(self):
+        workflow = WDL.load(str(MQTL)).workflow
+        calls = {node.name: node for node in workflow.body if isinstance(node, WDL.Call)}
+        aggregate = calls["AggregateMethBat"]
+        prepare = calls["PrepareMethylationData"]
+        self.assertNotIn("SampleList", prepare.inputs)
+        self.assertNotIn("MissingnessThreshold", prepare.inputs)
+        standard_inputs = {
+            "MethBatProfileManifest": "gs://workspace/profiles.tsv",
+            "MethBatMinDonorCallPercent": 90,
             "OutputPrefix": "test",
             "memory": 8,
             "disk_space": 20,
             "num_threads": 2,
         }
-        modes = (
-            {"MethylationBed": "gs://workspace/legacy.bed.gz"},
-            {
-                "MethBatProfileBeds": ["gs://workspace/profile.bed.gz"],
-                "MethBatRegionSummaries": ["gs://workspace/summary.tsv.gz"],
-                "MethBatVariabilityMoments": ["gs://workspace/moments.tsv.gz"],
-                "MethBatProfileMetadata": ["gs://workspace/metadata.tsv"],
-                "MethBatChromosomes": ["chr1"],
-            },
-            {"MethBatProfileManifest": "gs://workspace/profiles.tsv"},
-        )
-        prepare = next(node for node in workflow.body if isinstance(node, WDL.Call)
-                       and node.name == "PrepareMethylationData")
+        filtered_bed = "gs://workspace/filtered-profile.bed.gz"
         stdlib = WDL.StdLib.Base("1.0")
-        for mode in modes:
-            for sample_list in ({}, {"SampleList": "gs://workspace/samples.tsv"}):
-                values = shared_inputs | mode | sample_list
-                bindings = WDL.values_from_json(values, workflow.available_inputs, required=workflow.required_inputs)
-                legacy_bed = mode.get("MethylationBed")
-                filtered = "gs://workspace/filtered-profile.bed.gz"
-                if legacy_bed:
-                    bindings = bindings.bind("AggregateMethBat.combined_bed", WDL.Value.Null())
-                else:
-                    bindings = bindings.bind("MethylationBed", WDL.Value.Null())
-                    bindings = bindings.bind("AggregateMethBat.combined_bed", WDL.Value.File(filtered))
-                if not sample_list:
-                    bindings = bindings.bind("SampleList", WDL.Value.Null())
-                selected = prepare.inputs["MethylationBed"].eval(bindings, stdlib)
-                self.assertIsInstance(selected, WDL.Value.File)
-                self.assertEqual(selected.value, legacy_bed or filtered)
-                selected_list = prepare.inputs["SampleList"].eval(bindings, stdlib)
-                self.assertEqual(selected_list.json, sample_list.get("SampleList"))
+        for sample_list in (None, "gs://workspace/samples.tsv"):
+            bindings = WDL.values_from_json(
+                standard_inputs | ({"SampleList": sample_list} if sample_list else {}),
+                workflow.available_inputs,
+                required=workflow.required_inputs,
+            )
+            if sample_list is None:
+                bindings = bindings.bind("SampleList", WDL.Value.Null())
+            bindings = bindings.bind("AggregateMethBat.combined_bed", WDL.Value.File(filtered_bed))
+            analysis_sample_list = aggregate.inputs["sample_list"].eval(bindings, stdlib)
+            self.assertIsInstance(analysis_sample_list, WDL.Value.File if sample_list else WDL.Value.Null)
+            self.assertEqual(analysis_sample_list.json, sample_list)
+            self.assertEqual(aggregate.inputs["min_donor_call_percent"].eval(bindings, stdlib).value, 90)
+            self.assertEqual(prepare.inputs["MethylationBed"].eval(bindings, stdlib).value, filtered_bed)
 
     def test_profile_manifest_references_reach_mqtl_as_typed_files(self):
         workflow = WDL.load(str(MQTL)).workflow
-        calls = [node for node in workflow.body if isinstance(node, WDL.Conditional)]
-        aggregate = next(
-            node for conditional in calls for node in conditional.body
-            if isinstance(node, WDL.Call) and node.name == "AggregateMethBat"
-        )
-        reader = next(
-            node for conditional in calls for node in conditional.body
-            if isinstance(node, WDL.Call) and node.name == "ReadMethBatProfileManifest"
-        )
+        calls = {node.name: node for node in workflow.body if isinstance(node, WDL.Call)}
+        aggregate = calls["AggregateMethBat"]
+        reader = calls["ReadMethBatProfileManifest"]
         self.assertIsInstance(reader.inputs["manifest_file"].type, WDL.Type.File)
         for name in ("profile_beds", "region_summaries", "variability_moments", "profile_metadata"):
             with self.subTest(name=name):
                 value_type = aggregate.inputs[name].type
                 self.assertIsInstance(value_type, WDL.Type.Array)
                 self.assertIsInstance(value_type.item_type, WDL.Type.File)
+
+    def test_regenie_exports_default_on_and_can_all_be_skipped(self):
+        workflow = WDL.load(str(MQTL)).workflow
+        stdlib = WDL.StdLib.Base("1.0")
+        for name, value_type, default in (
+            ("PrepareRegeniePhenotypes", WDL.Type.Boolean, True),
+            ("RegeniePhenotypesPerFile", WDL.Type.Int, 100),
+        ):
+            with self.subTest(name=name):
+                declaration = workflow.available_inputs[name]
+                self.assertNotIn(name, workflow.required_inputs)
+                self.assertIsInstance(declaration.type, value_type)
+                self.assertEqual(declaration.expr.eval(WDL.Env.Bindings(), stdlib).json, default)
+        export_names = {f"Export{mode}Regenie" for mode in ("Int", "Scaled", "Raw")}
+        call_names = {node.name for node in workflow.body if isinstance(node, WDL.Call)}
+        self.assertTrue(export_names.isdisjoint(call_names))
+        gate, = [
+            node for node in workflow.body
+            if isinstance(node, WDL.Conditional)
+            and any(isinstance(call, WDL.Call) and call.name in export_names for call in node.body)
+        ]
+        self.assertEqual({node.name for node in gate.body if isinstance(node, WDL.Call)}, export_names)
+        for enabled in (False, True):
+            values = WDL.Env.Bindings().bind("PrepareRegeniePhenotypes", WDL.Value.Boolean(enabled))
+            self.assertEqual(gate.expr.eval(values, stdlib).json, enabled)
+
+        outputs = {declaration.name: declaration for declaration in workflow.outputs}
+        for mode in ("Int", "Scaled", "Raw"):
+            with self.subTest(mode=mode):
+                phenotypes = outputs[f"{mode}RegeniePhenotypes"]
+                self.assertIsInstance(phenotypes.type, WDL.Type.Array)
+                self.assertIsInstance(phenotypes.type.item_type, WDL.Type.File)
+                self.assertFalse(phenotypes.type.optional)
+                bindings = WDL.Env.Bindings().bind(f"Export{mode}Regenie.Phenotypes", WDL.Value.Null())
+                self.assertEqual(phenotypes.expr.eval(bindings, stdlib).json, [])
+                shard = WDL.Value.File("gs://workspace/regenie-phenotypes.tsv")
+                enabled = bindings.bind(f"Export{mode}Regenie.Phenotypes", WDL.Value.Array(WDL.Type.File(), [shard]))
+                self.assertEqual(phenotypes.expr.eval(enabled, stdlib).json, [shard.value])
+                for suffix in ("Covariates", "TraitMap", "Batches", "ExcludedSamples", "Log"):
+                    file_type = outputs[f"{mode}Regenie{suffix}"].type
+                    self.assertIsInstance(file_type, WDL.Type.File)
+                    self.assertTrue(file_type.optional)
 
 
 BED_COLUMNS = ("#chr", "start", "end", "phenotype_id")
@@ -222,12 +271,9 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
         self.run_task("ReadMethBatProfileManifest", "unlocalized profile input", inputs | {
             "manifest_file": "gs://workspace/unlocalized.tsv",
         }, error="localiz")
-        self.run_task("ReadMethBatProfileManifest", "both profile inputs", inputs | {
-            "conflicting_inputs": True,
-        }, error="cannot be combined")
 
     @unittest.skipUnless(shutil.which("Rscript"), "requires R for reading BED headers")
-    def test_prepare_uses_supplied_samples_or_all_bed_donors(self):
+    def test_prepare_infers_analysis_donors_from_filtered_bed(self):
         rscript_path = shutil.which("Rscript")
         probe = subprocess.run(
             [rscript_path, "--vanilla", "-e", "quit(status = !requireNamespace('data.table', quietly = TRUE))"],
@@ -238,7 +284,6 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
         bed = self.write_rows("profile's donor betas.bed.gz", BED_COLUMNS + ("sample_id", "donor2", 'donor"3'), [
             ("chr2", 10, 20, "chr2:10-20", 0.3, 0.5, 0.2),
         ])
-        samples = self.write_rows("analysis donor's list.tsv", ("sample_id",), [("donor2",)])
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         rscript = bin_dir / "Rscript"
@@ -251,6 +296,7 @@ args = sys.argv[1:]
 if "/tmp/PrepareMethylation.R" not in args:
     rscript = {shutil.which("Rscript")!r}
     os.execv(rscript, [rscript, *args])
+assert args[args.index("--MissingnessThreshold") + 1] == "100"
 sample_list = Path(args[args.index("--SampleList") + 1])
 Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
 """)
@@ -263,11 +309,6 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
             "disk_space": 20,
             "num_threads": 2,
         }
-        supplied = self.run_task("PrepareMethylationData", "provided samples", inputs | {
-            "SampleList": self.cloud(samples),
-        }, env=env)
-        self.assertEqual((supplied / "passed-samples.tsv").read_text(), samples.read_text())
-
         inferred = self.run_task("PrepareMethylationData", "inferred samples", inputs, env=env)
         # Compare how the preparation script reads the inferred IDs and the original BED header.
         plain_bed = self.root / "original.bed"
@@ -285,9 +326,6 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
         )
         self.run_task("PrepareMethylationData", "unlocalized profile BED", inputs | {
             "MethylationBed": "gs://workspace/unlocalized.bed.gz",
-        }, env=env, error="localiz")
-        self.run_task("PrepareMethylationData", "unlocalized sample list", inputs | {
-            "SampleList": "gs://workspace/unlocalized.samples.tsv",
         }, env=env, error="localiz")
 
     def metadata(self, chromosome, label, manifest, donor_count=4, **updates):
@@ -344,10 +382,6 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
         self.run_task("ValidateMethBatProfileMetadata", "unknown scale", validation | {
             "profile_metadata": [self.cloud(unknown), validation["profile_metadata"][1]],
         }, error="moments_scale")
-
-        self.run_task("ValidateMethBatProfileMetadata", "both modes", validation | {
-            "legacy_bed_supplied": True,
-        }, error="choose either")
 
         replacement = self.write_rows(
             "different donors.tsv", ("identifier", "filename"),
@@ -431,7 +465,19 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
             moments.append(self.write_rows(f"{chromosome} moments.tsv.gz", MOMENT_COLUMNS, moment_rows))
         return beds, moments
 
-    def filter_inputs(self, chromosomes, donors, beds, moments, retained):
+    def fit_statistics(self, moments, candidates):
+        rows = []
+        for shard in moments:
+            with gzip.open(shard, "rt", newline="") as source:
+                reader = csv.reader(source, delimiter="\t")
+                next(reader)
+                for row in reader:
+                    candidate = int(row[0] in candidates)
+                    rows.append((*row, candidate, candidate, 1, "passed" if candidate else "below_cutoff"))
+        columns = MOMENT_COLUMNS + ("variability_passed", "passed", "donor_call_rate_passed", "status")
+        return self.write_rows("fit statistics.tsv.gz", columns, rows)
+
+    def filter_inputs(self, chromosomes, donors, beds, moments, retained, fit_statistics, *, cutoff=0):
         return {
             "profile_beds": [self.cloud(file) for file in beds],
             "variability_moments": [self.cloud(file) for file in moments],
@@ -439,6 +485,8 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
             "donor_count": len(donors),
             "fit_status": "fitted",
             "retained_bed": self.cloud(retained),
+            "fit_statistics": self.cloud(fit_statistics),
+            "min_donor_call_percent": cutoff,
             "prefix": "selected regions",
             "docker_image": "test-driver-image",
         }
@@ -460,7 +508,8 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
         retained = self.write_rows("retained's.bed.gz", BED_COLUMNS, [
             ("chr10", 200, 300, "chr10:200-300"), ("chr2", 1, 101, "chr2:1-101"),
         ])
-        inputs = self.filter_inputs(chromosomes, donors, beds, moments, retained)
+        fit_statistics = self.fit_statistics(moments, {"chr2:1-101", "chr10:200-300"})
+        inputs = self.filter_inputs(chromosomes, donors, beds, moments, retained, fit_statistics)
         output = self.run_task("FilterMethBatCombinedProfiles", "filter", inputs)
         rows = self.assert_filtered_bed(output, donors, [("chr2", 1, 101), ("chr10", 200, 300)])
         with gzip.open(beds[0], "rt") as handle:
@@ -489,6 +538,57 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
             "retained_bed": "gs://workspace/unlocalized.tsv.gz",
         }, error="localiz")
 
+        self.run_task("FilterMethBatCombinedProfiles", "unlocalized fit statistics", inputs | {
+            "fit_statistics": "gs://workspace/unlocalized.tsv.gz",
+        }, error="localiz")
+
+    def test_filter_applies_inclusive_call_rate_after_donor_selection(self):
+        chromosomes = ["chr2", "chr10"]
+        donors = ("d1", "d2", "d3", "d4", "d5")
+        beds, moments = self.profile_shards(chromosomes, donors, [
+            [(1, 101, (0.15, "NA", "NA", 0.58, "NA")), (120, 220, (0.21, "NA", 0.39, "NA", 0.48))],
+            [(1, 101, (0.33, 0.45, 0.48, 0.52, 0.64)), (200, 300, (0.17, 0.50, 0.61, 0.80, 0.82))],
+        ])
+        candidates = [
+            ("chr2", 1, 101, "chr2:1-101"),
+            ("chr2", 120, 220, "chr2:120-220"),
+            ("chr10", 200, 300, "chr10:200-300"),
+        ]
+        retained = self.write_rows("variance candidates.bed.gz", BED_COLUMNS, candidates)
+        fit_statistics = self.fit_statistics(moments, {row[3] for row in candidates})
+        sample_list = self.write_rows(
+            "analysis donor's list.tsv", ("SampleID",), [("d4.meth_region_stats",), ("d2",)],
+        )
+        inputs = self.filter_inputs(chromosomes, donors, beds, moments, retained, fit_statistics, cutoff=50)
+        inputs["sample_list"] = self.cloud(sample_list)
+        output = self.run_task("FilterMethBatCombinedProfiles", "donor selection", inputs)
+
+        # The first region passes with 1/2 selected donors despite only 2/5 profiled donors.
+        # The second region fails with 0/2 selected donors despite 3/5 profiled donors.
+        rows = self.assert_filtered_bed(output, ("d4", "d2"), [("chr2", 1, 101), ("chr10", 200, 300)])
+        self.assertEqual([row[4:] for row in rows], [["0.58", "NA"], ["0.8", "0.5"]])
+        with gzip.open(output / "selected regions.retained-regions.bed.gz", "rt", newline="") as source:
+            header, *rows = csv.reader(source, delimiter="\t")
+            self.assertEqual(header, list(BED_COLUMNS))
+            self.assertEqual([row[3] for row in rows], ["chr2:1-101", "chr10:200-300"])
+        with gzip.open(output / "selected regions.variability.tsv.gz", "rt", newline="") as source:
+            rows = list(csv.DictReader(source, delimiter="\t"))
+        observed = {
+            row["region_id"]: (
+                row["n_observed"], row["analysis_n_observed"], row["analysis_donor_count"],
+                row["donor_call_rate_passed"], row["passed"], row["status"],
+            ) for row in rows
+        }
+        self.assertEqual(observed, {
+            "chr2:1-101": ("2", "1", "2", "1", "1", "passed"),
+            "chr2:120-220": ("3", "0", "2", "0", "0", "below_donor_call_rate"),
+            "chr10:1-101": ("5", "NA", "2", "NA", "0", "below_cutoff"),
+            "chr10:200-300": ("5", "2", "2", "1", "1", "passed"),
+        })
+        self.run_task("FilterMethBatCombinedProfiles", "unlocalized sample list", inputs | {
+            "sample_list": "gs://workspace/unlocalized.samples.tsv",
+        }, error="localiz")
+
     @unittest.skipUnless(os.environ.get("METHBAT_REAL") == "1", "requires scrapper 1.8.0")
     def test_real_variability_fit_selects_regions_on_both_chromosomes(self):
         chromosomes = ["chr2", "chr10"]
@@ -508,7 +608,7 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
                 # Calibration rows contribute to the trend but fail the separate donor call-rate cutoff.
                 profiles = ((low, high) * 100)[:189] + ("NA",) * 11
                 regions.append((start, start + 1000, profiles))
-            # Same large variance. One passes the default 95% call-rate threshold, one fails it.
+            # Same large variance. One passes a 95% call-rate threshold, one fails it.
             spread = math.sqrt(1.8 * 199 / 200)
             mean = -1.25 if index == 0 else 0.0
             low, high = (1 / (1 + 2 ** -(mean + sign * spread)) for sign in (-1, 1))
@@ -524,6 +624,7 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
             "chromosome_moments": [self.cloud(file) for file in moments],
             "chromosome_count": len(chromosomes),
             "donor_count": len(donors),
+            "min_donor_call_percent": 0,
             "docker_image": "test-methbat-image",
             "preemptible_tries": 0,
         })
@@ -531,7 +632,9 @@ Path("passed-samples.tsv").write_bytes(sample_list.read_bytes())
         retained = fitted / "variable_regions.bed.gz"
         filtered = self.run_task(
             "FilterMethBatCombinedProfiles", "filter real pass set",
-            self.filter_inputs(chromosomes, donors, beds, moments, retained),
+            self.filter_inputs(
+                chromosomes, donors, beds, moments, retained, fitted / "variability.tsv.gz", cutoff=95,
+            ),
         )
         self.assert_filtered_bed(filtered, donors, expected)
 
