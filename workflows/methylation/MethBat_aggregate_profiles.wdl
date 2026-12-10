@@ -1,7 +1,6 @@
 version 1.0
 
 import "MethBat_jointseg_merge_files.wdl" as aggregation alias RuntimeAttr as MergeRuntimeAttr
-import "MethBat_profile_segments.wdl" as profiles
 
 workflow MethBatAggregateProfiles {
     input {
@@ -33,12 +32,12 @@ workflow MethBatAggregateProfiles {
             docker_image = docker_image
     }
 
-    call profiles.FitMethBatVariability {
+    call FitMethBatVariability {
         input:
             chromosome_moments = variability_moments,
             chromosome_count = length(ValidateMethBatProfileMetadata.validated_chromosomes),
             donor_count = ValidateMethBatProfileMetadata.donor_count,
-            min_variability_donor_call_percent = min_donor_call_percent,
+            min_donor_call_percent = min_donor_call_percent,
             docker_image = docker_image,
             preemptible_tries = 3
     }
@@ -72,6 +71,52 @@ workflow MethBatAggregateProfiles {
         File variability_statistics = FitMethBatVariability.statistics
         String variability_fit_status = FitMethBatVariability.fit_status
         File? variable_regions_bed = FitMethBatVariability.retained_bed
+    }
+}
+
+task FitMethBatVariability {
+    input {
+        Array[File] chromosome_moments
+        Int chromosome_count
+        Int donor_count
+        Int min_donor_call_percent = 95
+        String docker_image
+        Int preemptible_tries
+    }
+
+    command <<<
+        set -euo pipefail
+        stage=fit_methbat_variability
+        printf 'stage=%s start_time=%s dimensions=chromosomes:%s,donors:%s outputs=variability.tsv.gz,variability-fit-status.txt optional_outputs=variable_regions.bed.gz\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}" "~{donor_count}"
+        if [[ ~{length(chromosome_moments)} -ne ~{chromosome_count} || ~{chromosome_count} -lt 1 ]]; then
+            printf 'ERROR: expected one variability statistics file per chromosome\n' >&2
+            exit 1
+        fi
+        Rscript --vanilla /opt/conda/bin/methbat_filter_variability.R \
+            --stats-list '~{write_lines(chromosome_moments)}' \
+            --output variability.tsv.gz \
+            --fit-status variability-fit-status.txt \
+            --retained-bed variable_regions.bed.gz \
+            --donor-count "~{donor_count}" \
+            --min-donor-call-percent "~{min_donor_call_percent}"
+        read -r fit_status < variability-fit-status.txt
+        printf 'stage=%s completion_time=%s dimensions=chromosomes:%s fit_status=%s outputs=variability.tsv.gz,variability-fit-status.txt optional_outputs=variable_regions.bed.gz\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{chromosome_count}" "$fit_status"
+    >>>
+
+    output {
+        File statistics = "variability.tsv.gz"
+        String fit_status = read_string("variability-fit-status.txt")
+        File? retained_bed = "variable_regions.bed.gz"
+    }
+
+    runtime {
+        cpu: 1
+        memory: "16 GB"
+        disks: "local-disk 50 SSD"
+        preemptible: preemptible_tries
+        docker: docker_image
     }
 }
 

@@ -114,7 +114,7 @@ def embedded(label):
 
 
 def test_staging_contig_aliases():
-    profile_source = DESCRIPTOR.with_name("MethBat_profile_segments.wdl").read_text()
+    profile_source = DESCRIPTOR.with_name("MethBat_profile_chromosome.wdl").read_text()
     profile_batch = re.search(r"<<'PYTHON_BATCH'\n(.*?)\nPYTHON_BATCH\n", profile_source, re.S)[1]
     cases = (
         ("chr21", "chr21", "ok", "chr21\t10\t11\t50\n", None),
@@ -179,7 +179,7 @@ class Token:
         return "test-token"
 profile_stage.time.sleep = lambda seconds: None
 profile_stage.stage_track(sys.argv[1], sys.argv[2], Path(sys.argv[3]), "test-billing",
-                          Token(), True, None, build_index=False)
+                          Token(), True, {10})
 """
         for staging in ("joint", "standalone"):
             for requested, available, index_status, data, alternate in cases:

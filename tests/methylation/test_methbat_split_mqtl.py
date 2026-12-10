@@ -33,6 +33,16 @@ class SplitWorkflowContractTest(unittest.TestCase):
             self.assertIsInstance(workflow.available_inputs[name].type, WDL.Type.File)
         for name in ("profile_bed", "region_summary", "variability_moments", "profile_metadata"):
             self.assertIsInstance(workflow.effective_outputs[name], WDL.Type.File)
+        legacy_inputs = {"cohort_cpg_masks", "shared_cpg_masks",
+                         "min_variability_donor_call_percent", "filter_variable_regions"}
+        self.assertTrue(legacy_inputs.isdisjoint(binding.name for binding in workflow.available_inputs))
+        self.assertFalse((WDLS / "MethBat_profile_segments.wdl").exists())
+        profile_tasks = {task.name for task in WDL.load(str(PROFILE)).tasks}
+        self.assertEqual(profile_tasks, {
+            "PrepareProfileInputs", "ProfileSegmentBatch", "GatherSegmentProfiles", "WriteProfileMetadata",
+        })
+        aggregate_tasks = {task.name for task in WDL.load(str(AGGREGATE)).tasks}
+        self.assertIn("FitMethBatVariability", aggregate_tasks)
 
     def test_mqtl_inputs_accept_legacy_or_methbat_file_mode(self):
         workflow = WDL.load(str(MQTL)).workflow
@@ -88,7 +98,7 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tasks = {
             task.name: task
-            for wdl in (PROFILE, AGGREGATE, WDLS / "MethBat_profile_segments.wdl")
+            for wdl in (PROFILE, AGGREGATE)
             for task in WDL.load(str(wdl)).tasks
         }
 

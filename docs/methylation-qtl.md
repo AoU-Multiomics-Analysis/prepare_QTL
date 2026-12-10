@@ -191,54 +191,17 @@ The output directory has separate `combined_methyl/` and `asm/` folders, with
 the merged bedGraphs, masks, summaries and region counts. The run manifest
 records settings and SHA-256 digests of the WDL, input files and outputs.
 
-## Donor profiles for MethBat segments
-
-Use [`MethBat_profile_segments`](../workflows/methylation/MethBat_profile_segments.wdl) to quantify fitted segments from a completed joint segmentation. Supply the combined methylation bedGraph, the segmentation CpG masks, and the original sample manifest. Each row must have a unique donor identifier and BED prefix. Both workflows reject repeated prefixes before staging. Both also check for chromosome aliases when an indexed chromosome query returns no rows. A mismatch such as `chr21` and `21` stops the task. The profile uses the same segment coordinates for combined methylation and ASM.
-
-The profiler requires fractional bedGraph scores on a 0–1 scale. It recognizes the score-unit header and the MethBat 0.17 version header. For an older file without either header, set `unversioned_bedgraph_score_units` to `fraction` only if you know its scale. [`MethBat_jointseg_merge`](../workflows/methylation/MethBat_jointseg_merge.wdl) rejects mixes of fractional and percentage scores in a track. Its `unversioned_bedgraph_score_units` input declares the scale of nonempty input bedGraphs that have no unit metadata.
-
-To enable custom profiling, set `weighted_profile_image` to a published image that contains `methbat_weighted_profile` version 3 or later. The default cutoffs are four reads per combined CpG, four reads on each haplotype at a matched CpG, and one qualifying CpG per segment and donor. Set `min_combined_depth`, `min_haplotype_depth`, and `min_profile_cpgs` to change these cutoffs.
-
-The per-donor batch table reports raw read-weighted methylation. Divide the total methylated count by the total read count across qualifying CpGs. The batch table reports this value as a percentage in `combined_weighted_raw_pp`. It also reports qualifying CpG counts, methylated and unmethylated counts, and median combined depth. Estimates with too few qualifying CpGs are `NA`. The former smoothed estimate columns are removed.
-
-For ASM, a matched CpG is a site in a donor and segment that meets the read-depth cutoff on both haplotypes. At each matched CpG, subtract the raw hap1 methylation fraction from hap2. Average the site differences with equal weights. The batch table reports the signed difference in `asm_delta_pp` and its magnitude in `asm_abs_delta_pp`, both in percentage points. It also reports the number of matched CpGs, total reads on each haplotype at those sites, and mean reads per matched CpG on each haplotype. The haplotype-specific read-weighted columns are coverage diagnostics. Align haplotypes to a common allele before comparing signed differences across donors.
-
-`asm_fishers_pvalue` is the exploratory two-sided Fisher test on pooled haplotype counts from the input BED. Model-mode BEDs supply estimated counts. Different haplotype depth patterns across CpGs can affect this test, and one read can contribute at several CpGs. The paired ASM estimate has a different calculation.
-
-The per-chromosome `.profile.bed.gz` and `.asm_profile.bed.gz` contain raw combined methylation and the absolute ASM difference, respectively. Both use a 0–1 scale. Across donors with matches, the region summary reports the median matched CpG count, median total reads, and median of the per-donor mean depths for each haplotype.
-
-### Share the segmentation CpG mask with profiling
-
-The chromosome and genome-wide workflows use MethBat 0.17.0 for the legacy pileup BEDs. They write one CpG mask per chromosome. The mask contains the combined CpGs that have positive exported read depth in at least 90% of manifest donors and pass any configured cohort median-depth cutoff. The mask records the eligible CpGs before MethBat fits segment boundaries. If you override the default joint segmentation image, use one with `methbat_cpg_mask` version 3 or later.
-
-Set `min_cohort_median_depth` to apply the optional cohort filter. For each CpG, the workflow counts a donor with no exported row as zero depth. For an even number of donors, it averages the two middle depths. If none of the staged combined pileups has a row for the requested chromosome, segmentation reports an input error before it checks depth.
-
-Pass the genome-wide workflow's `segmentation_cpg_masks` output to the input of the same name in the standalone profiler. For separate chromosome jobs, collect the `segmentation_cpg_mask` BEDs into an array. The profiler uses the mask on the combined, hap1, and hap2 tracks. ASM uses the masked sites that pass the depth cutoff on both haplotypes.
-
-For combined methylation, each donor must meet `min_combined_depth` at `min_shared_cpg_coverage_percent` of the masked CpGs in that segment. The defaults are at least 4 reads at 80% of the sites. The workflow reports `NA` below the threshold or if the segment has no masked sites. The `min_profile_cpgs` cutoff also applies.
-
-At each covered CpG, divide methylated reads by total reads, then average these fractions with equal weights. The batch table reports the percentage as `combined_equal_raw_pp`, the count of covered CpGs, and the total number of masked CpGs in the region.
-
-For older runs, the standalone workflow also accepts the former `shared_cpg_masks` and `cohort_cpg_masks` inputs.
-
-### Filter regions by donor variability
-
-Set `filter_variable_regions` to `true` and supply CpG masks. Set `weighted_profile_image` to a published image with `methbat_weighted_profile` version 3 or later, scrapper 1.8.0, and fit-status support. The filter uses the raw combined estimates from the selected profile mode. It requires more than five retained CpGs per kb and at least two donor values.
-
-The workflow fits one `scrapper::fitVarianceTrend()` LOWESS curve across the selected chromosomes. For the fit, it clips raw estimates to 0.5–99.5% and takes the absolute logit. The bound keeps the logit finite and is the same at every read depth. The profiles and summaries retain raw values from 0% to 100%. The region score is the observed folded-logit variance divided by its mean. The workflow divides the fitted variance by that same mean.
-
-A region passes the variability filter when its score exceeds `trend * (1 + 3 * spread / sqrt(n_observed))`. The spread is 1.4826 times the inverse-density-weighted median of `abs(observed_variance / fitted_variance - 1)` among regions with a transformed mean above 0.1 and a positive fitted variance. [scrapper reference manual](https://bioc-release.r-universe.dev/scrapper/doc/manual.html#fitVarianceTrend)
-
-After fitting, the workflow also requires a value for at least `min_variability_donor_call_percent` of manifest donors. The default is 95%. Set this input to 0 to select regions by variability alone.
-
-`variability_statistics` reports the input moments, trend, cutoff, and separate pass flags for variability and donor call rate. When `variability_fit_status` is `fitted`, `variable_regions_bed` lists the regions that pass both filters. A fitted trend with zero passing regions produces a header-only BED. The status is `insufficient_trend_data` or `insufficient_calibration_data` if the cutoff cannot be calculated. In those cases, the statistics and profiles are available and `variable_regions_bed` is absent.
-
 ## MethBat chromosome profiles and mQTL preparation
 
 Run [`MethBat_profile_chromosome`](../workflows/methylation/MethBat_profile_chromosome.wdl)
 once per chromosome in Terra. Use a fitted combined bedGraph and its
 segmentation CpG mask from the same joint segmentation. Use the same donor
-manifest and profiling settings for every chromosome.
+manifest and profiling settings for every chromosome. The manifest must have
+unique donor IDs and pb-CpG-tools BED prefixes.
+
+Replace Terra configurations for the retired `MethBat_profile_segments`
+workflow with `MethBat_profile_chromosome`. Supply one
+`segmentation_cpg_mask` per run and set the cohort call rate in `prepare_mQTL`.
 
 | Profiler input | Terra value |
 | --- | --- |
@@ -250,15 +213,34 @@ manifest and profiling settings for every chromosome.
 
 For profiles on merged regions, use `combined_methyl_adjacent_bedgraph_gz` and
 `combined_methyl_adjacent_segmentation_cpg_mask` from the same chromosome run.
-Supply the combined bedGraph on the 0–1 fraction scale. The profiler uses the
-combined regions for both donor combined methylation and donor ASM.
+A CpG in the native segmentation mask has positive combined read depth in at
+least 90% of the manifest donors and passes any cohort median-depth cutoff.
+For merged regions, use the matching merged mask to preserve the
+CpGs from the original fitted intervals.
 
-The workflow uses equal CpG weights for combined methylation. The defaults
-require at least four reads at 80% of a segment's masked CpGs per donor.
-It returns the combined and absolute ASM donor matrices, detailed donor batch
-tables, a region summary, and the small folded-logit moments and provenance
-tables. The moments contain the number of donors with a value, retained CpG
-count, and the mean and variance used to fit the cohort trend.
+Use a combined bedGraph with fractional scores on the 0–1 scale. The profiler
+recognizes score-unit metadata and the MethBat 0.17 version header. For a
+BEDGraph with neither header, set `unversioned_bedgraph_score_units` to
+`fraction` after you verify the score scale.
+
+The profiler uses the combined regions for both phenotypes. It averages the
+raw methylation fractions at qualifying CpGs with equal weights and reports
+the percentage in `combined_equal_raw_pp`. The defaults require at least
+four combined reads at 80% of the masked CpGs and at least one qualifying
+CpG per donor and region. The profiler reports `NA` when these criteria fail.
+
+For ASM, the profiler subtracts the hap1 fraction from the hap2 fraction
+at each masked CpG with at least four reads on each haplotype by default.
+It averages those differences with equal weights. The batch tables report
+the signed result in `asm_delta_pp` and its magnitude in `asm_abs_delta_pp`.
+Align haplotypes to a common allele before comparing signed differences across
+donors. The batch tables also report read depth and pooled-count diagnostics.
+
+The workflow writes combined and absolute ASM donor matrices on the 0–1
+scale, detailed donor batch tables, a region summary, and provenance. It
+also writes one moments row per fitted region. The row records the number
+of donors with an estimate, the retained CpG count, and the mean and variance
+for the cohort trend. Profiling keeps all fitted regions.
 
 Run [`prepare_mQTL`](../workflows/methylation/prepare_mQTL.wdl) once for the
 cohort. For MethBat mode, use the following inputs and leave `MethylationBed`
@@ -279,9 +261,16 @@ A chromosome with no fitted intervals has no profile output.
 | `AdditionalCovariates` | Optional existing genotype, technical, or other covariate table. |
 
 The workflow checks chromosome identity and cohort provenance, merges the
-region summaries, and fits one scrapper trend across the selected
-chromosomes. It applies the variability and donor call-rate filters and
-passes the combined matrix of retained regions to the existing mQTL steps.
+region summaries, and fits one scrapper trend across the selected chromosomes.
+The trend uses the absolute logits of combined estimates clipped to
+0.5–99.5%. A region must have more than five retained CpGs per kb and at
+least two donor estimates to enter the fit. The fit uses
+the variance divided by the mean and the residual spread to set the cutoff.
+[scrapper reference manual](https://bioc-release.r-universe.dev/scrapper/doc/manual.html#fitVarianceTrend)
+
+The workflow applies the variability and donor call-rate filters and passes
+the combined matrix of retained regions to the existing mQTL steps. Set
+`MethBatMinDonorCallPercent` to 0 to select regions by variability alone.
 `MethBatMergedRegionSummary` summarizes all fitted regions.
 `MethBatFilteredBed`, `MethBatVariabilityStatistics`,
 `MethBatVariabilityFitStatus`, and `MethBatVariableRegionsBed` expose the
