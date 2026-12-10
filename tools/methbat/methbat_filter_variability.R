@@ -3,10 +3,11 @@
 stats_types <- c(
     region_id = "character", chrom = "character", start = "integer",
     end = "integer", retained_cpgs = "integer", n_observed = "integer",
-    transformed_mean = "numeric", transformed_variance = "numeric"
+    signed_m_mean = "numeric", signed_m_variance = "numeric"
 )
 min_density <- 0.005
-min_fit_mean <- 0.1
+# Preserve one natural-log unit of smoothing width on the log2 M-value axis.
+min_trend_width <- 1 / log(2)
 spread_scale <- 1.4826
 cutoff_multiplier <- 3
 
@@ -78,15 +79,15 @@ read_stats <- function(path) {
         }
     )
     if (!identical(names(stats), names(stats_types))) {
-        stop("Unexpected region statistics header in ", path, call. = FALSE)
+        stop("Expected signed log2 M-value region statistics in ", path, call. = FALSE)
     }
     id_columns <- c("region_id", "chrom", "start", "end", "retained_cpgs", "n_observed")
     if (anyNA(stats[id_columns]) ||
         any(!nzchar(stats$region_id) | !nzchar(stats$chrom) |
             stats$start < 0L | stats$end <= stats$start |
             stats$retained_cpgs < 0L | stats$n_observed < 0L) ||
-        any(is.infinite(stats$transformed_mean) | is.infinite(stats$transformed_variance)) ||
-        any(stats$transformed_mean < 0 | stats$transformed_variance < 0, na.rm = TRUE)) {
+        any(is.infinite(stats$signed_m_mean) | is.infinite(stats$signed_m_variance)) ||
+        any(stats$signed_m_variance < 0, na.rm = TRUE)) {
         stop("Invalid region statistics in ", path, call. = FALSE)
     }
     stats
@@ -97,10 +98,9 @@ score_variability <- function(stats, donor_count, min_donor_call_percent) {
     stats <- stats |>
         dplyr::mutate(
             cpgs_per_kb = 1000 * retained_cpgs / (end - start),
-            # The public MetaFORA filter uses variance divided by mean.
             variability_score = dplyr::if_else(
-                n_observed >= 2L & transformed_mean > 0,
-                transformed_variance / transformed_mean, NA_real_
+                n_observed >= 2L & is.finite(signed_m_mean) & is.finite(signed_m_variance),
+                signed_m_variance, NA_real_
             ),
             trend = NA_real_,
             cutoff = NA_real_,
@@ -115,13 +115,10 @@ score_variability <- function(stats, donor_count, min_donor_call_percent) {
             donor_call_rate_passed = as.integer(n_observed >= required_donors)
         )
     eligible <- stats$status == "insufficient_trend_data"
-    means <- stats$transformed_mean[eligible]
-    scores <- stats$variability_score[eligible]
-    variances <- stats$transformed_variance[eligible]
+    means <- stats$signed_m_mean[eligible]
+    variances <- stats$variability_score[eligible]
 
-    training <- means > min_fit_mean
-    if (sum(training) < 3L || length(unique(means[training])) < 2L ||
-        !any(scores[training] > 0)) {
+    if (length(means) < 3L || length(unique(means)) < 2L || !any(variances > 0)) {
         message("WARNING: Too few informative regions for the scrapper variability trend")
         return(list(stats = stats, fit_status = "insufficient_trend_data"))
     }
@@ -129,8 +126,8 @@ score_variability <- function(stats, donor_count, min_donor_call_percent) {
     require_variability_runtime()
     fit <- tryCatch(
         scrapper::fitVarianceTrend(
-            means, variances, mean.filter = TRUE, min.mean = min_fit_mean,
-            transform = TRUE, use.min.width = TRUE, min.width = 1,
+            means, variances, mean.filter = FALSE,
+            transform = TRUE, use.min.width = TRUE, min.width = min_trend_width,
             min.window.count = 200L, num.threads = 1L
         ),
         error = function(error) {
@@ -143,30 +140,31 @@ score_variability <- function(stats, donor_count, min_donor_call_percent) {
         any(!is.finite(fitted_variance) | fitted_variance < 0)) {
         stop("The scrapper variability fit returned invalid values", call. = FALSE)
     }
-    calibration <- training & fitted_variance > 0
+    calibration <- fitted_variance > 0
     if (sum(calibration) < 3L || length(unique(means[calibration])) < 2L) {
         message("WARNING: Too few positive fitted variances to calibrate the scrapper trend")
         return(list(stats = stats, fit_status = "insufficient_calibration_data"))
     }
 
-    # Keep the MethBat residual-ratio cutoff while changing the trend estimator.
-    log_mean <- log(means[calibration])
-    density <- stats::density(log_mean, from = min(log_mean), to = max(log_mean))
-    weights <- 1 / stats::approx(density$x, density$y, xout = log_mean)$y
+    # Give sparse parts of the signed M-value mean distribution more weight.
+    calibration_means <- means[calibration]
+    density <- stats::density(
+        calibration_means, from = min(calibration_means), to = max(calibration_means)
+    )
+    weights <- 1 / stats::approx(density$x, density$y, xout = calibration_means)$y
     ratio_error <- abs(variances[calibration] / fitted_variance[calibration] - 1)
     spread <- spread_scale * limma::weighted.median(ratio_error, weights / mean(weights))
     if (length(spread) != 1L || !is.finite(spread) || spread < 0) {
         stop("The scrapper variability fit returned an invalid residual spread", call. = FALSE)
     }
     indices <- which(eligible)
-    trend <- fitted_variance / means
-    cutoff <- trend * (1 + cutoff_multiplier * spread / sqrt(stats$n_observed[indices]))
+    cutoff <- fitted_variance * (1 + cutoff_multiplier * spread / sqrt(stats$n_observed[indices]))
     if (any(!is.finite(cutoff))) {
         stop("The scrapper variability fit returned a nonfinite cutoff", call. = FALSE)
     }
-    passes_variability <- scores > cutoff
+    passes_variability <- variances > cutoff
     passes_call_rate <- stats$donor_call_rate_passed[indices] == 1L
-    stats$trend[indices] <- trend
+    stats$trend[indices] <- fitted_variance
     stats$cutoff[indices] <- cutoff
     stats$variability_passed[indices] <- as.integer(passes_variability)
     stats$passed[indices] <- as.integer(passes_variability & passes_call_rate)

@@ -175,12 +175,12 @@ try:
     header = (
         "chromosome", "manifest_sha256", "donor_count", "min_combined_depth",
         "min_haplotype_depth", "min_profile_cpgs", "min_shared_cpg_coverage_percent",
-        "weighted_profile_image",
+        "weighted_profile_image", "moments_scale",
     )
     row = (
         read_value(args.chromosome_list), digest.hexdigest(), args.donor_count,
         args.min_combined_depth, args.min_haplotype_depth, args.min_profile_cpgs,
-        args.min_shared_cpg_coverage_percent, read_value(args.image_list),
+        args.min_shared_cpg_coverage_percent, read_value(args.image_list), "signed_log2_odds",
     )
     with Path("profile_metadata.tsv").open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output, delimiter="\t", lineterminator="\n")
@@ -993,7 +993,7 @@ import csv
 from contextlib import ExitStack
 from dataclasses import dataclass
 import gzip
-from math import fsum, isfinite, log, log1p
+from math import fsum, isfinite, log2
 import os
 from pathlib import Path
 import resource
@@ -1027,7 +1027,7 @@ WEIGHTED_SUMMARY_FIELDS = (
 )
 VARIABILITY_FIELDS = (
     "region_id", "chrom", "start", "end", "retained_cpgs", "n_observed",
-    "transformed_mean", "transformed_variance",
+    "signed_m_mean", "signed_m_variance",
 )
 VARIABILITY_SUFFIX = ".variability_moments.tsv"
 MIN_LOGIT_METHYLATION_FRACTION = 0.005
@@ -1176,14 +1176,15 @@ def weighted_metrics(row, shared_count):
     methyl = None if methyl is None else methyl / 100
     delta = None if delta is None else delta / 100
     summary_metrics = (methyl, coverage, cpgs, delta, methyl is None and delta is None)
-    transformed = None
+    signed_m = None
     if methyl is not None:
         # Use the same finite logit bound for every donor, regardless of read depth.
-        minor = max(min(methyl, 1 - methyl), MIN_LOGIT_METHYLATION_FRACTION)
-        transformed = log1p(-minor) - log(minor)
+        clipped = max(MIN_LOGIT_METHYLATION_FRACTION,
+                      min(1 - MIN_LOGIT_METHYLATION_FRACTION, methyl))
+        signed_m = log2(clipped / (1 - clipped))
     hap1_depth = hap1_reads / asm_cpgs if asm_cpgs else 0
     hap2_depth = hap2_reads / asm_cpgs if asm_cpgs else 0
-    return summary_metrics, transformed, asm_cpgs, hap1_reads, hap2_reads, hap1_depth, hap2_depth
+    return summary_metrics, signed_m, asm_cpgs, hap1_reads, hap2_reads, hap1_depth, hap2_depth
 
 
 def quantile(values, fraction):
@@ -1248,7 +1249,7 @@ def gather(regions, shards, prefix, shared_counts):
                 if len(counts_row) != 2 or counts_row[0] != region_id or not counts_row[1].isdecimal():
                     raise ValueError(f"{shared_counts}: invalid shared CpG count for {region_id}")
                 shared_count = int(counts_row[1])
-                group, transformed, *support = zip(*(weighted_metrics(row, shared_count) for row in rows))
+                group, signed_m_values, *support = zip(*(weighted_metrics(row, shared_count) for row in rows))
                 extra = tuple(quantile(sorted(value for value in values if value > 0), .50)
                               for values in support) + (shared_count,)
                 region = (chrom, start, end, region_id)
@@ -1257,7 +1258,7 @@ def gather(regions, shards, prefix, shared_counts):
                 label = "Methylated" if fitted >= .8 else "Unmethylated" if fitted <= .2 else "Intermediate"
                 summary.writerow((region_id, chrom, start, end, end - start, label,
                                   *map(field, summarize(group)), fitted, *map(field, extra)))
-                observed = [value for value in transformed if value is not None]
+                observed = [value for value in signed_m_values if value is not None]
                 mean = fmean(observed) if observed else None
                 var = fsum((value - mean) ** 2 for value in observed) / (len(observed) - 1) if len(observed) > 1 else None
                 variability.writerow((region_id, chrom, start, end, shared_count, len(observed), field(mean), field(var)))

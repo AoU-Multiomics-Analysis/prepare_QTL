@@ -2,7 +2,7 @@
 
 import csv
 import gzip
-from math import comb, log
+from math import comb, log2
 import os
 from pathlib import Path
 import shutil
@@ -110,7 +110,8 @@ from pathlib import Path
 import sys
 
 args = sys.argv[1:]
-assert args[:2] == ["--vanilla", "/opt/conda/bin/methbat_filter_variability.R"], args
+assert args[:2] == ["--vanilla", "-"], args
+assert "score_variability" in sys.stdin.read()
 options = dict(zip(args[2::2], args[3::2]))
 assert options["--donor-count"] == "3200", options
 assert options["--min-donor-call-percent"] in ("95", "90"), options
@@ -443,8 +444,8 @@ for pos, methylated, unmethylated in rows:
         with (out / "shared.variability_moments.tsv").open() as handle:
             first, second, _ = list(csv.DictReader(handle, delimiter="\t"))
         self.assertEqual(first["retained_cpgs"], "5")
-        self.assertAlmostEqual(float(first["transformed_mean"]),
-                               sum(abs(log(beta / (1 - beta))) for beta in equal_betas) / 2)
+        self.assertAlmostEqual(float(first["signed_m_mean"]),
+                               sum(log2(beta / (1 - beta)) for beta in equal_betas) / 2)
         self.assertEqual(second["n_observed"], "0")
 
     def test_segmentation_mask_requires_matching_chromosome_and_cohort_metadata(self):
@@ -581,13 +582,13 @@ for pos, methylated, unmethylated in rows:
             first, second, third = csv.DictReader(handle, delimiter="\t")
         self.assertEqual([row["retained_cpgs"] for row in (first, second, third)], ["2", "1", "1"])
         self.assertEqual([row["n_observed"] for row in (first, second, third)], ["2", "1", "2"])
-        a, b = log(0.60 / 0.40), log(0.995 / 0.005)
-        self.assertAlmostEqual(float(first["transformed_mean"]), (a + b) / 2)
-        self.assertAlmostEqual(float(first["transformed_variance"]), (a - b) ** 2 / 2)
-        self.assertEqual(float(second["transformed_mean"]), 0)
-        self.assertEqual(second["transformed_variance"], "NA")
-        self.assertAlmostEqual(float(third["transformed_mean"]), b)
-        self.assertEqual(float(third["transformed_variance"]), 0)
+        a, b = log2(0.40 / 0.60), log2(0.005 / 0.995)
+        self.assertAlmostEqual(float(first["signed_m_mean"]), (a + b) / 2)
+        self.assertAlmostEqual(float(first["signed_m_variance"]), (a - b) ** 2 / 2)
+        self.assertEqual(float(second["signed_m_mean"]), 0)
+        self.assertEqual(second["signed_m_variance"], "NA")
+        self.assertAlmostEqual(float(third["signed_m_mean"]), 0)
+        self.assertAlmostEqual(float(third["signed_m_variance"]), 2 * b ** 2)
         with gzip.open(gathered / "masked profile.profile.bed.gz", "rt") as handle:
             last = list(csv.reader(handle, delimiter="\t"))[-1]
         self.assertEqual([float(value) for value in last[-2:]], [0, 1])
