@@ -33,9 +33,13 @@ class SplitWorkflowContractTest(unittest.TestCase):
             self.assertIsInstance(workflow.available_inputs[name].type, WDL.Type.File)
         for name in ("profile_bed", "region_summary", "variability_moments", "profile_metadata"):
             self.assertIsInstance(workflow.effective_outputs[name], WDL.Type.File)
-        legacy_inputs = {"cohort_cpg_masks", "shared_cpg_masks",
-                         "min_variability_donor_call_percent", "filter_variable_regions"}
-        self.assertTrue(legacy_inputs.isdisjoint(binding.name for binding in workflow.available_inputs))
+        for name in ("fitted_regions", "profile_tables"):
+            self.assertNotIn(name, workflow.effective_outputs)
+        retired_inputs = {
+            "cohort_cpg_masks", "shared_cpg_masks", "min_profile_cpgs",
+            "min_variability_donor_call_percent", "filter_variable_regions",
+        }
+        self.assertTrue(retired_inputs.isdisjoint(binding.name for binding in workflow.available_inputs))
         self.assertFalse((WDLS / "MethBat_profile_segments.wdl").exists())
         profile_tasks = {task.name for task in WDL.load(str(PROFILE)).tasks}
         self.assertEqual(profile_tasks, {
