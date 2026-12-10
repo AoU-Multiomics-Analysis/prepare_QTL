@@ -225,22 +225,25 @@ BEDGraph with neither header, set `unversioned_bedgraph_score_units` to
 
 The profiler uses the combined regions for both phenotypes. It averages the
 raw methylation fractions at qualifying CpGs with equal weights and reports
-the percentage in `combined_equal_raw_pp`. The defaults require at least
-four combined reads at 80% of the masked CpGs and at least one qualifying
-CpG per donor and region. The profiler reports `NA` when these criteria fail.
+the percentage in `combined_equal_raw_pp`. By default, at least 80% of the
+masked CpGs must have four or more combined reads per donor and region.
+The profiler reports `NA` when coverage falls below this cutoff or the
+region has no masked CpGs.
 
 For ASM, the profiler subtracts the hap1 fraction from the hap2 fraction
 at each masked CpG with at least four reads on each haplotype by default.
-It averages those differences with equal weights. The batch tables report
+It averages those differences with equal weights and reports `NA` if no
+CpG qualifies. The batch tables report
 the signed result in `asm_delta_pp` and its magnitude in `asm_abs_delta_pp`.
 Align haplotypes to a common allele before comparing signed differences across
 donors. The batch tables also report read depth and pooled-count diagnostics.
 
-The workflow writes combined and absolute ASM donor matrices on the 0–1
-scale, detailed donor batch tables, a region summary, and provenance. It
-also writes one moments row per fitted region. The row records the number
-of donors with an estimate, the retained CpG count, and the mean and variance
-for the cohort trend. Profiling keeps all fitted regions.
+The workflow returns combined and absolute ASM donor matrices on the 0–1
+scale, a region summary, and provenance. The normalized segment list and
+detailed donor batch tables pass between tasks inside the workflow.
+The workflow also returns `variability_moments` with one row per fitted
+region. The row records the number of donors with an estimate, the retained
+CpG count, and the mean and variance for the cohort trend.
 
 Run [`prepare_mQTL`](../workflows/methylation/prepare_mQTL.wdl) once for the
 cohort. For MethBat mode, use the following inputs and leave `MethylationBed`

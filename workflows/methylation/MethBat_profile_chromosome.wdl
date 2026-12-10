@@ -16,7 +16,6 @@ workflow MethBat_profile_chromosome {
         Int min_shared_cpg_coverage_percent = 80
         Int min_combined_depth = 4
         Int min_haplotype_depth = 4
-        Int min_profile_cpgs = 1
 
         String? gcs_billing_project
         Boolean allow_full_file_fallback = false
@@ -39,6 +38,9 @@ workflow MethBat_profile_chromosome {
         gcs_billing_project: "Billing project for indexed reads from Requester Pays buckets."
         weighted_profile_image: "Runtime with methbat_weighted_profile version 3 or later."
     }
+
+    # Use the same fixed minimum for estimation and profile metadata.
+    Int min_profile_cpgs = 1
 
     call PrepareProfileInputs {
         input:
@@ -101,8 +103,6 @@ workflow MethBat_profile_chromosome {
     output {
         String profiled_chromosome = chromosome
         Int donor_count = PrepareProfileInputs.donor_count
-        File fitted_regions = PrepareProfileInputs.regions
-        Array[File] profile_tables = ProfileSegmentBatch.profile_table
         File profile_bed = GatherSegmentProfiles.profile_bed
         File asm_profile_bed = GatherSegmentProfiles.asm_profile_bed
         File region_summary = GatherSegmentProfiles.region_summary
