@@ -77,11 +77,11 @@ workflow mQTLPrepareData {
         MethylationBed: "Existing merged phenotype BED. Omit when supplying MethBat chromosome outputs."
         MethBatProfileBeds: "One combined methylation donor matrix from each expected chromosome."
         MethBatRegionSummaries: "One summary per chromosome in MethBatChromosomes order."
-        MethBatVariabilityMoments: "One folded-logit moments TSV per chromosome in MethBatChromosomes order."
+        MethBatVariabilityMoments: "One signed log2 M-value moments TSV per chromosome in MethBatChromosomes order. Older profile BEDs and folded-logit moments are accepted together for recomputation."
         MethBatProfileMetadata: "One profiling provenance TSV per chromosome in MethBatChromosomes order."
         MethBatChromosomes: "Expected chromosome labels, in the order of all four MethBat file arrays."
         MethBatMinDonorCallPercent: "Minimum percent of profiling donors with a combined phenotype after fitting the cohort trend."
-        MethBatImage: "Published image with Python, R and the MethBat scrapper variability fit."
+        MethBatImage: "Published runtime with Python 3, R, scrapper 1.8.0, dplyr, and limma."
     }
 
     Boolean use_methbat_profiles = !defined(MethylationBed) ||

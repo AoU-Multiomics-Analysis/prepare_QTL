@@ -3,10 +3,10 @@
 import csv
 import gzip
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
-import shlex
 import statistics
 import subprocess
 import tempfile
@@ -93,8 +93,9 @@ class SplitWorkflowContractTest(unittest.TestCase):
 BED_COLUMNS = ("#chr", "start", "end", "phenotype_id")
 MOMENT_COLUMNS = (
     "region_id", "chrom", "start", "end", "retained_cpgs", "n_observed",
-    "transformed_mean", "transformed_variance",
+    "signed_m_mean", "signed_m_variance",
 )
+LEGACY_MOMENT_COLUMNS = MOMENT_COLUMNS[:6] + ("transformed_mean", "transformed_variance")
 
 
 class SplitWorkflowLocalizationTest(unittest.TestCase):
@@ -153,11 +154,6 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
         with patch.object(WDL.Expr.Apply, "_eval", map_generated_file):
             command = task.command.eval(values, stdlib).value
         self.assertNotIn("gs://execution-outputs/generated/", command)
-        if name == "FitMethBatVariability":
-            command = command.replace(
-                "/opt/conda/bin/methbat_filter_variability.R",
-                shlex.quote(str(ROOT / "tools/methbat/methbat_filter_variability.R")),
-            )
         result = subprocess.run(
             ["bash", "-c", command], cwd=directory, text=True, capture_output=True, timeout=60,
         )
@@ -198,6 +194,7 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
             with file.open(newline="") as source:
                 [profile] = csv.DictReader(source, delimiter="\t")
             self.assertEqual(profile["manifest_sha256"], hashlib.sha256(manifest.read_bytes()).hexdigest())
+            self.assertEqual(profile["moments_scale"], "signed_log2_odds")
 
         validation = {
             "profile_metadata": [self.cloud(file) for file in metadata],
@@ -209,6 +206,20 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
         }
         output = self.run_task("ValidateMethBatProfileMetadata", "validation", validation)
         self.assertEqual((output / "donor-count.txt").read_text().strip(), "4")
+        self.assertEqual(json.loads((output / "legacy-moments.json").read_text()), [False, False])
+
+        with metadata[0].open(newline="") as source:
+            header, row = csv.reader(source, delimiter="\t")
+        legacy = self.write_rows("old profile metadata.tsv", header[:-1], [row[:-1]])
+        mixed = self.run_task("ValidateMethBatProfileMetadata", "mixed scales", validation | {
+            "profile_metadata": [self.cloud(legacy), validation["profile_metadata"][1]],
+        })
+        self.assertEqual(json.loads((mixed / "legacy-moments.json").read_text()), [True, False])
+        unknown = self.write_rows("unknown profile metadata.tsv", header, [row[:-1] + ["other_scale"]])
+        self.run_task("ValidateMethBatProfileMetadata", "unknown scale", validation | {
+            "profile_metadata": [self.cloud(unknown), validation["profile_metadata"][1]],
+        }, error="moments_scale")
+
         self.run_task("ValidateMethBatProfileMetadata", "both modes", validation | {
             "legacy_bed_supplied": True,
         }, error="choose either")
@@ -236,6 +247,47 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
             "docker_image": "test-driver-image",
         }, error="localiz")
 
+    def test_legacy_moments_are_recomputed_from_localized_betas(self):
+        bed = self.write_rows("legacy donor's profile.bed.gz", BED_COLUMNS + ("d1", "d2"), [
+            ("chr2", 10, 20, "chr2:10-20", 0.2, 0.8),
+            ("chr2", 30, 40, "chr2:30-40", 0, "NA"),
+        ])
+        legacy_rows = [
+            ("chr2:10-20", "chr2", 10, 20, 6, 2, math.log(4), 0),
+            ("chr2:30-40", "chr2", 30, 40, 5, 1, math.log(199), "NA"),
+        ]
+        legacy = self.write_rows("legacy moments.tsv.gz", LEGACY_MOMENT_COLUMNS, legacy_rows)
+        inputs = {
+            "profile_bed": self.cloud(bed),
+            "legacy_moments": self.cloud(legacy),
+            "chromosome": "chr2",
+            "donor_count": 2,
+            "docker_image": "test-driver-image",
+        }
+        output = self.run_task("RecomputeSignedMethBatMoments", "recomputed", inputs)
+        with gzip.open(output / "signed-variability-moments.tsv.gz", "rt") as source:
+            moments = csv.DictReader(source, delimiter="\t")
+            self.assertEqual(tuple(moments.fieldnames), MOMENT_COLUMNS)
+            first, second = moments
+        self.assertEqual(first["retained_cpgs"], "6")
+        self.assertEqual(first["n_observed"], "2")
+        self.assertAlmostEqual(float(first["signed_m_mean"]), 0)
+        self.assertAlmostEqual(float(first["signed_m_variance"]), 8)
+        self.assertEqual(second["retained_cpgs"], "5")
+        self.assertEqual(second["n_observed"], "1")
+        self.assertAlmostEqual(float(second["signed_m_mean"]), -math.log2(199))
+        self.assertEqual(second["signed_m_variance"], "NA")
+        self.run_task("RecomputeSignedMethBatMoments", "unlocalized legacy input", inputs | {
+            "legacy_moments": "gs://workspace/unlocalized.tsv",
+        }, error="localiz")
+        incorrect = self.write_rows("incorrect legacy moments.tsv", LEGACY_MOMENT_COLUMNS, [
+            (*legacy_rows[0][:5], 1, *legacy_rows[0][6:]),
+            legacy_rows[1],
+        ])
+        self.run_task("RecomputeSignedMethBatMoments", "old count mismatch", inputs | {
+            "legacy_moments": self.cloud(incorrect),
+        }, error="observed")
+
     def profile_shards(self, chromosomes, donors, rows_by_chromosome):
         beds, moments = [], []
         for chromosome, rows in zip(chromosomes, rows_by_chromosome):
@@ -243,7 +295,8 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
             for start, stop, samples in rows:
                 region = f"{chromosome}:{start}-{stop}"
                 observed = [float(sample) for sample in samples if sample != "NA"]
-                transformed = [abs(math.log(ma / (1 - ma))) for ma in observed]
+                clipped = [min(0.995, max(0.005, beta)) for beta in observed]
+                transformed = [math.log2(beta / (1 - beta)) for beta in clipped]
                 bed_rows.append((chromosome, start, stop, region, *samples))
                 moment_rows.append((
                     region, chromosome, start, stop, 6, len(transformed),
@@ -322,17 +375,18 @@ class SplitWorkflowLocalizationTest(unittest.TestCase):
             # Base profile of 200 distinct means per chromosome with finite residual variation.
             for marker in range(200):
                 site = index * 200 + marker
-                mean = 1.0 + site * 0.005
-                variance = (0.20 * mean + 0.15) * (1 + 0.12 * math.sin(site + 1))
+                mean = -2.0 + site * 0.01
+                variance = (0.08 * abs(mean) + 0.20) * (1 + 0.12 * math.sin(site + 1))
                 spread = math.sqrt(variance * 199 / 200)
-                low, high = (1 / (1 + math.exp(mean + sign * spread)) for sign in (-1, 1))
+                low, high = (1 / (1 + 2 ** -(mean + sign * spread)) for sign in (-1, 1))
                 start = marker * 1000
                 # Calibration rows contribute to the trend but fail the separate donor call-rate cutoff.
                 profiles = ((low, high) * 100)[:189] + ("NA",) * 11
                 regions.append((start, start + 1000, profiles))
             # Same large variance. One passes the default 95% call-rate threshold, one fails it.
             spread = math.sqrt(1.8 * 199 / 200)
-            low, high = (1 / (1 + math.exp(1.6 + sign * spread)) for sign in (-1, 1))
+            mean = -1.25 if index == 0 else 0.0
+            low, high = (1 / (1 + 2 ** -(mean + sign * spread)) for sign in (-1, 1))
             for marker, failure_count in ((200, 0), (201, 11)):
                 start = marker * 1000
                 profiles = ((low, high) * 100)[:200 - failure_count] + ("NA",) * failure_count

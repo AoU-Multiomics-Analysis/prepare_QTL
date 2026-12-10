@@ -265,10 +265,17 @@ A chromosome with no fitted intervals has no profile output.
 
 The workflow checks chromosome identity and cohort provenance, merges the
 region summaries, and fits one scrapper trend across the selected chromosomes.
-The trend uses the absolute logits of combined estimates clipped to
-0.5–99.5%. A region must have more than five retained CpGs per kb and at
-least two donor estimates to enter the fit. The fit uses
-the variance divided by the mean and the residual spread to set the cutoff.
+The trend uses signed M-values, `log2(beta / (1 - beta))`, with each beta
+clipped to 0.5–99.5%. A region must have more than five retained CpGs per
+kb and at least two donor estimates to enter the fit. The smoother fits
+M-value variance across the full range of mean M-values. A region passes
+the variability screen when its observed variance exceeds its fitted
+variance times `1 + 3 × residual spread / sqrt(observed donors)`.
+
+For profiles from the earlier folded-logit workflow, `prepare_mQTL`
+recomputes signed moments from the saved beta BED and uses the existing
+moments file for the region CpG counts. Supply the same four files per
+chromosome. The retained phenotype BED uses beta values.
 [scrapper reference manual](https://bioc-release.r-universe.dev/scrapper/doc/manual.html#fitVarianceTrend)
 
 The workflow applies the variability and donor call-rate filters and passes

@@ -56,6 +56,7 @@ jobs:
               /tmp/smoke/bin/pip install --disable-pip-version-check miniwdl==1.15.0
               /tmp/smoke/bin/python tests/methylation/test_methbat_chromosome_subsets.py
               /tmp/smoke/bin/python tests/methylation/test_methbat_profile_segments.py
+              /tmp/smoke/bin/python tests/methylation/test_methbat_split_mqtl.py
               /tmp/smoke/bin/python tests/methylation/test_methbat_shared_cpg_profile.py
               /tmp/smoke/bin/python tests/methylation/test_methbat_cpg_mask.py
               /tmp/smoke/bin/python tests/methylation/test_methbat_segmentation_options.py
