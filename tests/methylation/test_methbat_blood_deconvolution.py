@@ -88,16 +88,21 @@ class BloodDeconvolutionTest(unittest.TestCase):
             self.assertIn("stage=", log)
         return directory
 
-    def sample_manifest(self, label, sample_id, bed_uri):
-        manifest = self.root / f"{label} sample's.tsv"
-        manifest.write_text(f"sample_id\tfile_path\n{sample_id}\t{bed_uri}\n")
-        return self.cloud(manifest, "sample.tsv")
+    def sample_manifest(self, label, rows):
+        return self.manifest(label, ["sample_id", "file_path"], rows)
 
-    def run_sample_workflow(self, label, sample_id, pileup, **options):
-        bed_uri = self.cloud(pileup, "sample.combined.bed.gz" if pileup.suffix == ".gz" else "sample.combined.bed")
+    def manifest(self, label, header, rows):
+        manifest = self.root / f"{label} cohort's.tsv"
+        with manifest.open("w", newline="") as stream:
+            writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
+            writer.writerow(header)
+            writer.writerows(rows)
+        return self.cloud(manifest, "cohort.tsv")
+
+    def run_workflow(self, label, manifest_uri, **options):
         workflow_inputs = {
             "atlas_regions": self.cloud(self.atlas),
-            "sample_manifest": self.sample_manifest(label, sample_id, bed_uri),
+            "sample_manifest": manifest_uri,
             "docker_image": "test-image",
             **options,
         }
@@ -110,13 +115,46 @@ class BloodDeconvolutionTest(unittest.TestCase):
                 value = declaration.expr.eval(values, stdlib).coerce(declaration.type)
                 values = values.bind(declaration.name, value)
 
-        for node in self.workflow.body:
+        values = self.run_nodes(self.workflow.body, label, values, stdlib)
+        result = {}
+        for output in self.workflow.outputs:
+            value = output.expr.eval(values, stdlib).coerce(output.type)
+            localized = WDL.Value.rewrite_paths(value, lambda file: self.localized[file.value])
+            if isinstance(localized, WDL.Value.Array):
+                result[output.name] = [Path(path.value) for path in localized.value]
+            elif isinstance(localized, WDL.Value.Null):
+                result[output.name] = None
+            else:
+                result[output.name] = Path(localized.value)
+        return result
+
+    def run_nodes(self, nodes, label, values, stdlib):
+        for node in nodes:
             if isinstance(node, WDL.Tree.Decl):
                 value = node.expr.eval(values, stdlib).coerce(node.type)
                 if node.name == "combined_bed":
                     self.assertIsInstance(value, WDL.Value.File)
-                    self.assertEqual(value.value, bed_uri)
+                    self.assertIn(value.value, self.localized)
                 values = values.bind(node.name, value)
+                continue
+
+            if isinstance(node, WDL.Tree.Scatter):
+                shards = [
+                    self.run_nodes(node.body, f"{label}-{index}", values.bind(node.variable, item), stdlib)
+                    for index, item in enumerate(node.expr.eval(values, stdlib).value)
+                ]
+                for binding in node.effective_outputs:
+                    outputs = [shard[binding.name] for shard in shards]
+                    values = values.bind(binding.name, WDL.Value.Array(binding.value.item_type, outputs))
+                continue
+
+            if isinstance(node, WDL.Tree.Conditional):
+                if node.expr.eval(values, stdlib).value:
+                    values = self.run_nodes(node.body, label, values, stdlib)
+                else:
+                    for declaration in node.body:
+                        self.assertIsInstance(declaration, WDL.Tree.Decl)
+                        values = values.bind(declaration.name, WDL.Value.Null())
                 continue
 
             self.assertIsInstance(node, WDL.Tree.Call)
@@ -131,11 +169,7 @@ class BloodDeconvolutionTest(unittest.TestCase):
                     self.assertTrue(path.is_file(), path)
                     value = WDL.Value.File(self.cloud(path, path.name))
                 values = values.bind(f"{node.name}.{output.name}", value)
-
-        return {
-            output.name: Path(self.localized[output.expr.eval(values, stdlib).coerce(output.type).value])
-            for output in self.workflow.outputs
-        }
+        return values
 
     def install_methbat_fixture(self):
         executable = self.bin / "methbat-v0.17.0"
@@ -172,33 +206,48 @@ Path(args.output_estimate).write_text(json.dumps({
         )
         executable.chmod(0o755)
 
-    def test_sample_workflow_localizes_manifest_pileup_and_prepared_atlas(self):
+    def test_explicit_bed_paths_preserve_the_single_sample_output(self):
         self.install_methbat_fixture()
         plain = self.root / "read pileup's.bed"
         plain.write_text("0.75\n")
-        compressed = self.root / "read pileup's.bed.gz"
-        with gzip.open(compressed, "wt") as stream:
-            stream.write("0.25\n")
+        sample_id = ".sample 'two' $sample_id & (replicate)"
+        manifest = self.sample_manifest("plain", [(sample_id, self.cloud(plain, "sample.combined.bed"))])
+        result = self.run_workflow("plain", manifest, cell_types=["B-cells EPIC", "CD4T-cells EPIC"])
+        self.assertEqual(result["donor_estimates"], [result["donor_estimate"]])
+        self.assertIn("nnls_raw_fraction", json.loads(result["donor_estimate"].read_text())["metrics"])
+        with result["cell_fractions"].open(newline="") as stream:
+            rows = list(csv.reader(stream, delimiter="\t"))
+        self.assertEqual(rows, [["donor_id", "B-cells EPIC", "CD4T-cells EPIC"], [sample_id, "0.75", "0.25"]])
 
-        for label, sample_id, pileup, expected in (
-            ("plain", ".sample 'two' $sample_id & (replicate)", plain, [0.75, 0.25]),
-            ("gzip", "sample_1", compressed, [0.25, 0.75]),
-        ):
-            with self.subTest(pileup=pileup):
-                result = self.run_sample_workflow(
-                    label, sample_id, pileup, cell_types=["B-cells EPIC", "CD4T-cells EPIC"]
-                )
-                self.assertEqual(
-                    result["fitted_atlas"].read_text().splitlines(),
-                    ["chr\tstart\tend\tB-cells EPIC\tCD4T-cells EPIC", "chr1\t10\t11\t0.7\t0.3"],
-                )
-                self.assertIn("nnls_raw_fraction", json.loads(result["donor_estimate"].read_text())["metrics"])
-                with result["cell_fractions"].open(newline="") as stream:
-                    rows = list(csv.reader(stream, delimiter="\t"))
-                self.assertEqual(len(rows), 2)
-                self.assertEqual(rows[0], ["donor_id", "B-cells EPIC", "CD4T-cells EPIC"])
-                self.assertEqual(rows[1][0], sample_id)
-                self.assertEqual(list(map(float, rows[1][1:])), expected)
+    def test_joint_segmentation_cohort_localizes_inputs_and_gathers_in_manifest_order(self):
+        self.install_methbat_fixture()
+        samples = []
+        for sample_id, weight in (("sample-z", 0.25), ("sample-a", 0.75)):
+            pileup = self.root / f"pileup {sample_id}'s.bed.gz"
+            with gzip.open(pileup, "wt") as stream:
+                stream.write(f"{weight}\n")
+            uri = self.cloud(pileup, f"attempt-2/{sample_id}.combined.bed.gz")
+            samples.append((sample_id, uri.removesuffix(".combined.bed.gz"), "case"))
+
+        manifest = self.manifest("joint", ["identifier", "filename", "labels"], samples)
+        result = self.run_workflow("joint", manifest, cell_types=["B-cells EPIC", "CD4T-cells EPIC"])
+        self.assertEqual(
+            result["fitted_atlas"].read_text().splitlines(),
+            ["chr\tstart\tend\tB-cells EPIC\tCD4T-cells EPIC", "chr1\t10\t11\t0.7\t0.3"],
+        )
+        with result["cell_fractions"].open(newline="") as stream:
+            rows = list(csv.reader(stream, delimiter="\t"))
+        self.assertEqual(rows, [
+            ["donor_id", "B-cells EPIC", "CD4T-cells EPIC"],
+            ["sample-z", "0.25", "0.75"],
+            ["sample-a", "0.75", "0.25"],
+        ])
+        self.assertIsNone(result["donor_estimate"])
+        self.assertEqual(
+            [json.loads(path.read_text())["metrics"]["normalized_fraction"]["B-cells EPIC"]
+             for path in result["donor_estimates"]],
+            [0.25, 0.75],
+        )
 
     def test_rejects_invalid_sample_manifests(self):
         header = "sample_id\tfile_path\n"
@@ -206,7 +255,7 @@ Path(args.output_estimate).write_text(json.dumps({
         cases = {
             "wrong_header": f"donor_id\tbed\nsample\t{bed_uri}\n",
             "missing_sample": header,
-            "multiple_samples": f"{header}one\t{bed_uri}\ntwo\t{bed_uri}\n",
+            "duplicate_ids": f"{header}one\t{bed_uri}\none\tgs://workspace/inputs/other.combined.bed.gz\n",
             "blank_id": f"{header} \t{bed_uri}\n",
             "extra_column": f"{header}sample\t{bed_uri}\tunexpected\n",
             "relative_path": f"{header}sample\tsample.combined.bed.gz\n",
@@ -223,12 +272,56 @@ Path(args.output_estimate).write_text(json.dumps({
                 }, error="error")
 
     def test_omitted_cell_types_preserve_atlas(self):
-        bed_uri = "gs://workspace/inputs/sample.combined.bed.gz"
+        samples = [
+            ("sample-z", "gs://workspace/inputs/sample-z.combined.bed.gz"),
+            ("sample-a", "gs://workspace/inputs/sample-a.combined.bed"),
+        ]
         output = self.run_task("PrepareBloodInputs", "all-cell-types", {
             "atlas_regions": self.cloud(self.atlas),
-            "sample_manifest": self.sample_manifest("all-cell-types", "sample_1", bed_uri),
+            "sample_manifest": self.sample_manifest("all-cell-types", samples),
         })
         self.assertEqual((output / "atlas.tsv").read_text().splitlines(), self.atlas.read_text().splitlines())
+        self.assertEqual((output / "sample_ids.txt").read_text().splitlines(), [sample for sample, _ in samples])
+        self.assertEqual((output / "combined_bed_uris.txt").read_text().splitlines(), [uri for _, uri in samples])
+
+    def test_accepts_joint_segmentation_cohort_manifest(self):
+        samples = [
+            ("sample-z", "gs://workspace/inputs/attempt-2/sample-z"),
+            ("sample-a", "gs://workspace/inputs/sample-a"),
+        ]
+        for label, header, rows in (
+            ("with-labels", ["identifier", "filename", "labels"], [(*samples[0], "case"), samples[1]]),
+            ("without-labels", ["identifier", "filename"], samples),
+        ):
+            with self.subTest(header=header):
+                output = self.run_task("PrepareBloodInputs", f"joint-seg-{label}", {
+                    "atlas_regions": self.cloud(self.atlas),
+                    "sample_manifest": self.manifest(f"joint-seg-{label}", header, rows),
+                })
+                self.assertEqual(
+                    (output / "sample_ids.txt").read_text().splitlines(),
+                    [sample for sample, _ in samples],
+                )
+                self.assertEqual(
+                    (output / "combined_bed_uris.txt").read_text().splitlines(),
+                    [f"{stem}.combined.bed.gz" for _, stem in samples],
+                )
+
+    def test_joint_segmentation_manifest_rejects_duplicate_pileups(self):
+        stem = "gs://workspace/inputs/attempt-2/shared"
+        manifest = self.manifest("duplicate-pileup", ["identifier", "filename"], [("one", stem), ("two", stem)])
+        self.run_task("PrepareBloodInputs", "duplicate-pileup", {
+            "atlas_regions": self.cloud(self.atlas),
+            "sample_manifest": manifest,
+        }, error="duplicate combined bed path")
+
+    def test_merge_rejects_a_fraction_table_for_the_wrong_sample(self):
+        fractions = self.root / "fractions.tsv"
+        fractions.write_text("donor_id\tB-cells EPIC\nwrong-sample\t1\n")
+        self.run_task("MergeBloodFractions", "mismatched-shard", {
+            "fraction_shards": [self.cloud(fractions)],
+            "sample_ids": ["expected-sample"],
+        }, error="expected one fraction row for sample expected-sample")
 
     def test_unresolved_uris_are_reported_as_localization_errors(self):
         missing = "gs://workspace/inputs/not-localized"
@@ -238,13 +331,17 @@ Path(args.output_estimate).write_text(json.dumps({
             "atlas_regions": self.cloud(self.atlas),
         }, error="localiz")
         self.run_task("PrepareBloodInputs", "unresolved-atlas", {
-            "sample_manifest": self.sample_manifest("unresolved-atlas", "sample_1", bed_uri),
+            "sample_manifest": self.sample_manifest("unresolved-atlas", [("sample_1", bed_uri)]),
             "atlas_regions": missing,
         }, error="localiz")
         self.run_task("DeconvolveBloodSample", "unresolved-pileup", {
             "atlas_regions": self.cloud(self.atlas),
             "sample_id": "sample_1",
             "combined_bed": bed_uri,
+        }, error="localiz")
+        self.run_task("MergeBloodFractions", "unresolved-fractions", {
+            "fraction_shards": [missing],
+            "sample_ids": ["sample_1"],
         }, error="localiz")
 
     @unittest.skipUnless(os.environ.get("METHBAT_REAL") == "1", "requires the published MethBat image")
@@ -263,7 +360,8 @@ Path(args.output_estimate).write_text(json.dumps({
                     stream.write(f"chr1\t{position}\t{position + 1}\t{modified * 5}.0\tTotal"
                                  f"\t20\t{modified}\t{20 - modified}\t0.9\n")
         self.atlas.write_text("\n".join(atlas_rows) + "\n")
-        result = self.run_sample_workflow("real-methbat", "synthetic", pileup)
+        manifest = self.sample_manifest("real-methbat", [("synthetic", self.cloud(pileup, pileup.name))])
+        result = self.run_workflow("real-methbat", manifest)
         with result["cell_fractions"].open(newline="") as stream:
             estimated = list(csv.DictReader(stream, delimiter="\t"))
         self.assertEqual(len(estimated), 1)
