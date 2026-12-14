@@ -2,7 +2,7 @@ version 1.0
 
 workflow MethBat_deconvolve_blood {
     meta {
-        description: "Estimate blood cell proportions from one sample manifest and a MethBat atlas."
+        description: "Estimate blood cell proportions from one cohort manifest and a MethBat atlas."
     }
 
     input {
@@ -15,7 +15,7 @@ workflow MethBat_deconvolve_blood {
     }
 
     parameter_meta {
-        sample_manifest: "TSV with columns sample_id and file_path and one sample row. Use the full gs:// URI of the combined pb-CpG-tools BED or BED.GZ."
+        sample_manifest: "Cohort TSV with one row per sample. Use the joint segmentation header identifier, filename, and optional labels, or sample_id and file_path with full combined BED paths."
         atlas_regions: "MethBat atlas TSV with 0-based intervals on the same reference build as the pileup."
         cell_types: "Exact atlas column names to fit. The empty default uses every atlas cell type."
         memory_gb: "Memory in GB for fitting one sample."
@@ -31,21 +31,35 @@ workflow MethBat_deconvolve_blood {
             docker_image = docker_image
     }
 
-    File combined_bed = PrepareBloodInputs.combined_bed_uri
+    scatter (sample_index in range(length(PrepareBloodInputs.sample_ids))) {
+        File combined_bed = PrepareBloodInputs.combined_bed_uris[sample_index]
 
-    call DeconvolveBloodSample {
+        call DeconvolveBloodSample {
+            input:
+                sample_id = PrepareBloodInputs.sample_ids[sample_index],
+                combined_bed = combined_bed,
+                atlas_regions = PrepareBloodInputs.atlas,
+                memory_gb = memory_gb,
+                preemptible_tries = preemptible_tries,
+                docker_image = docker_image
+        }
+    }
+
+    call MergeBloodFractions {
         input:
-            sample_id = PrepareBloodInputs.sample_id,
-            combined_bed = combined_bed,
-            atlas_regions = PrepareBloodInputs.atlas,
-            memory_gb = memory_gb,
-            preemptible_tries = preemptible_tries,
+            fraction_shards = DeconvolveBloodSample.fractions,
+            sample_ids = PrepareBloodInputs.sample_ids,
             docker_image = docker_image
     }
 
+    if (length(DeconvolveBloodSample.estimate) == 1) {
+        File single_estimate = DeconvolveBloodSample.estimate[0]
+    }
+
     output {
-        File cell_fractions = DeconvolveBloodSample.fractions
-        File donor_estimate = DeconvolveBloodSample.estimate
+        File cell_fractions = MergeBloodFractions.fractions
+        Array[File] donor_estimates = DeconvolveBloodSample.estimate
+        File? donor_estimate = single_estimate
         File fitted_atlas = PrepareBloodInputs.atlas
     }
 }
@@ -61,7 +75,7 @@ task PrepareBloodInputs {
     command <<<
         set -euo pipefail
         stage=prepare_blood_inputs
-        printf 'stage=%s start_time=%s dimensions=samples:1 outputs=atlas.tsv,sample_id.txt,combined_bed_uri.txt\n' \
+        printf 'stage=%s start_time=%s dimensions=manifests:1 outputs=atlas.tsv,sample_ids.txt,combined_bed_uris.txt\n' \
             "$stage" "$(date -u +%FT%TZ)"
         python3 - \
             --sample-manifest='~{sub("~{sample_manifest}", "'", "'\"'\"'")}' \
@@ -91,20 +105,50 @@ args = parser.parse_args()
 try:
     manifest = local_file(args.sample_manifest)
     atlas = local_file(args.atlas_regions)
+    sample_ids = []
+    bed_uris = []
+    seen_ids = set()
+    seen_uris = set()
     with manifest.open(encoding="utf-8-sig", newline="") as source:
         rows = csv.reader(source, delimiter="\t", strict=True)
-        if next(rows, []) != ["sample_id", "file_path"]:
-            raise ValueError("sample manifest header must be sample_id<TAB>file_path")
-        row = next(rows, [])
-        if len(row) != 2 or next(rows, None) is not None:
-            raise ValueError("sample manifest must contain exactly one sample row with two fields")
-        sample_id, combined_bed_uri = row
-        if not sample_id or sample_id != sample_id.strip() or any(
-            character in sample_id for character in "\x00\r\n\t"
-        ):
-            raise ValueError("sample_id must be nonempty and contain no tabs, line breaks, or surrounding spaces")
-        if not re.fullmatch(r"gs://[^/\s]+/[^\x00\r\n\t]+\.bed(?:\.gz)?", combined_bed_uri):
-            raise ValueError("file_path must be a full gs:// URI for a combined BED or BED.GZ")
+        header = next(rows, [])
+        uses_prefix = header in (["identifier", "filename"], ["identifier", "filename", "labels"])
+        if not uses_prefix and header != ["sample_id", "file_path"]:
+            raise ValueError("sample manifest header must be identifier<TAB>filename[<TAB>labels] or sample_id<TAB>file_path")
+        for row in rows:
+            if not row:
+                continue
+            line = f"sample manifest line {rows.line_num}"
+            if len(row) != len(header) and not (uses_prefix and len(row) == 2):
+                raise ValueError(f"{line}: fields do not match the manifest header")
+            sample_id, path = row[:2]
+            if len(sample_id.splitlines()) != 1 or sample_id != sample_id.strip() or any(
+                character in sample_id for character in "\x00\t"
+            ):
+                raise ValueError(f"{line}: invalid sample ID")
+            if (
+                not re.fullmatch(r"gs://[^/\s]+/[^\x00\t]+", path)
+                or len(path.splitlines()) != 1
+                or path != path.strip()
+                or path.endswith("/")
+            ):
+                raise ValueError(f"{line}: expected a full gs:// URI with an object name")
+            if uses_prefix:
+                combined_bed_uri = path + ".combined.bed.gz"
+            else:
+                if not path.endswith((".bed", ".bed.gz")):
+                    raise ValueError(f"{line}: file_path must point to a combined BED or BED.GZ")
+                combined_bed_uri = path
+            if sample_id in seen_ids:
+                raise ValueError(f"{line}: duplicate sample ID {sample_id}")
+            if combined_bed_uri in seen_uris:
+                raise ValueError(f"{line}: duplicate combined BED path {combined_bed_uri}")
+            sample_ids.append(sample_id)
+            bed_uris.append(combined_bed_uri)
+            seen_ids.add(sample_id)
+            seen_uris.add(combined_bed_uri)
+    if not sample_ids:
+        raise ValueError("sample manifest has no samples")
 
     selected = local_file(args.cell_types_list).read_text().splitlines() if args.cell_type_count else []
     if len(selected) != args.cell_type_count or len(set(selected)) != len(selected):
@@ -141,19 +185,19 @@ try:
         if not count:
             raise ValueError("atlas has no marker regions")
 
-    Path("sample_id.txt").write_text(sample_id + "\n", encoding="utf-8")
-    Path("combined_bed_uri.txt").write_text(combined_bed_uri + "\n", encoding="utf-8")
-    print(f"Prepared {count} markers for {len(selected)} cell types", flush=True)
+    Path("sample_ids.txt").write_text("\n".join(sample_ids) + "\n", encoding="utf-8")
+    Path("combined_bed_uris.txt").write_text("\n".join(bed_uris) + "\n", encoding="utf-8")
+    print(f"Prepared {len(sample_ids)} samples and {count} markers for {len(selected)} cell types", flush=True)
 except (OSError, ValueError, csv.Error) as error:
     parser.exit(1, f"ERROR {error}\n")
 PYTHON
-        printf 'stage=%s completion_time=%s dimensions=samples:1 outputs=atlas.tsv,sample_id.txt,combined_bed_uri.txt\n' \
+        printf 'stage=%s completion_time=%s dimensions=manifests:1 outputs=atlas.tsv,sample_ids.txt,combined_bed_uris.txt\n' \
             "$stage" "$(date -u +%FT%TZ)"
     >>>
 
     output {
-        String sample_id = read_string("sample_id.txt")
-        String combined_bed_uri = read_string("combined_bed_uri.txt")
+        Array[String] sample_ids = read_lines("sample_ids.txt")
+        Array[String] combined_bed_uris = read_lines("combined_bed_uris.txt")
         File atlas = "atlas.tsv"
     }
 
@@ -261,5 +305,80 @@ PYTHON
         memory: "~{memory_gb} GB"
         disks: "local-disk ~{ceil(size(combined_bed, 'GB')) + 15} SSD"
         preemptible: preemptible_tries
+    }
+}
+
+task MergeBloodFractions {
+    input {
+        Array[File] fraction_shards
+        Array[String] sample_ids
+        String docker_image
+    }
+
+    command <<<
+        set -euo pipefail
+        stage=merge_blood_fractions
+        printf 'stage=%s start_time=%s dimensions=samples:%s outputs=cell_fractions.tsv\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{length(sample_ids)}"
+        python3 - --shards-list '~{write_lines(fraction_shards)}' \
+            --samples-list '~{write_lines(sample_ids)}' <<'PYTHON'
+import argparse
+import csv
+import os
+from pathlib import Path
+
+
+def local_file(value):
+    path = Path(value)
+    if value.startswith("gs://") or not path.is_file() or not os.access(path, os.R_OK):
+        raise ValueError(f"localization error: cannot read {value}")
+    return path
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--shards-list", required=True)
+parser.add_argument("--samples-list", required=True)
+args = parser.parse_args()
+
+try:
+    sample_ids = local_file(args.samples_list).read_text().splitlines()
+    shards = [local_file(value) for value in local_file(args.shards_list).read_text().splitlines()]
+    if not sample_ids or len(shards) != len(sample_ids):
+        raise ValueError("expected one fraction table per sample")
+
+    header = None
+    with Path("cell_fractions.tsv").open("w", newline="") as output:
+        writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+        for sample_id, shard in zip(sample_ids, shards):
+            with shard.open(newline="") as source:
+                rows = csv.reader(source, delimiter="\t", strict=True)
+                columns = next(rows, [])
+                if header is None:
+                    if len(columns) < 2 or columns[0] != "donor_id":
+                        raise ValueError(f"invalid fraction table header in {shard}")
+                    header = columns
+                    writer.writerow(header)
+                if columns != header:
+                    raise ValueError(f"cell type columns differ in {shard}")
+                row = next(rows, [])
+                if len(row) != len(header) or row[0] != sample_id or next(rows, None) is not None:
+                    raise ValueError(f"expected one fraction row for sample {sample_id} in {shard}")
+                writer.writerow(row)
+except (OSError, ValueError, csv.Error) as error:
+    parser.exit(1, f"ERROR {error}\n")
+PYTHON
+        printf 'stage=%s completion_time=%s dimensions=samples:%s outputs=cell_fractions.tsv\n' \
+            "$stage" "$(date -u +%FT%TZ)" "~{length(sample_ids)}"
+    >>>
+
+    output {
+        File fractions = "cell_fractions.tsv"
+    }
+
+    runtime {
+        docker: docker_image
+        cpu: 1
+        memory: "2 GB"
+        disks: "local-disk 10 SSD"
     }
 }

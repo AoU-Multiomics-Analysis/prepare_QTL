@@ -321,17 +321,23 @@ methylation at the atlas regions by non-negative least squares.
 
 | Input | Value |
 | --- | --- |
-| `sample_manifest` | TSV with the header `sample_id` and `file_path` and exactly one sample row. |
+| `sample_manifest` | One cohort TSV with one row per sample. Use the joint segmentation manifest or a TSV with `sample_id` and `file_path`. |
 | `atlas_regions` | MethBat atlas TSV. Use the same reference assembly and chromosome names as in the pileup. |
 | `cell_types` | Exact atlas column names to include in the fit. An empty array uses all cell columns. |
 
-In `file_path`, give the full `gs://` URI of the sample's combined
-pb-CpG-tools `.bed.gz` or `.bed` file. For example:
+You can use the same `identifier`, `filename`, `labels` TSV as
+`MethBat_jointseg_bychromosome`. The `filename` column contains the full
+`gs://` pileup prefix. The workflow adds `.combined.bed.gz`. The `labels`
+column is optional and has no effect on the fit.
 
 ```tsv
-sample_id	file_path
-sample_001	gs://example-bucket/pileups/sample_001.combined.bed.gz
+identifier	filename	labels
+sample_001	gs://example-bucket/pileups/sample_001	blood
+sample_002	gs://example-bucket/pileups/sample_002	blood
 ```
+
+If you use `sample_id` and `file_path`, give the full `gs://` path to each
+combined pb-CpG-tools `.bed.gz` or `.bed` file.
 
 For a fit with six leukocyte types, use the
 [25Array atlas](https://github.com/PacificBiosciences/MethBat/blob/v0.17.0/data/cell_atlas/nanomix/25Array.methbat.tsv)
@@ -346,17 +352,18 @@ has one T-cell group and a broad granulocyte group. The supplier describes
 the assembly for both bundled files as presumed hg38. Verify the assembly
 before using either atlas. [Atlas notes](https://github.com/PacificBiosciences/MethBat/tree/v0.17.0/data/cell_atlas)
 
-Set the Terra workflow root entity to `sample`. Set `sample_manifest` to
-`this.sample_manifest` and `atlas_regions` to a workspace attribute such as
-`workspace.methbat_atlas_regions`. To submit a batch, select a sample set in
-the Terra run configuration. Terra starts one workflow for each sample in the
-set. [Terra workflow input configuration](https://support.terra.bio/hc/en-us/articles/4415971884827-How-to-configure-workflow-inputs)
+In Terra, run with inputs defined by file paths. Set `sample_manifest` to the
+quoted `gs://` URI of the cohort TSV. Set `atlas_regions` to the quoted atlas
+URI or a workspace attribute such as `workspace.methbat_atlas_regions`.
+Submit one workflow for the cohort. It runs one fit per sample in parallel.
+[Terra workflow input configuration](https://support.terra.bio/hc/en-us/articles/4415971884827-How-to-configure-workflow-inputs)
 
-The workflow returns `cell_fractions`, a TSV with one row. Its `donor_id`
-column contains the manifest's `sample_id`. The normalized fractions sum to
-one across the fitted cell types. `donor_estimate` contains the raw JSON
-estimate and fit diagnostics. `fitted_atlas` contains the regions and
-reference columns used for the fit.
+`cell_fractions` is one TSV with a row for each sample in manifest order.
+Its `donor_id` column contains the sample identifier. The normalized fractions
+sum to one across the fitted cell types. `donor_estimates` contains the raw
+JSON estimates in the same order. A one-row manifest also returns its JSON
+file as `donor_estimate`. `fitted_atlas` contains the regions and reference
+columns used for the fit.
 
 ## Local CpG-correlation clustering and sample connectivity
 
