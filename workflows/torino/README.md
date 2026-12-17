@@ -6,13 +6,12 @@
    In parallel, prepare **one filter plan for the full cohort** from the
    original gene table, the full GTF and RNA-SeQC 2 gene TPMs.
 3. Export the selected samples from Terra as a TSV manifest. Merge the rows
-   by chromosome and sample batch. With a filter plan, each batch removes
-   masked positions. The final chromosome merge checks how many samples
-   have enough remaining counts to keep each gene.
+   by chromosome and sample batch. Each batch applies the Step 2b masks.
+   The final chromosome merge checks how many samples have enough remaining
+   counts to keep each gene.
 
 Keep the bigWigs, summaries and ZIPs. If you already have these files,
 you can prepare the plan and run step 3 without reading the BAMs again.
-Omit the plan in step 3 if you need raw matrices.
 
 ## Step 1. Prepare one gene table for the cohort
 
@@ -215,15 +214,18 @@ change the expression cohort, annotation, gene table, flank or expression criter
 
 ### Test a subset with the full cohort masks
 
-1. Run Step 2b with the full TPM matrix. Leave `sample_ids` unset. For
-   example, with 1,000 samples and `min_tpm_samples_pct = 1`, a neighbor
-   must reach `min_tpm` in at least 10 samples.
-2. In Step 3, supply a manifest with only the pilot samples in the desired
-   row order. With 50 pilot samples, the default `min_samples_pct = 3`
-   requires 2 samples to reach `min_counts` after masking.
-3. Run Step 3 again with a manifest for all 1,000 samples. Reuse
-   the same `filter_plan`, `gene_table` and `flank_bp`. The same 3% now
-   requires 30 samples.
+In this example, Step 2b uses 20% to select expressed neighbors. Step 3
+independently uses 3% to decide which target genes to keep.
+
+1. Run Step 2b with all 2,000 TPM samples. Leave `sample_ids` unset and
+   set `min_tpm_samples_pct = 20`. A neighbor must reach your `min_tpm`
+   in at least 400 samples to contribute to the mask.
+2. In Step 3, supply the `filter_plan` and a manifest of 50 pilot samples.
+   Set `min_counts = 100` and `min_samples_pct = 3`. A gene needs at least
+   100 remaining 5′ counts in each of at least 2 samples.
+3. Run Step 3 again with all 2,000 samples. Reuse the same plan, gene table,
+   flank and count settings. The same 3% now requires 60 eligible samples.
+   Each retained matrix contains all 2,000 rows in manifest order.
 
 A gene expressed only outside the pilot can still mask positions in pilot
 matrices. Only pilot samples contribute to the pilot count filter.
@@ -234,23 +236,31 @@ Run [TorinoGeneMatrices](gene_matrices.wdl) once for the sample set.
 Use the Dockstore entry `torino_gene_matrices`. The workflow creates the
 sample batches automatically.
 
-### Select inputs
+### Required inputs
 
 | Input | WDL type | Value |
 | --- | --- | --- |
 | `manifest` | File | Required. Terra sample table export in TSV or TSV.gz format. |
 | `gene_table` | File | Required. Use `genes.tsv` from Step 1. |
-| `chromosomes` | Array[String]+ | Required. Use unique reference names such as `["chr1", "chr2"]` in the desired output order. |
-| `filter_plan` | File? | Use `torino.filters.zip` from Step 2b for filtering. Omit for raw matrices. |
+| `filter_plan` | File | Required. Use `torino.filters.zip` from Step 2b to select candidate genes and remove masked positions. |
+| `min_counts` | Int | Required. Positive minimum number of 5′ ends per gene in one sample after masking. |
+| `min_samples_pct` | Float | Required. Minimum percentage of manifest samples that must reach `min_counts` for the gene. Enter a value greater than 0 and at most 100. |
 
 In existing Step 3 configurations, replace `sample_ids`, `gene_rows`,
 `bigwigs` and `coverage_summaries` with `manifest`. Move `gtf` and
 `gene_biotypes` to Step 1. Pass the resulting `gene_table` to Step 3.
 
-With a filter plan, use the same gene table and flank as in Step 2b.
+Use the same gene table and flank as in Step 2b.
 The manifest can contain all samples in the plan or a subset in any order.
 Step 3 rejects samples outside the plan. If an older plan has no recorded
 cohort, run Step 2b again with the cohort TPM matrix.
+
+### Select chromosomes
+
+Omit `chromosomes` in Step 3 to process each chromosome in `genes.tsv` once,
+in order of first occurrence. To select chromosomes or change the output
+order, supply a nonempty list of unique names from the table. For example,
+`["chr2", "chr1"]` produces results for chr2 first and chr1 second.
 
 ### Prepare the manifest
 
@@ -267,7 +277,8 @@ does not skip incomplete samples.
 
 **Saved rows.** If the header includes `gene_rows`, Step 3 uses the ZIPs
 even when `bigwig` and `summary` are present. Each `gene_rows` cell holds a
-JSON array of paths or a single path. Supply one ZIP per requested chromosome.
+JSON array of paths or a single path. Supply one ZIP per selected chromosome.
+If you omit `chromosomes`, include ZIPs for all chromosomes in `genes.tsv`.
 
 ```tsv
 entity:v9_samples_id	gene_rows
@@ -292,8 +303,8 @@ S1	gs://example/tracks/S1.bw	gs://example/tracks/S1.coverage.tsv
 For earlier chromosome tracks, use a JSON array in the `bigwig` cell,
 such as `["gs://example/S1.chr1.bw","gs://example/S1.chr2.bw"]`.
 For genome-wide bigWigs, each chromosome worker copies the entire track
-for each sample in its batch. To change gene windows or add lncRNAs to
-raw matrices, reuse the bigWigs with a new Step 1 gene table.
+for each sample in its batch. If you change the gene windows, reuse the
+bigWigs and prepare a new filter plan for those windows.
 
 ### Sample batches
 
@@ -304,26 +315,25 @@ The tasks can run in parallel. Each task receives only the coverage files
 for its samples on that chromosome. It processes groups of `genes_per_batch`
 genes within the same Terra job.
 
-With a filter plan, each `BuildGeneMatrices` task skips excluded genes and
-removes the same masked positions from every row for a given gene. It sums
+Each `BuildGeneMatrices` task skips excluded genes and removes the same
+masked positions from every row for a given gene. It sums
 the remaining 5′ counts per sample and records how many samples meet
 `min_counts` for each gene. Only the first block writes the coordinate header.
 
 One `MergeGeneMatrices` task per chromosome checks sample order, block
 numbers, chromosome lengths, flanks and gene index checksums. For each
 gene it adds the eligible sample counts from **all batches**. With 250
-samples, the default 3% requires 8 eligible samples. If the three batches
-have 1, 1 and 6 eligible samples, the merge keeps the gene and all 250 rows.
+samples, setting `min_samples_pct = 3` requires 8 eligible samples. If the
+three batches have 1, 1 and 6 eligible samples, the merge keeps the gene
+and all 250 rows.
 Changing the batch size does not change this threshold.
 
 The [GTEx analysis](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=4)
-required at least 100 reads in at least 30 of 1,000 samples. The Step 3
-default scales that gene eligibility threshold to 3% of the samples in
-the current run. Step 2b has no default expression percentage.
+required at least 100 reads in at least 30 of 1,000 samples. To apply this
+proportion to your run, enter `min_counts = 100` and `min_samples_pct = 3`.
 
-The merge joins the compressed rows in batch order. A filtered run uses
-the final merge even for one batch. A raw run with only one batch writes
-the final TAR directly.
+The merge joins the compressed rows in batch order. The final merge
+checks gene eligibility even for a single batch.
 
 Smaller batches reduce the input size of each worker and the work to repeat
 if a worker fails. They increase the number of tasks and create intermediate
@@ -333,8 +343,8 @@ for its chromosome. No additional BAM processing is necessary.
 ### Gene windows and counts
 
 The [Torino human analysis](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=9)
-used protein-coding genes. Raw matrices can also include lncRNAs. The
-filter plan restricts the target genes to protein-coding genes.
+used protein-coding genes. The filter plan restricts the target genes
+to this biotype.
 Step 1 converts GTF gene positions to zero-based, half-open intervals in
 `genes.tsv`. For a gene at GTF positions 101 through 200,
 the default window includes positions 50 through 249 in the bigWig.
@@ -353,9 +363,8 @@ junctions or genotypes are required.
 
 | Input | Default | Purpose |
 | --- | --- | --- |
+| `chromosomes` | All chromosomes in `genes.tsv` | Optional `Array[String]?`. Select a subset or set the output order. |
 | `flank_bp` | `50` | Bases added to each end of the gene. |
-| `min_counts` | `100` | Positive minimum 5′ count per sample for a gene after masking. Applies only with a plan. |
-| `min_samples_pct` | `3.0` | Minimum percentage of Step 3 samples that reach `min_counts` after masking. Use a Float greater than 0 and at most 100. Applies only with a plan. |
 | `samples_per_batch` | `100` | Maximum samples per block on each chromosome. |
 | `genes_per_batch` | `64` | Genes processed together within each task. This controls open files and temporary disk use. |
 | `memory_gb` | `8` | Memory per build or merge task. |
@@ -376,7 +385,7 @@ increases memory use and temporary disk space.
 ### Outputs
 
 The `sample_order` File lists one sample ID per line in matrix row order.
-Each output below is an `Array[File]` in chromosome order for filtered runs.
+Each output below is an `Array[File]` in chromosome order.
 
 | Output | Example file | Contents |
 | --- | --- | --- |
@@ -390,10 +399,6 @@ Coordinates are zero-based with exclusive ends. The exclusion reasons
 distinguish biotype, missing principal exons, excessive overlap and too
 few eligible samples. The report uses `NA` for statistics that the workflow
 did not calculate.
-
-Without a plan, `matrix_archives` and `gene_indexes` contain the raw
-`<chromosome>.matrices.tar` and `<chromosome>.genes.tsv` files.
-`filter_stats`, `excluded_genes` and `masked_regions` are empty arrays.
 
 For multiple batches, each `.csv.gz` contains one gzip member per block.
 Read all members to get every sample. Python's `gzip.open` and `gzip -dc`

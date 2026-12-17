@@ -78,7 +78,7 @@ class FilteredAggregationTests(unittest.TestCase):
         work = Path(tempfile.mkdtemp(dir=self.base))
         paths = {k: v for k, v in self.paths.items() if k != missing}
         result = run_task(self.tasks[name], values, paths, work, mount=self.base,
-                          missing_list="filter_plans" if missing == "generated" else None)
+                          localize_lists=missing != "generated")
         self.assertFalse((work / "INJECTED").exists())
         if missing or fail:
             self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -87,25 +87,26 @@ class FilteredAggregationTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return work
 
-    def build(self, batch, size, tracks, **options):
+    def build(self, batch, size, tracks, min_counts=100, **options):
         return self.run_stage("BuildGeneMatrices", dict(
             chromosome="chr1", sample_list=SAMPLES, gene_table=TABLE, batch_index=batch,
             tracks=tracks[batch*size:(batch+1)*size], samples_per_batch=size, genes_per_batch=1,
-            filter_plans=[PLAN], flank_bp=0), **options)
+            filter_plan=PLAN, min_counts=min_counts, flank_bp=0), **options)
 
-    def required_samples(self, ids, **options):
+    def required_samples(self, ids, *, min_samples_pct, min_counts=100, **options):
         work = self.run_stage("PlanMatrices", dict(
-            chromosomes=["chr1"], sample_ids=ids, track_names=[s + ".chr1.rows.zip" for s in ids],
-            coverage_summaries=[], bigwig_count=0, filtering=True, **options))
+            gene_table=TABLE, chromosomes=["chr1"], sample_ids=ids, track_names=[s + ".chr1.rows.zip" for s in ids],
+            coverage_summaries=[], bigwig_count=0, min_counts=min_counts,
+            min_samples_pct=min_samples_pct, **options))
         return int((work / "required_samples.txt").read_text())
 
-    def merge(self, size, tracks, pct=95.0):
+    def merge(self, size, tracks, pct=95.0, min_counts=100):
         # The planner sees the entire Step 3 sample list before any batches run.
         required = self.required_samples(self.paths[SAMPLES].read_text().splitlines(),
-                                         samples_per_batch=size, min_samples_pct=pct)
+                                         samples_per_batch=size, min_samples_pct=pct, min_counts=min_counts)
         blocks = []
         for i in range((len(tracks) + size - 1) // size):
-            work = self.build(i, size, tracks)
+            work = self.build(i, size, tracks, min_counts=min_counts)
             if not i:
                 self.paths[INDEX] = work / "chr1.genes.tsv"
             path, = work.glob("*.matrices.zip")
@@ -113,20 +114,28 @@ class FilteredAggregationTests(unittest.TestCase):
             self.paths[uri] = path
             blocks.append(uri)
         self.args = dict(chromosome="chr1", blocks=blocks, gene_index=INDEX, sample_list=SAMPLES,
-                         samples_per_batch=size, genes_per_batch=2, filtering=True, required_samples=required)
+                         samples_per_batch=size, genes_per_batch=2, min_counts=min_counts, required_samples=required)
         return self.run_stage("MergeGeneMatrices", self.args)
 
-    def test_optional_plan_is_resolved_before_scattering(self):
-        # Cromwell 90 treats an absent optional captured by a nested scatter as required.
-        def check(node):
-            if isinstance(node, WDL.Expr.Ident):
-                self.assertNotEqual(str(node), "filter_plan", node.pos)
-            for child in node.children:
-                check(child)
+    def test_filter_inputs_have_no_task_defaults_or_bypass(self):
+        for name, required in [
+                ("PlanMatrices", {"min_counts": "Int", "min_samples_pct": "Float"}),
+                ("BuildGeneMatrices", {"filter_plan": "File", "min_counts": "Int"}),
+                ("MergeGeneMatrices", {"min_counts": "Int", "required_samples": "Int"})]:
+            inputs = {d.name: d for d in self.tasks[name].inputs}
+            self.assertNotIn("filtering", inputs)
+            for key, expected in required.items():
+                with self.subTest(task=name, key=key):
+                    self.assertEqual(str(inputs[key].type), expected)
+                    self.assertIsNone(inputs[key].expr)
 
-        for node in self.doc.workflow.body:
-            if isinstance(node, WDL.Tree.Scatter):
-                check(node)
+    def test_one_batch_obeys_both_explicit_cutoffs(self):
+        # Each sample has at least 99 counts after masking. No sample reaches 101.
+        for cutoff, kept in [(99, ["KEEP", "DROP"]), (101, [])]:
+            with self.subTest(min_counts=cutoff):
+                work = self.merge(100, self.zips, pct=100.0, min_counts=cutoff)
+                self.assertEqual(list(read_table(work / "chr1.filtered.genes.tsv")), kept)
+                self.assertTrue((work / "chr1.filter_stats.tsv").is_file())
 
     def test_tpm_plan_flows_directly_into_batched_matrices(self):
         self.tasks["PrepareFilters"] = WDL.load(str(SOURCE.with_name("prepare_filters.wdl"))).tasks[0]
@@ -216,7 +225,7 @@ class FilteredAggregationTests(unittest.TestCase):
         work = self.run_stage("BuildGeneMatrices", dict(
             chromosome="chr1", sample_list=SAMPLES, gene_table=TABLE, batch_index=0,
             tracks=self.bigwigs[:1], samples_per_batch=1, genes_per_batch=1,
-            filter_plans=[PLAN], flank_bp=18))
+            filter_plan=PLAN, min_counts=100, flank_bp=18))
         self.assertEqual(read_table(work / "chr1.genes.tsv")["KEEP"]["n_positions"], "16")
 
     def test_plan_inputs_and_compatibility(self):
@@ -242,19 +251,18 @@ class FilteredAggregationTests(unittest.TestCase):
         with tarfile.open(work / "chr1.filtered_matrices.tar") as archive:
             self.assertEqual(archive.getnames(), [])
 
-    def test_default_and_fractional_percentages_use_the_step_three_cohort(self):
-        pct = next(d for d in self.doc.workflow.inputs if d.name == "min_samples_pct")
-        self.assertEqual(pct.expr.literal.json, 3.0)
-        for n, required in [(1, 1), (33, 1), (34, 2), (1000, 30), (1001, 31)]:
+    def test_explicit_and_fractional_percentages_use_the_step_three_cohort(self):
+        for n, required in [(1, 1), (33, 1), (34, 2), (1000, 30), (1001, 31), (2000, 60)]:
             with self.subTest(n=n):
-                self.assertEqual(self.required_samples([f"P{i}" for i in range(n)]), required)
+                self.assertEqual(self.required_samples([f"P{i}" for i in range(n)], min_samples_pct=3.0), required)
         # An exact decimal boundary must not round up to an extra sample.
         self.assertEqual(self.required_samples([f"P{i}" for i in range(1000)], min_samples_pct=1.1), 11)
         self.assertEqual(self.required_samples(self.samples, min_samples_pct=100.0), 31)
 
     def test_invalid_cohort_threshold_stops_before_scatter(self):
-        args = dict(chromosomes=["chr1"], sample_ids=self.samples, track_names=[Path(t).name for t in self.zips],
-                    coverage_summaries=[], bigwig_count=0, filtering=True)
+        args = dict(gene_table=TABLE, chromosomes=["chr1"], sample_ids=self.samples,
+                    track_names=[Path(t).name for t in self.zips],
+                    coverage_summaries=[], bigwig_count=0, min_counts=100, min_samples_pct=3.0)
         for change in [dict(min_samples_pct=100.1), dict(min_samples_pct=0),
                        dict(min_samples_pct=-1.0), dict(min_counts=0)]:
             self.run_stage("PlanMatrices", {**args, **change}, fail="min_samples")
