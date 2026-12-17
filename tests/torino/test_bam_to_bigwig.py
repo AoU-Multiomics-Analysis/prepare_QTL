@@ -58,15 +58,14 @@ class CoverageTests(unittest.TestCase):
         self.table = self.base / "genes.tsv"
         self.table.write_text("chr1\t1\t4\tG1\tG\t+\nchrY\t1\t4\tGY\tY\t-\nchr2\t1\t4\tG2\tH\t-\n")
 
-    def execute(self, chromosomes=(), sample="S1", missing=None, table=None, flank=1):
-        values = {"sample_id": sample, "bam": URI, "chromosomes": list(chromosomes),
+    def execute(self, *, sample="S1", missing=None, table=None, flank=1):
+        values = {"sample_id": sample, "bam": URI,
                   "gene_table": "gs://reference/genes.tsv", "flank_bp": flank}
         paths = {} if missing == "bam" else {URI: self.bam}
         if missing != "table":
             paths[values["gene_table"]] = table or self.table
         self.work = Path(tempfile.mkdtemp(dir=self.base))
-        result = run_task(self.task, values, paths, self.work, localize_lists=missing != "list",
-                          mount=self.base)
+        result = run_task(self.task, values, paths, self.work, mount=self.base)
         self.assertFalse((self.work / "INJECTED").exists())
         return result
 
@@ -81,7 +80,7 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(bw.chroms(), {c: SIZES[c] for c in chroms})
             return {c: bw.values(c, 0, SIZES[c]) for c in chroms}
 
-    def collect_outputs(self):
+    def collect_outputs(self, sample="S1"):
         def discover(pattern):
             return WDL.Value.Array(WDL.Type.File(), [
                 WDL.Value.File("gs://fixture/call-Coverage/glob/" + p.name)
@@ -90,23 +89,39 @@ class CoverageTests(unittest.TestCase):
         stdlib = WDL.StdLib.TaskOutputs("1.0")
         stdlib.glob = WDL.StdLib.StaticFunction(
             "glob", [WDL.Type.String()], WDL.Type.Array(WDL.Type.File()), discover)
-        env = WDL.Env.Bindings().bind("sample_id", WDL.Value.String("S1"))
+        env = WDL.Env.Bindings().bind("sample_id", WDL.Value.String(sample))
         for decl in self.task.outputs:
             value = decl.expr.eval(env, stdlib).coerce(decl.type)
+            if decl.name == "bigwig":
+                self.assertEqual(value.value, f"tracks/{sample}.bw")
+                self.assertTrue((self.work / value.value).is_file())
+                value = WDL.Value.File("gs://fixture/call-Coverage/" + value.value)
             env = env.bind(self.task.name + "." + decl.name, value)
         outputs = {d.name: d.expr.eval(env, stdlib).coerce(d.type) for d in self.doc.workflow.outputs}
-        self.assertIsInstance(outputs["bigwigs"].type.item_type, WDL.Type.File)
+        self.assertIsInstance(outputs["bigwig"], WDL.Value.File)
+        self.assertEqual(outputs["bigwig"].value, f"gs://fixture/call-Coverage/tracks/{sample}.bw")
         self.assertIsInstance(outputs["gene_rows"].type.item_type, WDL.Type.File)
         self.assertCountEqual([Path(p).name for p in outputs["gene_rows"].json],
                               [p.name for p in (self.work / "rows").glob("*.rows.zip")])
         self.assertIsInstance(outputs["summary"], WDL.Value.File)
-        self.assertEqual(outputs["summary"].value, "S1.coverage.tsv")
+        self.assertEqual(outputs["summary"].value, f"{sample}.coverage.tsv")
         with (self.work / outputs["summary"].value).open() as stream:
             rows = list(csv.DictReader(stream, delimiter="\t"))
-        self.assertCountEqual([r["filename"] for r in rows],
-                              [Path(path).name for path in outputs["bigwigs"].json])
+        self.assertEqual([r["filename"] for r in rows], [Path(outputs["bigwig"].value).name])
         return [(r["sample_id"], r["chromosome"], r["filename"], int(r["bases"]), int(r["read_ends"]))
                 for r in rows]
+
+    def test_sample_interface_keeps_bigwig_and_uses_table_for_zip_selection(self):
+        for stage in (self.doc.workflow, self.task):
+            with self.subTest(stage=stage.name):
+                self.assertNotIn("chromosomes", stage.available_inputs)
+                self.assertEqual({d.name: str(d.type) for d in stage.outputs},
+                                 {"bigwig": "File", "gene_rows": "Array[File]", "summary": "File"})
+
+    def test_single_bigwig_output_uses_full_sample_id(self):
+        result = self.execute(sample="A.1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.collect_outputs("A.1"), [("A.1", "*", "A.1.bw", 42, 7)])
 
     def test_all_contigs_match_torino_read_ends(self):
         result = self.execute()
@@ -120,12 +135,13 @@ class CoverageTests(unittest.TestCase):
         self.assertCountEqual([p.name for p in (self.work / "rows").iterdir()],
                               [f"S1.{chrom}.rows.zip" for chrom in SIZES])
 
-    def test_gene_rows_for_selected_chromosomes_and_zero_counts(self):
+    def test_gene_table_selects_rows_and_preserves_zero_counts(self):
         table = self.base / "genes' $(touch INJECTED).tsv"
-        table.write_text("chr1\t1\t4\tGENE.1\tG\t+\nchrY\t5\t8\tZERO\tZ\t-\nchr2\t1\t2\tOTHER\tB\t-\n")
-        result = self.execute(["chrY", "chr1"], table=table)
+        table.write_text("chr1\t1\t4\tGENE.1\tG\t+\nchrY\t5\t8\tZERO\tZ\t-\n")
+        result = self.execute(table=table)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(self.collect_outputs()), 2)
+        self.assertEqual(self.collect_outputs(), [("S1", "*", "S1.bw", 42, 7)])
+        self.assertEqual(sum(self.read_track("S1.bw", SIZES)["chr2"]), 2)
         self.assertEqual(len(list(self.work.rglob("*.zip"))), 2)
         for chrom, gene, row in [("chr1", "GENE.1", b"S1,0,2,1,0,0\n"), ("chrY", "ZERO", b"S1,0,0,0,0\n")]:
             with zipfile.ZipFile(self.work / "rows" / f"S1.{chrom}.rows.zip") as archive:
@@ -137,7 +153,7 @@ class CoverageTests(unittest.TestCase):
         gtf.write_text('chr1\tGT\tgene\t2\t4\t.\t-\t.\tgene_id "G"; gene_type "protein_coding";\n')
         prepare = WDL.load(str(SOURCE.with_name("prepare_genes.wdl"))).tasks[0]
         work = Path(tempfile.mkdtemp(dir=self.base))
-        values = dict(gtf="gs://reference/annotation.gtf", chromosomes=["chr1"], protein_coding_only=True)
+        values = dict(gtf="gs://reference/annotation.gtf", chromosomes=["chr1"], gene_biotypes=["protein_coding"])
         result = run_task(prepare, values, {values["gtf"]: gtf}, work, mount=self.base)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         table = work / "genes.tsv"
@@ -161,10 +177,7 @@ class CoverageTests(unittest.TestCase):
     def test_gene_table_must_be_local_and_match_the_bam(self):
         table = self.base / "genes.tsv"
         table.write_text("chr1\t1\t4\tG\tG\t+\n")
-        for missing in ("table", "list"):
-            self.check_failure("localization error", chromosomes=["chr1"], missing=missing, table=table)
-        self.check_failure("No genes on chrY", chromosomes=["chrY"], table=table)
-        self.check_failure("flank_bp must be nonnegative", chromosomes=["chr1"], table=table, flank=-1)
+        self.check_failure("flank_bp must be nonnegative", table=table, flank=-1)
         for line, error in [
             ("chr1\t1\t26\tG\tG\t+", "Invalid coordinates"),
             ("chr1\t1\t2\t../bad\tG\t+", "Invalid or duplicate gene"),
@@ -175,15 +188,14 @@ class CoverageTests(unittest.TestCase):
                 table.write_text(line + "\n")
                 self.check_failure(error, table=table)
 
-    def test_split_tracks_match_original_bedgraph_including_zero_contig(self):
-        result = self.execute(["chrY", "chr1"])
+    def test_genome_wide_track_matches_original_bedgraph_including_zero_contig(self):
+        result = self.execute()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertCountEqual(self.collect_outputs(), [
-            ("S1", "chr1", "S1.chr1.bw", 24, 5), ("S1", "chrY", "S1.chrY.bw", 8, 0)])
         reference = subprocess.check_output(
             ["bedtools", "genomecov", "-5", "-bga", "-ibam", str(self.bam)], text=True)
-        for chrom in ("chrY", "chr1"):
-            values = self.read_track(f"S1.{chrom}.bw", [chrom])[chrom]
+        self.assertEqual([p.name for p in self.work.glob("*.bedGraph")], ["all.bedGraph"])
+        self.assertEqual((self.work / "all.bedGraph").read_text(), reference)
+        for chrom, values in self.read_track("S1.bw", SIZES).items():
             expected = [None] * SIZES[chrom]
             for row in reference.splitlines():
                 name, start, end, count = row.split()
@@ -192,22 +204,18 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(values, expected)
 
     def test_unlocalized_files_fail_before_processing(self):
-        for missing in ("bam", "list"):
+        for missing in ("bam", "table"):
             with self.subTest(missing=missing):
-                self.check_failure("localization error", chromosomes=["chr1"], missing=missing)
+                self.check_failure("localization error", missing=missing)
+        self.table.unlink()
+        self.check_failure("localization error")
         self.bam.unlink()
         self.check_failure("localization error")
 
-    def test_invalid_names_or_ambiguous_requests_fail(self):
-        for sample, chroms, error in [
-            ("x'$(touch INJECTED)", [], "Invalid sample_id"),
-            ("../bad", [], "Invalid sample_id"),
-            ("S1", ["chr3"], "Invalid chromosome"),
-            ("S1", ["chr1", "chr1"], "Expected one unique chromosome"),
-            ("S1", ["chr1\nchr2"], "Expected one unique chromosome"),
-        ]:
-            with self.subTest(sample=sample, chroms=chroms):
-                self.check_failure(error, sample=sample, chromosomes=chroms)
+    def test_invalid_sample_names_fail(self):
+        for sample in ("x'$(touch INJECTED)", "../bad"):
+            with self.subTest(sample=sample):
+                self.check_failure("Invalid sample_id", sample=sample)
 
     def test_rejects_wrong_sort_order_and_corrupt_bam(self):
         make_bam(self.bam, "queryname")
@@ -216,13 +224,15 @@ class CoverageTests(unittest.TestCase):
         self.assertNotEqual(self.execute().returncode, 0)
         self.assertFalse(list(self.work.rglob("*.bw")))
 
-    def test_interior_bam_corruption_stops_both_layouts_before_conversion(self):
+    def test_interior_bam_corruption_stops_before_conversion(self):
         make_bam(self.bam, records=[(0, 1, 0, "1M")] * 12000 + [(2, 3, 0, "1M")] * 12000)
         table = self.base / "genes.tsv"
         table.write_text("chr1\t1\t4\tG1\tG\t+\nchr2\t1\t4\tG2\tH\t-\n")
-        result = self.execute(["chr1", "chr2"], table=table)
+        result = self.execute(table=table)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual([row[-1] for row in self.collect_outputs()], [12000, 12000])
+        self.assertEqual(self.collect_outputs(), [("S1", "*", "S1.bw", 42, 24000)])
+        track = self.read_track("S1.bw", SIZES)
+        self.assertEqual([sum(track[c]) for c in ("chr1", "chr2")], [12000, 12000])
 
         # Flip a CRC bit in the fourth BGZF block. Keep the header and EOF intact.
         data = bytearray(self.bam.read_bytes())
@@ -232,18 +242,18 @@ class CoverageTests(unittest.TestCase):
         self.assertLess(offset, len(data) - 28)
         data[offset - 8] ^= 1
         self.bam.write_bytes(data)
-        for chroms in ([], ["chr1", "chr2"]):
-            with self.subTest(chromosomes=chroms):
-                result = self.execute(chroms, table=table)
-                self.assertIn("Counting 5-prime", result.stdout)
-                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertNotIn("Converting bedGraph", result.stdout)
-                for pattern in ("*.bw", "*.rows.zip", "*.coverage.tsv"):
-                    self.assertFalse(list(self.work.rglob(pattern)))
+        result = self.execute(table=table)
+        self.assertIn("Counting 5-prime", result.stdout)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Converting bedGraph", result.stdout)
+        for pattern in ("*.bw", "*.rows.zip", "*.coverage.tsv"):
+            self.assertFalse(list(self.work.rglob(pattern)))
 
-    def test_repeated_chromosome_cannot_overwrite_split_counts(self):
+    def test_repeated_chromosome_stops_conversion(self):
         make_bam(self.bam, records=[(0, 1, 0, "1M"), (2, 3, 0, "1M"), (0, 8, 0, "1M")])
-        self.check_failure("Repeated chromosome block", chromosomes=["chr1", "chr2"])
+        self.check_failure("not in single block")
+        self.assertFalse(list(self.work.rglob("*.rows.zip")))
+        self.assertFalse(list(self.work.rglob("*.coverage.tsv")))
 
 
 if __name__ == "__main__":

@@ -79,11 +79,15 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return work
 
-    def prepare(self, protein_coding_only=True):
-        values = dict(gtf=GTF, chromosomes=["chr2", "chr1"], protein_coding_only=protein_coding_only)
+    def prepare(self, gene_biotypes=None):
+        if gene_biotypes is None:
+            gene_biotypes = next(d.expr.literal.json for d in self.doc.workflow.inputs
+                                 if d.name == "gene_biotypes")
+            self.assertEqual(gene_biotypes, ["protein_coding", "lncRNA"])
+        values = dict(gtf=GTF, chromosomes=["chr2", "chr1"], gene_biotypes=gene_biotypes)
         self.paths[GENES] = self.run_stage("PrepareGenes", values) / "genes.tsv"
 
-    def plan(self, *, fail=False, missing=None, protein_coding_only=True, expected=None, **overrides):
+    def plan(self, *, fail=False, missing=None, gene_biotypes=None, expected=None, **overrides):
         values = dict(chromosomes=["chr2", "chr1"], sample_ids=["B", "A.1"],
                       track_names=self.names, bigwig_count=len(self.names), reference_count=1)
         values.update(overrides)
@@ -92,7 +96,7 @@ class MatrixTests(unittest.TestCase):
         if fail or missing:
             return
         if GENES not in self.paths:
-            self.prepare(protein_coding_only)
+            self.prepare(gene_biotypes)
         self.paths[SAMPLES] = work / "samples.txt"
         self.assertEqual(self.paths[SAMPLES].read_text().splitlines(), values["sample_ids"])
 
@@ -120,7 +124,7 @@ class MatrixTests(unittest.TestCase):
                     for name in archive.getnames()}
 
     def test_two_chromosomes_across_all_samples(self):
-        self.plan()
+        self.plan(gene_biotypes=["protein_coding"])
         first = self.read_matrices(self.build("chr1"), "chr1")
         self.assertEqual(first, {
             "G1.2.csv.gz": ["Sample_ID,chr1:0,chr1:1,chr1:2,chr1:3,chr1:4", "B,0,1,2,3,4", "A.1,0,0,0,0,0"],
@@ -128,13 +132,14 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(self.read_matrices(self.build("chr2"), "chr2"), {
             "G3.csv.gz": ["Sample_ID,chr2:0,chr2:1,chr2:2", "B,20,21,22", "A.1,30,31,32"]})
 
-    def test_unpadded_all_genes_plain_gtf(self):
+    def test_default_includes_coding_and_lncRNA_plain_gtf(self):
         self.paths[GTF] = self.base / "annotation.gtf"
         self.paths[GTF].write_text(ANNOTATION)
-        self.plan(protein_coding_only=False)
+        self.plan()
         matrices = self.read_matrices(self.build("chr1", flank_bp=0, genes_per_batch=64), "chr1")
         self.assertEqual(set(matrices), {"L.csv.gz", "G1.2.csv.gz", "G2.csv.gz"})
         self.assertEqual(matrices["G1.2.csv.gz"][0], "Sample_ID,chr1:1,chr1:2,chr1:3")
+        self.assertEqual(matrices["L.csv.gz"][1], "B,0,1,2,3,4,5,6,7,8,9")
 
     def test_intervals_crossing_gene_edges_are_clipped(self):
         with pyBigWig.open(str(self.paths[self.uris[2]]), "w") as bw:
@@ -145,23 +150,25 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(matrices["G1.2.csv.gz"][1], "B,2,2,12")
         self.assertEqual(matrices["G2.csv.gz"][1], "B,12,12,12")
 
-    def sample_coverage(self, *, flank=50):
-        self.prepare()
-        for sample, chromosomes in (("B", ["chr2", "chr1"]), ("A.1", [])):
+    def sample_coverage(self, *, flank=50, gene_biotypes=None):
+        self.prepare(gene_biotypes)
+        self.names = ["A.1.bw", "B.bw"]
+        self.uris = ["gs://cohort/" + name for name in self.names]
+        for sample in ("B", "A.1"):
             bam = self.base / f"{sample}.bam"
             make_bam(bam, records=[(0, 3, 0, "1M"), (2, 2, 0, "1M")] if sample == "B" else None)
             uri = "gs://input/" + bam.name
             self.paths[uri] = bam
-            values = dict(bam=uri, sample_id=sample, chromosomes=chromosomes,
-                          gene_table=GENES, flank_bp=flank)
+            values = dict(bam=uri, sample_id=sample, gene_table=GENES, flank_bp=flank)
             work = self.run_stage("CountReadEnds", values)
+            self.assertEqual([p.name for p in (work / "tracks").glob("*.bw")], [sample + ".bw"])
             self.paths[f"gs://cohort/{sample}.coverage.tsv"] = work / f"{sample}.coverage.tsv"
             for track_path in list((work / "tracks").glob("*.bw")) + list((work / "rows").glob("*.zip")):
                 self.paths["gs://cohort/" + track_path.name] = track_path
 
     def test_stage_one_bigwigs_and_default_padding(self):
         self.sample_coverage()
-        self.plan()
+        self.plan(expected=[[1, 0], [1, 0]])
         flank = next(d.expr.literal.value for d in self.doc.workflow.inputs if d.name == "flank_bp")
         self.assertEqual(flank, 50)
         work = self.build("chr1", flank_bp=flank)
@@ -179,10 +186,11 @@ class MatrixTests(unittest.TestCase):
 
     def test_merged_gene_rows_match_bigwigs_byte_for_byte(self):
         self.sample_coverage(flank=1)
-        self.plan()
+        self.plan(expected=[[1, 0], [1, 0]])
         expected = {chrom: self.build(chrom) for chrom in ("chr1", "chr2")}
         self.assertEqual(self.read_matrices(expected["chr1"], "chr1")["G1.2.csv.gz"][1:],
                          ["B,0,0,0,1,0", "A.1,0,2,1,0,0"])
+        self.assertIn("L.csv.gz", self.read_matrices(expected["chr1"], "chr1"))
         for uri in self.uris:
             self.paths[uri].unlink()
         self.plan_rows()
@@ -214,6 +222,20 @@ class MatrixTests(unittest.TestCase):
                     if data is not None:
                         z.writestr(name, data)
             self.build("chr1", fail=True)
+
+    def test_expand_coding_only_selection_from_existing_bigwigs(self):
+        self.sample_coverage(flank=1, gene_biotypes=["protein_coding"])
+        original = self.paths[GENES]
+        self.prepare()
+        self.plan(expected=[[1, 0], [1, 0]])
+        expanded = self.read_matrices(self.build("chr1"), "chr1")
+        self.assertIn("L.csv.gz", expanded)
+
+        self.plan_rows()
+        self.build("chr1", fail="Missing, unexpected or duplicate gene rows")
+        self.paths[GENES] = original
+        coding = self.read_matrices(self.build("chr1"), "chr1")
+        self.assertEqual(coding, {key: rows for key, rows in expanded.items() if key != "L.csv.gz"})
 
     def test_same_bigwig_name_with_two_possible_owners(self):
         for owner, scope, other in [("A", "chr1", "A.chr1"), ("A.chr1", "*", "A")]:

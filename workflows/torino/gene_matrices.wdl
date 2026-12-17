@@ -11,7 +11,7 @@ workflow TorinoGeneMatrices {
         Array[String]+ chromosomes
         File? gtf
         File? gene_table
-        Boolean protein_coding_only = true
+        Array[String]+ gene_biotypes = ["protein_coding", "lncRNA"]
         Int flank_bp = 50
         Int genes_per_batch = 64
         Int memory_gb = 8
@@ -39,7 +39,7 @@ workflow TorinoGeneMatrices {
             input:
                 gtf = select_first([gtf]),
                 chromosomes = chromosomes,
-                protein_coding_only = protein_coding_only
+                gene_biotypes = gene_biotypes
         }
     }
     File annotation = select_first([gene_table, PrepareGenes.gene_table])
@@ -77,6 +77,7 @@ workflow TorinoGeneMatrices {
         sample_ids: "Unique sample IDs in the desired matrix row order."
         chromosomes: "Unique reference names matching the annotation and coverage files."
         gtf: "GTF or gzip-compressed GTF with gene features for the same genome assembly."
+        gene_biotypes: "Exact GTF biotypes to include. Use * alone for all genes. An existing gene_table already sets the selection."
         genes_per_batch: "Number of gene CSVs to write concurrently per chromosome."
     }
 }
