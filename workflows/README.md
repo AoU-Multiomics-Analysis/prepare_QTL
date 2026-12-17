@@ -38,7 +38,7 @@ The independent `common/ExportRegenie.wdl` helper can export an existing BED.
 | Torino | [`torino/prepare_genes.wdl`](torino/prepare_genes.wdl) | Select gene spans from a GTF once for the cohort. See the [Terra guide](torino/README.md). |
 | Torino | [`torino/bam_to_bigwig.wdl`](torino/bam_to_bigwig.wdl) | Use one sample BAM and the shared gene table to write one genome-wide bigWig and a gene-row ZIP for each chromosome in the table. |
 | Torino | [`torino/prepare_filters.wdl`](torino/prepare_filters.wdl) | Prepare candidate genes and position masks once per cohort. Use the Step 1 gene table, the full GTF and the RNA-SeQC 2 gene TPM matrix. |
-| Torino | [`torino/gene_matrices.wdl`](torino/gene_matrices.wdl) | Apply the filter plan as each sample batch merges saved rows or bigWigs. Check the count threshold across all batches in the final chromosome merge. Omit the plan for raw matrices. |
+| Torino | [`torino/gene_matrices.wdl`](torino/gene_matrices.wdl) | Supply a Terra sample manifest, the Step 1 gene table and the chromosomes. Merge saved rows or bigWigs by sample batch. An optional filter plan enables masking and a final count check across all batches. |
 | Methylation | `methylation/prepare_mQTL.wdl` | Prepare QTL phenotypes from an existing merged methylation BED. |
 | Methylation | `methylation/ProcessMethylationSample.wdl` | Per-sample Terra-table processing. |
 | Methylation | `methylation/AggregateMethylationCohort.wdl` | Cohort aggregation from one compact `CohortManifest`. |
