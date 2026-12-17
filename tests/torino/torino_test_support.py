@@ -17,7 +17,7 @@ class CloudFiles(WDL.StdLib.Base):
         return uri
 
 
-def run_task(task, values, paths, work, *, localize_lists=True, mount=None):
+def run_task(task, values, paths, work, *, localize_lists=True, missing_list=None, mount=None):
     env = WDL.values_from_json(values, task.available_inputs)
     env = WDL.Value.rewrite_env_paths(env, lambda f: str(paths.get(f.value, f.value)))
     stdlib = CloudFiles(work)
@@ -28,6 +28,8 @@ def run_task(task, values, paths, work, *, localize_lists=True, mount=None):
     command = task.command.eval(env, stdlib).value
     if localize_lists:
         for uri, path in stdlib.paths.items():
+            if missing_list and Path(path).read_text().splitlines() == values[missing_list]:
+                continue
             command = command.replace(uri, path)
     # Local Cromwell invokes the system Bash, which may differ from the one on PATH.
     run = ["/bin/bash", "-s"]
