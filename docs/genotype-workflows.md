@@ -52,6 +52,7 @@ Append either or both columns. Use `.` for an absent value in a row.
 - **`reference_panel`** supplies a phased `.bref3`, `.vcf`, `.vcf.gz` or `.vcf.bgz` file.
   Use the same genome build, chromosome label, marker order and alleles as the study.
   The panel must contain all study markers. The audit fails if Beagle drops a study marker.
+  Panel IDs can replace study IDs in the VCF and PVAR. Match records by position and alleles.
   With a panel, Beagle can add markers. Use the VCF for dosage estimates and the `IMP` flag.
 
 ### Phasing and checks
@@ -63,7 +64,7 @@ Without a reference panel, the workflow sets `impute=false`. Beagle still fills 
 See the [Beagle manual](https://faculty.washington.edu/browning/beagle/beagle_5.5_17Dec24.pdf).
 
 The audit checks the sample order, study markers, alleles and observed genotype pairs.
-It permits allele swaps. It rejects a study marker with no observed genotype and any unphased or incomplete output call.
+The order of the two alleles in a genotype can change. REF and ALT must stay the same. It rejects a study marker with no observed genotype and any unphased or incomplete output call.
 The audit restores provisional reference flags (`INFO/PR`) before the PLINK import.
 The import uses phased GT calls and restores the study sample fields after an IID order check.
 Keep the source files for the original missingness pattern.

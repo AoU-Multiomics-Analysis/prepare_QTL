@@ -226,6 +226,36 @@ class Beagle55Tests(unittest.TestCase):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
                 self.parse_manifest(Path(tmp).resolve(), text, archive, error)
 
+    def test_map_selection_by_chromosome(self):
+        # Evaluate the WDL expressions with cloud Files and deliberately reversed glob order.
+        loop = next(n for n in self.doc.workflow.body if isinstance(n, WDL.Tree.Scatter))
+        nested = next(n for n in loop.body if isinstance(n, WDL.Tree.Scatter))
+        match, = nested.body
+        select = next(n for n in loop.body if isinstance(n, WDL.Tree.Decl) and n.name == "genetic_map")
+        lib = WDL.StdLib.Base("1.0")
+        maps = ["gs://outputs/maps/chr3.map", "gs://outputs/maps/chr22.map"]
+        for source, individual, expected in [(maps, None, maps[1]), ([], FILES["genetic_map"], FILES["genetic_map"]),
+                                             ([], None, None)]:
+            with self.subTest(source=source, individual=individual):
+                row = WDL.Value.from_json(WDL.Type.Array(WDL.Type.String()), ["22", "pgen"])
+                env = WDL.Env.Bindings().bind("row", row)
+                env = env.bind("ValidateManifest.maps", WDL.Value.from_json(WDL.Type.Array(WDL.Type.File()), source))
+                matches = []
+                for candidate in nested.expr.eval(env, lib).value:
+                    local = env.bind(nested.variable, candidate)
+                    if match.expr.eval(local, lib).value:
+                        matches.append(match.body[0].expr.eval(local, lib).value)
+                    else:
+                        matches.append(None)
+                optional = WDL.Type.File(optional=True)
+                archive = FILES["genetic_map_archive"] if source else None
+                env = env.bind("genetic_map_archive", WDL.Value.from_json(optional, archive))
+                env = env.bind("row_map", WDL.Value.from_json(optional, individual))
+                env = env.bind("archive_map", WDL.Value.from_json(WDL.Type.Array(optional), matches))
+                selected = select.expr.eval(env, lib)
+                self.assertIsInstance(selected, WDL.Value.File if expected else WDL.Value.Null)
+                self.assertEqual(selected.value, expected)
+
     def test_cloud_paths_and_missing_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
