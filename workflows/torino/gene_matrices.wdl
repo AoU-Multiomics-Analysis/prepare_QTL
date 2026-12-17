@@ -11,8 +11,12 @@ workflow TorinoGeneMatrices {
         Array[String]+ chromosomes
         File? gtf
         File? gene_table
+        File? filter_plan
+        Int min_counts = 100
+        Int min_samples = 30
         Array[String]+ gene_biotypes = ["protein_coding", "lncRNA"]
         Int flank_bp = 50
+        Int samples_per_batch = 100
         Int genes_per_batch = 64
         Int memory_gb = 8
         Int extra_disk_gb = 50
@@ -21,12 +25,19 @@ workflow TorinoGeneMatrices {
 
     # Only basenames are metadata. The planner never opens the coverage files.
     Array[File] tracks = flatten([bigwigs, gene_rows])
+    # Resolve the optional File here. Cromwell can require it inside a nested scatter.
+    Array[File] plans = select_all([filter_plan])
+    Boolean filtering = length(plans) > 0
     scatter (track in tracks) {
         String track_name = basename(track)
     }
     call PlanMatrices {
         input:
             sample_ids = sample_ids,
+            filtering = filtering,
+            min_counts = min_counts,
+            min_samples = min_samples,
+            samples_per_batch = samples_per_batch,
             track_names = track_name,
             coverage_summaries = coverage_summaries,
             chromosomes = chromosomes,
@@ -45,28 +56,59 @@ workflow TorinoGeneMatrices {
     File annotation = select_first([gene_table, PrepareGenes.gene_table])
 
     scatter (i in range(length(chromosomes))) {
-        # Keep the original File values. Only this chromosome's tracks localize.
-        scatter (j in PlanMatrices.track_indices[i]) {
-            File selected_track = tracks[j]
+        Array[Array[Int]] batches = PlanMatrices.track_indices[i]
+        scatter (b in range(length(batches))) {
+            # Each worker receives only the tracks for its chromosome and sample slice.
+            scatter (j in batches[b]) {
+                File selected_track = tracks[j]
+            }
+            call BuildGeneMatrices {
+                input:
+                    chromosome = chromosomes[i],
+                    tracks = selected_track,
+                    sample_list = PlanMatrices.sample_list,
+                    batch_index = b,
+                    samples_per_batch = samples_per_batch,
+                    gene_table = annotation,
+                    filter_plans = plans,
+                    min_counts = min_counts,
+                    flank_bp = flank_bp,
+                    genes_per_batch = genes_per_batch,
+                    memory_gb = memory_gb,
+                    extra_disk_gb = extra_disk_gb,
+                    preemptible_attempts = preemptible_attempts
+            }
         }
-        call BuildGeneMatrices {
-            input:
-                chromosome = chromosomes[i],
-                tracks = selected_track,
-                sample_list = PlanMatrices.sample_list,
-                gene_table = annotation,
-                flank_bp = flank_bp,
-                genes_per_batch = genes_per_batch,
-                memory_gb = memory_gb,
-                extra_disk_gb = extra_disk_gb,
-                preemptible_attempts = preemptible_attempts
+        File first_index = BuildGeneMatrices.gene_index[0]
+        # Even a single filtered block must pass the cohort threshold.
+        if (filtering || length(batches) > 1) {
+            call MergeGeneMatrices {
+                input:
+                    chromosome = chromosomes[i],
+                    blocks = BuildGeneMatrices.archive,
+                    gene_index = first_index,
+                    filtering = filtering,
+                    min_counts = min_counts,
+                    min_samples = min_samples,
+                    sample_list = PlanMatrices.sample_list,
+                    samples_per_batch = samples_per_batch,
+                    genes_per_batch = genes_per_batch,
+                    memory_gb = memory_gb,
+                    extra_disk_gb = extra_disk_gb,
+                    preemptible_attempts = preemptible_attempts
+            }
         }
+        File combined_archive = select_first([MergeGeneMatrices.archive, BuildGeneMatrices.archive[0]])
+        File combined_index = select_first([MergeGeneMatrices.merged_index, first_index])
     }
 
     output {
-        Array[File] matrix_archives = BuildGeneMatrices.archive
-        Array[File] gene_indexes = BuildGeneMatrices.gene_index
+        Array[File] matrix_archives = combined_archive
+        Array[File] gene_indexes = combined_index
         File sample_order = PlanMatrices.sample_list
+        Array[File] filter_stats = flatten(select_all(MergeGeneMatrices.stats))
+        Array[File] excluded_genes = flatten(select_all(MergeGeneMatrices.excluded))
+        Array[File] masked_regions = flatten(select_all(MergeGeneMatrices.masked))
     }
 
     parameter_meta {
@@ -78,13 +120,21 @@ workflow TorinoGeneMatrices {
         chromosomes: "Unique reference names matching the annotation and coverage files."
         gtf: "GTF or gzip-compressed GTF with gene features for the same genome assembly."
         gene_biotypes: "Exact GTF biotypes to include. Use * alone for all genes. An existing gene_table already sets the selection."
-        genes_per_batch: "Number of gene CSVs to write concurrently per chromosome."
+        filter_plan: "Use TorinoPrepareFilters.filter_plan with the same cohort, gene table and flank. Omit for raw matrices."
+        min_counts: "Minimum 5-prime ends in a sample after masking. Used only with filter_plan."
+        min_samples: "Minimum eligible samples across all blocks to retain a gene. Used only with filter_plan."
+        samples_per_batch: "Maximum samples per chromosome block. A single raw block skips the second merge."
+        genes_per_batch: "Number of gene CSVs to write concurrently in each task."
     }
 }
 
 task PlanMatrices {
     input {
         Array[String] sample_ids
+        Boolean filtering = false
+        Int min_counts = 100
+        Int min_samples = 30
+        Int samples_per_batch = 100
         Array[String] track_names
         Array[File] coverage_summaries
         Array[String] chromosomes
@@ -97,6 +147,8 @@ task PlanMatrices {
         echo "stage=PlanMatrices start_time=$(date -u +%FT%TZ)"
         python3 - \
             --bigwig-count ~{bigwig_count} --reference-count ~{reference_count} \
+            ~{true="--filtering" false="" filtering} --min-counts ~{min_counts} --min-samples ~{min_samples} \
+            --samples-per-batch ~{samples_per_batch} \
             --samples '~{write_lines(sample_ids)}' --sample-count ~{length(sample_ids)} \
             --tracks '~{write_lines(track_names)}' --track-count ~{length(track_names)} \
             --summaries '~{write_lines(coverage_summaries)}' --summary-count ~{length(coverage_summaries)} \
@@ -153,6 +205,10 @@ task PlanMatrices {
 
         parser = argparse.ArgumentParser()
         parser.add_argument("--bigwig-count", type=int, required=True)
+        parser.add_argument("--filtering", action="store_true")
+        parser.add_argument("--min-counts", type=int, required=True)
+        parser.add_argument("--min-samples", type=int, required=True)
+        parser.add_argument("--samples-per-batch", type=int, required=True)
         parser.add_argument("--reference-count", type=int, required=True)
         parser.add_argument("--summaries", type=readable, required=True)
         parser.add_argument("--summary-count", type=int, required=True)
@@ -160,11 +216,15 @@ task PlanMatrices {
             parser.add_argument("--" + key + "s", type=readable, required=True)
             parser.add_argument("--" + key + "-count", type=int, required=True)
         args = parser.parse_args()
+        if args.samples_per_batch < 1:
+            raise SystemExit("samples_per_batch must be positive")
         if args.reference_count != 1:
             raise SystemExit("Supply exactly one of gene_table and gtf")
         if not args.track_count or args.bigwig_count not in (0, args.track_count):
             raise SystemExit("Supply exactly one nonempty list of bigwigs or gene_rows")
         samples = names(args.samples, args.sample_count, "sample ID")
+        if args.filtering and (args.min_counts < 1 or not 1 <= args.min_samples <= len(samples)):
+            raise SystemExit("Set positive min_counts and min_samples within the cohort size")
         chroms = names(args.chromosomes, args.chromosome_count, "chromosome")
         tracks = names(args.tracks, args.track_count, "coverage filename")
         if args.bigwig_count:
@@ -194,20 +254,22 @@ task PlanMatrices {
                 if len(matches) != 1:
                     raise SystemExit(f"Expected one track for {sample} on {chrom}, found {len(matches)}")
                 row.append(matches[0])
-            indices.append(row)
+            step = args.samples_per_batch
+            indices.append([row[n:n + step] for n in range(0, len(row), step)])
 
         Path("samples.txt").write_text("\n".join(samples) + "\n")
-        # Structured matrix of input ordinals, never file paths.
+        # Input ordinals grouped by chromosome, batch and sample. No paths.
         with open("indices.json", "w") as out:
             json.dump(indices, out, separators=(",", ":"))
         print(f"dimensions={len(samples)}_samples,{len(chroms)}_chromosomes,{len(tracks)}_files")
+        print(f"Planned {len(indices[0])} sample batches per chromosome")
         PY
         echo "stage=PlanMatrices completion_time=$(date -u +%FT%TZ) outputs=samples.txt,indices.json"
     >>>
 
     output {
         File sample_list = "samples.txt"
-        Array[Array[Int]] track_indices = read_json("indices.json")
+        Array[Array[Array[Int]]] track_indices = read_json("indices.json")
     }
 
     runtime {
@@ -223,7 +285,11 @@ task BuildGeneMatrices {
         String chromosome
         Array[File] tracks
         File sample_list
+        Int batch_index = 0
+        Int samples_per_batch = 100
         File gene_table
+        Array[File] filter_plans = []
+        Int min_counts = 100
         Int flank_bp
         Int genes_per_batch
         Int memory_gb
@@ -237,13 +303,17 @@ task BuildGeneMatrices {
         python3 - \
             --chromosome '~{sub(chromosome, "'", "'\"'\"'")}' \
             --tracks '~{write_lines(tracks)}' \
+            --filter-plans '~{write_lines(filter_plans)}' --plan-count ~{length(filter_plans)} \
+            --min-counts ~{min_counts} \
             --sample-list '~{sub(sample_list, "'", "'\"'\"'")}' \
+            --batch-index ~{batch_index} --samples-per-batch ~{samples_per_batch} \
             --gene-table '~{sub(gene_table, "'", "'\"'\"'")}' \
             --flank-bp ~{flank_bp} --genes-per-batch ~{genes_per_batch} <<'PY'
         import argparse
         from contextlib import ExitStack
         import gzip
         import hashlib
+        import json
         import os
         from pathlib import Path
         import re
@@ -258,7 +328,7 @@ task BuildGeneMatrices {
                 raise SystemExit(f"localization error: expected a readable local file: {value}")
             return path
 
-        def write_row(out, bw, sample, chrom, start, end):
+        def bigwig_row(bw, sample, chrom, start, end):
             # Expand only the intersecting runs. Missing coverage is not an observed zero.
             row = bytearray(sample.encode())
             cursor = start
@@ -271,7 +341,7 @@ task BuildGeneMatrices {
             if cursor != end:
                 raise SystemExit(f"Incomplete coverage for {sample} at {chrom}:{cursor}")
             row.append(10)
-            out.write(row)
+            return row
 
         def check_archive(path, sample, chrom, flank, digest, expected):
             with zipfile.ZipFile(path) as z:
@@ -282,19 +352,68 @@ task BuildGeneMatrices {
                     raise SystemExit(f"Sample, chromosome, gene table or flank mismatch in {path.name}")
                 return int(size)
 
-        def copy_row(out, z, sample, gid, width):
+        def saved_row(z, sample, gid, width):
             row = z.read(gid + ".csv")
             prefix = sample.encode() + b","
             if (not row.startswith(prefix) or not row.endswith(b"\n") or row.endswith(b",\n")
                     or row.count(b",") != width or b",," in row
                     or row[len(prefix):-1].translate(None, b"0123456789,")):
                 raise SystemExit(f"Invalid sample ID, count or row width for {sample} in {gid}")
-            out.write(row)
+            return row
+
+        def load_plan(path, chrom, cohort, flank, digest, selected):
+            with zipfile.ZipFile(path) as z:
+                manifest = json.loads(z.read("manifest.json"))
+                if (manifest["version"] != 1 or manifest["flank_bp"] != flank
+                        or sorted(manifest["sample_ids"]) != sorted(cohort)
+                        or manifest["gene_table_sha256"].get(chrom) != digest):
+                    raise SystemExit(f"Incompatible filter plan for {chrom}. Check samples, flank and gene table.")
+                rules = json.loads(z.read(chrom + ".json"))
+            if set(rules) != {row[0] for row in selected}:
+                raise SystemExit(f"Missing or extra genes in filter plan for {chrom}")
+            return rules
+
+        def retained_spans(rule, left, right, end_with_flank):
+            # The plan uses genomic coordinates. Only the track knows the chromosome end.
+            cursor = left
+            spans, clipped = [], []
+            for lo, hi in rule["mask"]:
+                if not cursor <= lo < hi <= end_with_flank:
+                    raise SystemExit("Invalid or overlapping mask intervals in filter plan")
+                if cursor < min(lo, right):
+                    spans.append((cursor, min(lo, right)))
+                if lo < right:
+                    clipped.append([lo, min(hi, right)])
+                cursor = hi
+            if cursor < right:
+                spans.append((cursor, right))
+            rule["mask"] = clipped
+            return spans
+
+        nonzero = re.compile(rb"[1-9][0-9]*")
+
+        def apply_mask(row, sample, left, spans, masked, totals, minimum):
+            counts = row[len(sample) + 1:-1]
+            before = after = sum(map(int, nonzero.findall(counts)))
+            if masked:
+                fields = counts.split(b",")
+                kept = b",".join(b",".join(fields[a-left:b-left]) for a, b in spans)
+                after = sum(map(int, nonzero.findall(kept)))
+                row = sample.encode() + b"," + kept + b"\n"
+            totals[0] += before
+            totals[1] += after
+            totals[2] += int(after >= minimum)
+            return row
 
         parser = argparse.ArgumentParser()
         parser.add_argument("--chromosome", required=True)
         parser.add_argument("--tracks", type=readable, required=True)
+        parser.add_argument("--filter-plans", type=readable, required=True)
+        parser.add_argument("--plan-count", type=int, required=True)
+        parser.add_argument("--min-counts", type=int, required=True)
         parser.add_argument("--sample-list", type=readable, required=True)
+        parser.add_argument("--batch-index", type=int, required=True)
+        parser.add_argument("--samples-per-batch", type=int, required=True)
         parser.add_argument("--gene-table", type=readable, required=True)
         parser.add_argument("--flank-bp", type=int, required=True)
         parser.add_argument("--genes-per-batch", type=int, required=True)
@@ -304,10 +423,20 @@ task BuildGeneMatrices {
             raise SystemExit("Invalid chromosome")
         if args.flank_bp < 0 or args.genes_per_batch < 1:
             raise SystemExit("flank_bp must be nonnegative and genes_per_batch must be positive")
-        samples = args.sample_list.read_text().splitlines()
+        cohort = args.sample_list.read_text().splitlines()
+        if args.batch_index < 0 or args.samples_per_batch < 1:
+            raise SystemExit("Invalid sample batch")
+        first_sample = args.batch_index * args.samples_per_batch
+        samples = cohort[first_sample:first_sample + args.samples_per_batch]
+        # With no plan, write_lines([]) may still contain a final newline.
+        plans = [readable(p) for p in args.filter_plans.read_text().splitlines()] if args.plan_count else []
+        if len(plans) != args.plan_count or len(plans) > 1 or (plans and args.min_counts < 1):
+            raise SystemExit("Expected at most one filter plan and positive min_counts")
+        split = bool(plans) or len(cohort) > args.samples_per_batch
         paths = [readable(line) for line in args.tracks.read_text().splitlines()]
-        if not samples or len(paths) != len(samples) or len(set(samples)) != len(samples):
+        if not samples or len(paths) != len(samples) or len(set(cohort)) != len(cohort):
             raise SystemExit("Expected one coverage file per unique sample ID")
+        print(f"{chrom}: samples {first_sample + 1}-{first_sample + len(samples)} of {len(cohort)}", flush=True)
         selected = []
         digest = hashlib.sha256()
         expected = {"metadata.tsv"}
@@ -324,6 +453,10 @@ task BuildGeneMatrices {
         if not selected:
             raise SystemExit(f"No genes on {chrom}")
 
+        # Keep the full gene table for ZIP validation, even for excluded targets.
+        rules = load_plan(plans[0], chrom, cohort, args.flank_bp, digest.hexdigest(), selected) if plans else {}
+        if plans:
+            print(f"Applying masks before counting samples with >= {args.min_counts} read ends", flush=True)
         use_rows = paths[0].name.endswith(".rows.zip")
         print("Checking gene row archives" if use_rows else "Checking bigWigs", flush=True)
         length = None
@@ -342,16 +475,31 @@ task BuildGeneMatrices {
             length = size
 
         genes = []
+        spans = {}
+        totals = {}
         for gid, symbol, strand, start, end in selected:
             if end > length:
                 raise SystemExit(f"Gene {gid} exceeds the length of {chrom}")
             left = max(0, start - args.flank_bp)
             right = min(length, end + args.flank_bp)
+            if plans:
+                rule = rules[gid]
+                spans[gid] = retained_spans(rule, left, right, end + args.flank_bp)
+                if rule["status"] in ("not_protein_coding", "no_principal_exons", "excessive_overlap"):
+                    continue
+                if rule["status"] != "candidate" or not spans[gid]:
+                    raise SystemExit(f"Invalid candidate in filter plan for {gid}")
+                totals[gid] = [0, 0, 0]
+            else:
+                spans[gid] = [(left, right)]
             genes.append((gid, symbol, strand, start, end, left, right))
         print(f"dimensions={chrom},{len(samples)}_samples,{len(genes)}_genes", flush=True)
 
         # Bound open files by gene batch size. Open only one sample at a time.
-        with tarfile.open(chrom + ".matrices.tar", "w") as archive, open(chrom + ".genes.tsv", "w") as index:
+        # ZIP stores gzip members without recompressing them and checks their CRC on read.
+        target = f"{chrom}.batch-{args.batch_index}.matrices.zip" if split else chrom + ".matrices.tar"
+        index_path = Path(chrom + ".genes.tsv")
+        with (zipfile.ZipFile(target, "w") if split else tarfile.open(target, "w")) as archive, index_path.open("w") as index:
             print("gene_id", "gene_name", "chromosome", "strand", "gene_start0", "gene_end0",
                   "window_start0", "window_end0", "n_positions", "n_samples", "matrix", sep="\t", file=index)
             label = chrom if chrom.startswith("chr") else "chr" + chrom
@@ -364,36 +512,52 @@ task BuildGeneMatrices {
                         for gid, _, _, _, _, left, right in batch:
                             path = Path(tmp) / (gid + ".csv.gz")
                             out = stack.enter_context(gzip.GzipFile(path, "wb", compresslevel=1, mtime=0))
-                            out.write(b"Sample_ID")
-                            for first in range(left, right, 16384):
-                                out.write("".join(f",{label}:{p}" for p in range(first, min(first+16384, right))).encode())
-                            out.write(b"\n")
+                            if args.batch_index == 0:
+                                out.write(b"Sample_ID")
+                                for lo, hi in spans[gid]:
+                                    for first in range(lo, hi, 16384):
+                                        out.write("".join(f",{label}:{p}" for p in range(first, min(first+16384, hi))).encode())
+                                out.write(b"\n")
                             writers.append((out, gid, left, right))
                         for sample, path in zip(samples, paths):
-                            if use_rows:
-                                with zipfile.ZipFile(path) as z:
-                                    for out, gid, left, right in writers:
-                                        copy_row(out, z, sample, gid, right - left)
-                            else:
-                                with pyBigWig.open(str(path)) as bw:
-                                    for out, gid, left, right in writers:
-                                        write_row(out, bw, sample, chrom, left, right)
+                            with (zipfile.ZipFile(path) if use_rows else pyBigWig.open(str(path))) as source:
+                                for out, gid, left, right in writers:
+                                    row = (saved_row(source, sample, gid, right - left) if use_rows else
+                                           bigwig_row(source, sample, chrom, left, right))
+                                    if plans:
+                                        row = apply_mask(row, sample, left, spans[gid], rules[gid]["mask"],
+                                                         totals[gid], args.min_counts)
+                                    out.write(row)
                     for gid, symbol, strand, start, end, left, right in batch:
                         name = gid + ".csv.gz"
                         path = Path(tmp) / name
-                        info = tarfile.TarInfo(name)
-                        info.size = path.stat().st_size
-                        with path.open("rb") as stream:
-                            archive.addfile(info, stream)
-                        print(gid, symbol, chrom, strand, start, end, left, right, right-left,
-                              len(samples), name, sep="\t", file=index)
-        print(f"outputs={chrom}.matrices.tar,{chrom}.genes.tsv")
+                        if split:
+                            archive.write(path, name)
+                        else:
+                            info = tarfile.TarInfo(name)
+                            info.size = path.stat().st_size
+                            with path.open("rb") as stream:
+                                archive.addfile(info, stream)
+                        width = sum(b-a for a, b in spans[gid])
+                        print(gid, symbol, chrom, strand, start, end, left, right, width,
+                              len(cohort), name, sep="\t", file=index)
+            if split:
+                if plans:
+                    # Structured block statistics. Never discard a gene on a batch-local sample count.
+                    report = dict(min_counts=args.min_counts, rules=rules, counts=totals)
+                    archive.writestr("filter.json", json.dumps(report, separators=(",", ":")),
+                                     compress_type=zipfile.ZIP_DEFLATED)
+                index.flush()
+                signature = hashlib.sha256(index_path.read_bytes()).hexdigest()
+                meta = f"v1\t{chrom}\t{length}\t{args.flank_bp}\t{signature}\t{args.batch_index}\n"
+                archive.writestr("metadata.tsv", meta + "\n".join(samples) + "\n")
+        print(f"outputs={target},{index_path}")
         PY
         echo "stage=BuildGeneMatrices completion_time=$(date -u +%FT%TZ)"
     >>>
 
     output {
-        File archive = "~{chromosome}.matrices.tar"
+        File archive = flatten([glob("*.matrices.tar"), glob("*.matrices.zip")])[0]
         File gene_index = "~{chromosome}.genes.tsv"
     }
 
@@ -401,7 +565,200 @@ task BuildGeneMatrices {
         docker: "quay.io/biocontainers/wizardeye@sha256:004c0ed789eb9623c1b38980898f85c0012bbf1b04072055502b2cb2f624a502"
         cpu: 1
         memory: "~{memory_gb} GB"
-        disks: "local-disk ~{ceil(size(tracks, 'GB') + size(gene_table, 'GB')) + extra_disk_gb} SSD"
+        disks: "local-disk ~{ceil(size(tracks, 'GB') + size(gene_table, 'GB') + size(filter_plans, 'GB')) + extra_disk_gb} SSD"
+        preemptible: preemptible_attempts
+    }
+}
+
+task MergeGeneMatrices {
+    input {
+        String chromosome
+        Boolean filtering = false
+        Int min_counts = 100
+        Int min_samples = 30
+        Array[File] blocks
+        File sample_list
+        File gene_index
+        Int samples_per_batch
+        Int genes_per_batch
+        Int memory_gb
+        Int extra_disk_gb
+        Int preemptible_attempts
+    }
+
+    command <<<
+        set -euo pipefail
+        echo "stage=MergeGeneMatrices start_time=$(date -u +%FT%TZ)"
+        python3 - \
+            --chromosome '~{sub(chromosome, "'", "'\"'\"'")}' \
+            --blocks '~{write_lines(blocks)}' \
+            ~{true="--filtering" false="" filtering} --min-counts ~{min_counts} --min-samples ~{min_samples} \
+            --sample-list '~{sub(sample_list, "'", "'\"'\"'")}' \
+            --gene-index '~{sub(gene_index, "'", "'\"'\"'")}' \
+            --samples-per-batch ~{samples_per_batch} --genes-per-batch ~{genes_per_batch} <<'PY'
+        import argparse
+        import csv
+        import gzip
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
+        import re
+        import shutil
+        import tarfile
+        import tempfile
+        import zipfile
+
+        def readable(value):
+            path = Path(value)
+            if "://" in value or not path.is_file() or not os.access(path, os.R_OK):
+                raise SystemExit(f"localization error: expected a readable local file: {value}")
+            return path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--chromosome", required=True)
+        parser.add_argument("--blocks", type=readable, required=True)
+        parser.add_argument("--filtering", action="store_true")
+        parser.add_argument("--min-counts", type=int, required=True)
+        parser.add_argument("--min-samples", type=int, required=True)
+        parser.add_argument("--gene-index", type=readable, required=True)
+        parser.add_argument("--sample-list", type=readable, required=True)
+        parser.add_argument("--samples-per-batch", type=int, required=True)
+        parser.add_argument("--genes-per-batch", type=int, required=True)
+        args = parser.parse_args()
+        chrom = args.chromosome
+        step = args.samples_per_batch
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", chrom) or min(step, args.genes_per_batch) < 1:
+            raise SystemExit("Invalid chromosome or batch size")
+        samples = args.sample_list.read_text().splitlines()
+        blocks = [readable(line) for line in args.blocks.read_text().splitlines()]
+        if (not samples or len(set(samples)) != len(samples) or (len(blocks) < 2 and not args.filtering)
+                or len(blocks) != len(range(0, len(samples), step))):
+            raise SystemExit(f"Wrong number of sample blocks or duplicate sample IDs on {chrom}")
+        if args.filtering and (args.min_counts < 1 or not 1 <= args.min_samples <= len(samples)):
+            raise SystemExit("Set positive min_counts and min_samples within the cohort size")
+
+        # Every block describes the same full cohort index, including the last short block.
+        signature = hashlib.sha256(args.gene_index.read_bytes()).hexdigest()
+        rows = {}
+        with args.gene_index.open() as index:
+            reader = csv.DictReader(index, delimiter="\t", quoting=csv.QUOTE_NONE)
+            header = reader.fieldnames
+            for row in reader:
+                name = row["matrix"]
+                if (row["chromosome"] != chrom or int(row["n_samples"]) != len(samples)
+                        or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", row["gene_id"])
+                        or row["gene_id"] in rows or name != row["gene_id"] + ".csv.gz"):
+                    raise SystemExit(f"Invalid gene index on {chrom}")
+                rows[row["gene_id"]] = row
+        if not header or (not rows and not args.filtering):
+            raise SystemExit(f"Missing gene index or genes on {chrom}")
+        names = [row["matrix"] for row in rows.values()]
+        expected = names + (["filter.json"] if args.filtering else []) + ["metadata.tsv"]
+
+        reference = None
+        rules = None
+        totals = {gid: [0, 0, 0] for gid in rows}
+        for b, path in enumerate(blocks):
+            with zipfile.ZipFile(path) as block:
+                if block.namelist() != expected:
+                    raise SystemExit(f"Missing, unexpected or out-of-order genes in {path.name}")
+                meta, *ids = block.read("metadata.tsv").decode().splitlines()
+                version, ref, length, flank, digest, batch = meta.split("\t")
+                if reference is None:
+                    reference = (length, flank)
+                if (version != "v1" or ref != chrom or (length, flank) != reference
+                        or digest != signature or batch != str(b) or ids != samples[b*step:(b+1)*step]):
+                    raise SystemExit(f"Incompatible or out-of-order sample block {b} on {chrom}")
+                if args.filtering:
+                    report = json.loads(block.read("filter.json"))
+                    if rules is None:
+                        rules = report["rules"]
+                        if {gid for gid, r in rules.items() if r["status"] == "candidate"} != set(rows):
+                            raise SystemExit("Filter candidates disagree with the gene index")
+                    if (report["rules"] != rules or report["min_counts"] != args.min_counts
+                            or report["counts"].keys() != rows.keys()):
+                        raise SystemExit(f"Inconsistent filter metadata in block {b}")
+                    for gid, counts in report["counts"].items():
+                        before, after, eligible = counts
+                        if (any(type(n) is not int for n in counts) or not 0 <= eligible <= len(ids)
+                                or not eligible * args.min_counts <= after <= before):
+                            raise SystemExit(f"Invalid counts for {gid} in block {b}")
+                        for i, value in enumerate(counts):
+                            totals[gid][i] += value
+        print(f"dimensions={chrom},{len(blocks)}_blocks,{len(samples)}_samples,{len(names)}_genes", flush=True)
+
+        if args.filtering:
+            print(f"Keeping genes with >= {args.min_counts} ends in >= {args.min_samples} samples after masking")
+            names = []
+            with open(chrom + ".filtered.genes.tsv", "w") as index, \
+                    open(chrom + ".filter_stats.tsv", "w") as stats, \
+                    open(chrom + ".excluded_genes.tsv", "w") as excluded, \
+                    gzip.open(chrom + ".masked_regions.bed.gz", "wt") as bed:
+                print(*header, sep="\t", file=index)
+                print("gene_id", "reason", sep="\t", file=excluded)
+                print("gene_id", "status", "exon_basis", "masked_bases", "reference_bases",
+                      "overlap_bases", "n_eligible", "total_counts", "filtered_counts", sep="\t", file=stats)
+                for gid, rule in rules.items():
+                    status = rule["status"]
+                    if status in ("not_protein_coding", "no_principal_exons"):
+                        print(gid, status, *(["NA"] * 7), sep="\t", file=stats)
+                    else:
+                        masked = sum(hi-lo for lo, hi in rule["mask"])
+                        for lo, hi in rule["mask"]:
+                            print(chrom, lo, hi, gid, sep="\t", file=bed)
+                        before = after = eligible = "NA"
+                        if status == "candidate":
+                            before, after, eligible = totals[gid]
+                            status = "kept" if eligible >= args.min_samples else "too_few_samples"
+                        print(gid, status, "appris_principal", masked, rule["reference_bases"],
+                              rule["overlap_bases"], eligible, before, after, sep="\t", file=stats)
+                    if status == "kept":
+                        names.append(rows[gid]["matrix"])
+                        print(*(rows[gid][key] for key in header), sep="\t", file=index)
+                    else:
+                        print(gid, status, sep="\t", file=excluded)
+            print(f"Retained {len(names)} of {len(rules)} genes on {chrom}", flush=True)
+        else:
+            shutil.copyfile(args.gene_index, chrom + ".genes.tsv")
+
+        # A gzip stream can contain successive members. Only block 0 has a CSV header.
+        # Keep one ZIP open at a time and stage only the current group of genes.
+        target = chrom + (".filtered_matrices.tar" if args.filtering else ".matrices.tar")
+        with tarfile.open(target, "w") as archive:
+            for offset in range(0, len(names), args.genes_per_batch):
+                batch = names[offset:offset + args.genes_per_batch]
+                print(f"{chrom}: merging genes {offset + 1}-{offset + len(batch)}", flush=True)
+                with tempfile.TemporaryDirectory(dir=".") as tmp:
+                    for path in blocks:
+                        with zipfile.ZipFile(path) as block:
+                            for name in batch:
+                                with block.open(name) as src, (Path(tmp) / name).open("ab") as dst:
+                                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                    for name in batch:
+                        path = Path(tmp) / name
+                        info = tarfile.TarInfo(name)
+                        info.size = path.stat().st_size
+                        with path.open("rb") as stream:
+                            archive.addfile(info, stream)
+        print(f"outputs={target} filtering={args.filtering}")
+        PY
+        echo "stage=MergeGeneMatrices completion_time=$(date -u +%FT%TZ)"
+    >>>
+
+    output {
+        File archive = if filtering then "~{chromosome}.filtered_matrices.tar" else "~{chromosome}.matrices.tar"
+        File merged_index = if filtering then "~{chromosome}.filtered.genes.tsv" else "~{chromosome}.genes.tsv"
+        Array[File] stats = glob("*.filter_stats.tsv")
+        Array[File] excluded = glob("*.excluded_genes.tsv")
+        Array[File] masked = glob("*.masked_regions.bed.gz")
+    }
+
+    runtime {
+        docker: "quay.io/biocontainers/wizardeye@sha256:004c0ed789eb9623c1b38980898f85c0012bbf1b04072055502b2cb2f624a502"
+        cpu: 1
+        memory: "~{memory_gb} GB"
+        disks: "local-disk ~{ceil(2 * size(blocks, 'GB') + size(gene_index, 'GB') + size(sample_list, 'GB')) + extra_disk_gb} SSD"
         preemptible: preemptible_attempts
     }
 }

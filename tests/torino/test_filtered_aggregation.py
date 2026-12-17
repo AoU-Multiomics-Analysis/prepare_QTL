@@ -1,0 +1,221 @@
+"""Check filtered sample blocks and the final cohort-wide count decision."""
+import csv
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+import WDL
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_gene_matrices import track
+from test_prepare_filters import annotation, CHR1, GTF, EXPRESSION
+from torino_test_support import run_task
+
+SOURCE = Path(__file__).resolve().parents[2] / "workflows/torino/gene_matrices.wdl"
+TABLE = "gs://fixture/genes.tsv"
+SAMPLES = "gs://fixture/samples.txt"
+PLAN = "gs://fixture/torino.filters.zip"
+INDEX = "gs://blocks/chr1.genes.tsv"
+
+
+def read_table(path):
+    with path.open() as handle:
+        return {r["gene_id"]: r for r in csv.DictReader(handle, delimiter="\t")}
+
+
+class FilteredAggregationTests(unittest.TestCase):
+    def setUp(self):
+        self.doc = WDL.load(str(SOURCE))
+        self.tasks = {t.name: t for t in self.doc.tasks}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        folder = self.base / "a donor's $(touch INJECTED)"
+        folder.mkdir()
+        self.paths = {u: folder / Path(u).name for u in (TABLE, SAMPLES, PLAN)}
+        self.samples = ["NA", "001.2"] + [f"S{i}" for i in range(29)]
+        self.paths[SAMPLES].write_text("\n".join(self.samples) + "\n")
+        self.paths[TABLE].write_text(
+            "chr1\t0\t6\tKEEP\tG\t+\nchr1\t6\t12\tDROP\tH\t-\n"
+            "chr1\t12\t15\tLNC\tL\t+\nchr1\t15\t18\tOVER\tO\t+\n")
+        self.digest = hashlib.sha256(self.paths[TABLE].read_bytes()).hexdigest()
+        self.rules = {
+            "KEEP": dict(status="candidate", reference_bases=3, overlap_bases=0, mask=[[1, 3]]),
+            "DROP": dict(status="candidate", reference_bases=3, overlap_bases=0, mask=[[8, 9]]),
+            "LNC": dict(status="not_protein_coding", reference_bases=None, overlap_bases=None, mask=[]),
+            "OVER": dict(status="excessive_overlap", reference_bases=3, overlap_bases=1, mask=[[15, 16]])}
+        self.plan()
+        self.zips = []
+        self.bigwigs = []
+        for i, sample in enumerate(self.samples):
+            # 30 pass for KEEP, 29 for DROP. All pass before removing the 500-count positions.
+            row = [98 if i == 30 else 99, 500, 0, 1, 0, 0, 100 if i < 29 else 99, 0, 500, 0, 0, 0] + [0]*6
+            uri = f"gs://fixture/{sample}.bw"
+            self.bigwigs.append(uri)
+            self.paths[uri] = folder / Path(uri).name
+            track(self.paths[uri], {"chr1": row})
+            uri = f"gs://fixture/{sample}.chr1.rows.zip"
+            self.zips.append(uri)
+            self.paths[uri] = folder / Path(uri).name
+            with zipfile.ZipFile(self.paths[uri], "w") as z:
+                z.writestr("metadata.tsv", f"v1\t{sample}\tchr1\t18\t0\t{self.digest}\n")
+                for gid, left, right in [("KEEP", 0, 6), ("DROP", 6, 12), ("LNC", 12, 15), ("OVER", 15, 18)]:
+                    z.writestr(gid + ".csv", sample + "," + ",".join(map(str, row[left:right])) + "\n")
+
+    def plan(self, **overrides):
+        manifest = dict(version=1, flank_bp=0, sample_ids=self.samples, gene_table_sha256={"chr1": self.digest})
+        with zipfile.ZipFile(self.paths[PLAN], "w") as z:
+            z.writestr("manifest.json", json.dumps({**manifest, **overrides}))
+            z.writestr("chr1.json", json.dumps(self.rules))
+
+    def run_stage(self, name, values, fail=None, missing=None):
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        paths = {k: v for k, v in self.paths.items() if k != missing}
+        result = run_task(self.tasks[name], values, paths, work, mount=self.base,
+                          missing_list="filter_plans" if missing == "generated" else None)
+        self.assertFalse((work / "INJECTED").exists())
+        if missing or fail:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("localization error" if missing else fail, result.stderr)
+        else:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return work
+
+    def build(self, batch, size, tracks, **options):
+        return self.run_stage("BuildGeneMatrices", dict(
+            chromosome="chr1", sample_list=SAMPLES, gene_table=TABLE, batch_index=batch,
+            tracks=tracks[batch*size:(batch+1)*size], samples_per_batch=size, genes_per_batch=1,
+            filter_plans=[PLAN], flank_bp=0), **options)
+
+    def merge(self, size, tracks, minimum=30):
+        blocks = []
+        for i in range((len(tracks) + size - 1) // size):
+            work = self.build(i, size, tracks)
+            if not i:
+                self.paths[INDEX] = work / "chr1.genes.tsv"
+            path, = work.glob("*.matrices.zip")
+            uri = "gs://blocks/" + path.name
+            self.paths[uri] = path
+            blocks.append(uri)
+        self.args = dict(chromosome="chr1", blocks=blocks, gene_index=INDEX, sample_list=SAMPLES,
+                         samples_per_batch=size, genes_per_batch=2, filtering=True, min_samples=minimum)
+        return self.run_stage("MergeGeneMatrices", self.args)
+
+    def test_optional_plan_is_resolved_before_scattering(self):
+        # Cromwell 90 treats an absent optional captured by a nested scatter as required.
+        def check(node):
+            if isinstance(node, WDL.Expr.Ident):
+                self.assertNotEqual(str(node), "filter_plan", node.pos)
+            for child in node.children:
+                check(child)
+
+        for node in self.doc.workflow.body:
+            if isinstance(node, WDL.Tree.Scatter):
+                check(node)
+
+    def test_tpm_plan_flows_directly_into_batched_matrices(self):
+        self.tasks["PrepareFilters"] = WDL.load(str(SOURCE.with_name("prepare_filters.wdl"))).tasks[0]
+        self.paths[TABLE].write_text(CHR1)
+        self.paths[GTF] = self.base / "full.gtf.gz"
+        self.paths[GTF].write_bytes(gzip.compress("".join(annotation()).encode()))
+        self.paths[EXPRESSION] = self.base / "cohort.gene_tpm.gct.gz"
+        tpm = ("#1.2\n1\t31\nName\tDescription\t" + "\t".join(reversed(self.samples)) +
+               "\nP1\tneighbor" + "\t1"*2 + "\t0"*29 + "\n")
+        self.paths[EXPRESSION].write_bytes(gzip.compress(tpm.encode()))
+        prep = self.run_stage("PrepareFilters", dict(
+            gene_table=TABLE, gtf=GTF, sample_ids=self.samples, flank_bp=0,
+            expression_files=[EXPRESSION], use_tpm=True, min_tpm=1.0, min_tpm_samples=2))
+        self.paths[PLAN] = prep / "torino.filters.zip"
+        for i, uri in enumerate(self.bigwigs):
+            row = [0]*600
+            row[64:66] = [100 if i < 30 else 99, 500]
+            track(self.paths[uri], {"chr1": row})
+        work = self.merge(12, self.bigwigs)
+        stats = read_table(work / "chr1.filter_stats.tsv")
+        self.assertEqual(stats["G1.2"]["n_eligible"], "30")
+        self.assertEqual(stats["G1.2"]["filtered_counts"], "3099")
+        self.assertEqual(list(read_table(work / "chr1.filtered.genes.tsv")), ["G1.2"])
+        with tarfile.open(work / "chr1.filtered_matrices.tar") as archive:
+            matrix = gzip.decompress(archive.extractfile("G1.2.csv.gz").read()).decode().splitlines()
+        self.assertIn(",chr1:64,chr1:136,", matrix[0])
+        self.assertEqual([row.split(",")[0] for row in matrix[1:]], self.samples)
+        self.assertNotIn(",500", "".join(matrix[1:]))
+
+    def test_threshold_applies_after_masking_across_all_batches(self):
+        for size, inputs in [(12, self.zips), (16, self.bigwigs), (100, self.zips)]:
+            work = self.merge(size, inputs)
+            for i, uri in enumerate(self.args["blocks"]):
+                with zipfile.ZipFile(self.paths[uri]) as z:
+                    self.assertNotIn("LNC.csv.gz", z.namelist())
+                    self.assertNotIn("OVER.csv.gz", z.namelist())
+                    self.assertIn("DROP.csv.gz", z.namelist())
+                    rows = gzip.decompress(z.read("KEEP.csv.gz")).splitlines()
+                    self.assertEqual(len(rows), min(size, len(inputs)-i*size) + (i == 0))
+                    self.assertNotIn(b",500", b"".join(rows))
+            stats = read_table(work / "chr1.filter_stats.tsv")
+            self.assertEqual({g: s["status"] for g, s in stats.items()}, dict(
+                KEEP="kept", DROP="too_few_samples", LNC="not_protein_coding", OVER="excessive_overlap"))
+            self.assertEqual([stats[g]["n_eligible"] for g in ("KEEP", "DROP")], ["30", "29"])
+            for key, value in dict(total_counts=18599, filtered_counts=3099, masked_bases=2).items():
+                self.assertEqual(stats["KEEP"][key], str(value))
+            self.assertEqual(set(read_table(work / "chr1.excluded_genes.tsv")), {"LNC", "OVER", "DROP"})
+            index = read_table(work / "chr1.filtered.genes.tsv")
+            self.assertEqual(list(index), ["KEEP"])
+            self.assertEqual((index["KEEP"]["n_samples"], index["KEEP"]["n_positions"]), ("31", "4"))
+            with gzip.open(work / "chr1.masked_regions.bed.gz", "rt") as bed:
+                self.assertEqual(bed.read(), "chr1\t1\t3\tKEEP\nchr1\t8\t9\tDROP\nchr1\t15\t16\tOVER\n")
+            with tarfile.open(work / "chr1.filtered_matrices.tar") as archive:
+                self.assertEqual(archive.getnames(), ["KEEP.csv.gz"])
+                rows = gzip.decompress(archive.extractfile("KEEP.csv.gz").read()).decode().splitlines()
+            self.assertEqual(rows, ["Sample_ID,chr1:0,chr1:3,chr1:4,chr1:5"] +
+                             [s + ",99,1,0,0" for s in self.samples[:-1]] + ["S28,98,1,0,0"])
+
+    def test_merge_rejects_equal_width_blocks_with_different_masks(self):
+        self.merge(16, self.zips)
+        self.rules["KEEP"]["mask"] = [[2, 4]]
+        self.plan()
+        replacement = self.build(1, 16, self.zips)
+        self.paths[self.args["blocks"][1]], = replacement.glob("*.matrices.zip")
+        self.run_stage("MergeGeneMatrices", self.args, fail="Inconsistent filter metadata")
+
+    def test_mask_beyond_chromosome_end_keeps_the_unmasked_tail(self):
+        self.rules["KEEP"]["mask"].append([19, 22])
+        self.plan(flank_bp=18)
+        work = self.run_stage("BuildGeneMatrices", dict(
+            chromosome="chr1", sample_list=SAMPLES, gene_table=TABLE, batch_index=0,
+            tracks=self.bigwigs[:1], samples_per_batch=1, genes_per_batch=1,
+            filter_plans=[PLAN], flank_bp=18))
+        self.assertEqual(read_table(work / "chr1.genes.tsv")["KEEP"]["n_positions"], "16")
+
+    def test_plan_inputs_and_compatibility(self):
+        for missing in [PLAN, "generated", TABLE, SAMPLES, self.zips[0]]:
+            self.build(0, 10, self.zips, missing=missing)
+        for changes in (dict(flank_bp=10), dict(sample_ids=self.samples[:-1]),
+                        dict(gene_table_sha256={"chr1": "bad"}), dict(version=2)):
+            self.plan(**changes)
+            self.build(0, 10, self.zips, fail="filter plan")
+        self.rules["KEEP"]["mask"] = [[2, 5], [3, 4]]
+        self.plan()
+        self.build(0, 10, self.zips, fail="mask")
+
+    def test_empty_filtered_archive_and_header_only_index(self):
+        for gid in ("KEEP", "DROP"):
+            self.rules[gid] = self.rules["LNC"]
+        self.plan()
+        work = self.merge(12, self.zips)
+        self.assertEqual(read_table(work / "chr1.filtered.genes.tsv"), {})
+        self.assertEqual(len(read_table(work / "chr1.excluded_genes.tsv")), 4)
+        with tarfile.open(work / "chr1.filtered_matrices.tar") as archive:
+            self.assertEqual(archive.getnames(), [])
+
+    def test_invalid_cohort_threshold_stops_before_scatter(self):
+        args = dict(chromosomes=["chr1"], sample_ids=self.samples, track_names=[Path(t).name for t in self.zips],
+                    coverage_summaries=[], bigwig_count=0, reference_count=1, filtering=True)
+        for change in [dict(min_samples=32), dict(min_samples=0), dict(min_counts=0)]:
+            self.run_stage("PlanMatrices", {**args, **change}, fail="min_samples")

@@ -1,0 +1,171 @@
+"""Check the cohort mask plan before any sample matrices are read."""
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import zipfile
+
+import WDL
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from torino_test_support import run_task
+
+SOURCE = Path(__file__).resolve().parents[2] / "workflows/torino/prepare_filters.wdl"
+GTF = "gs://reference/full.gtf.gz"
+GENES = "gs://reference/genes.tsv"
+EXPRESSION = "gs://cohort/expression.txt"
+SAMPLES = ["B", "100.10", "NA"]
+CHR1 = ("chr1\t10\t210\tG1.2\tTwin\t+\n"
+        "chr1\t300\t400\tG2\tG2\t+\n"
+        "chr1\t500\t600\tG3\tG3\t+\n")
+CHR2 = "chr2\t0\t80\tL\tL\t-\nchr2\t100\t200\tAlt\tAlt\t+\n"
+
+
+def annotation():
+    # Test data use zero-based, half-open intervals.
+    def record(chrom, gid, feature, left, right, strand, kind, tag=""):
+        attrs = f'gene_id "{gid}"; gene_name "Twin"; gene_type "{kind}";'
+        if tag:
+            attrs += f' tag "{tag}"; tag "basic";'
+        return f"{chrom}\tGT\t{feature}\t{left+1}\t{right}\t.\t{strand}\t.\t{attrs}\n"
+
+    for gid, a, b in [("G1.2", 10, 210), ("G2", 300, 400), ("G3", 500, 600)]:
+        yield record("chr1", gid, "gene", a, b, "+", "protein_coding")
+        spans = [(10, 60), (45, 60), (160, 210)] if gid == "G1.2" else [(a, b)]
+        for lo, hi in spans:
+            yield record("chr1", gid, "exon", lo, hi, "+", "protein_coding", "appris_principal_1")
+    # Opposite strand, same symbol. None of these neighbors is in the target table.
+    for gid, a, b in [("P1", 90, 111), ("silent", 160, 180), ("outside", 211, 215),
+                      ("P2", 392, 400), ("P3", 593, 600)]:
+        for feature in ("gene", "exon"):
+            yield record("chr1", gid, feature, a, b, "-", "processed_pseudogene")
+    yield record("chr1", "P1", "exon", 95, 106, "-", "processed_pseudogene")
+    for feature in ("gene", "exon"):
+        yield record("chr2", "L", feature, 0, 80, "-", "lncRNA", "appris_principal")
+        yield record("chr2", "Alt", feature, 100, 200, "+", "protein_coding", "appris_alternative_1")
+
+
+class PrepareFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(SOURCE.is_file(), "The upstream filter workflow is missing")
+        self.doc = WDL.load(str(SOURCE))
+        self.task = self.doc.tasks[0]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        inputs = self.base / "cohort's $(touch INJECTED)"
+        inputs.mkdir()
+        self.paths = {uri: inputs / Path(uri).name for uri in [GTF, GENES, EXPRESSION]}
+        self.paths[GTF].write_bytes(gzip.compress("".join(annotation()).encode()))
+        self.paths[GENES].write_text(CHR2 + CHR1)
+        self.paths[EXPRESSION].write_text("P1\nP2\nP3\noutside\nG1.2\n")
+
+    def prepare(self, *, missing=None, fail=False, **overrides):
+        args = dict(gtf=GTF, gene_table=GENES, sample_ids=SAMPLES, flank_bp=0,
+                    expression_files=[EXPRESSION], use_tpm=False, min_tpm=None, min_tpm_samples=None)
+        args.update(overrides)
+        work = Path(tempfile.mkdtemp(dir=self.base))
+        paths = {uri: path for uri, path in self.paths.items() if uri != missing}
+        result = run_task(self.task, args, paths, work, mount=self.base,
+                          missing_list=missing if missing in args else None)
+        self.assertFalse((work / "INJECTED").exists())
+        if fail or missing:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            if missing:
+                self.assertIn("localization error", result.stderr)
+            self.assertFalse((work / "torino.filters.zip").exists())
+            return
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with zipfile.ZipFile(work / "torino.filters.zip") as z:
+            self.plan = {name: json.loads(z.read(name)) for name in z.namelist()}
+        return work
+
+    def test_plan_masks_and_overlap_boundary_before_count_filter(self):
+        work = self.prepare()
+        self.assertEqual(self.doc.workflow.name, "TorinoPrepareFilters")
+        self.assertEqual((work / "candidate_genes.txt").read_text(), "G1.2\nG3\n")
+        self.assertEqual(set(self.plan), {"manifest.json", "chr1.json", "chr2.json"})
+        self.assertEqual(self.plan["manifest.json"], {
+            "version": 1, "flank_bp": 0, "sample_ids": SAMPLES,
+            "gene_table_sha256": {"chr1": hashlib.sha256(CHR1.encode()).hexdigest(),
+                                  "chr2": hashlib.sha256(CHR2.encode()).hexdigest()}})
+        self.assertEqual(self.plan["chr1.json"], {
+            "G1.2": dict(status="candidate", reference_bases=100, overlap_bases=0, mask=[[65, 136]]),
+            "G2": dict(status="excessive_overlap", reference_bases=100, overlap_bases=33, mask=[[367, 400]]),
+            "G3": dict(status="candidate", reference_bases=100, overlap_bases=32, mask=[[568, 600]])})
+        self.assertEqual(self.plan["chr2.json"], {
+            "L": dict(status="not_protein_coding", reference_bases=None, overlap_bases=None, mask=[]),
+            "Alt": dict(status="no_principal_exons", reference_bases=None, overlap_bases=None, mask=[])})
+        self.prepare(flank_bp=50)
+        self.assertEqual(self.plan["manifest.json"]["flank_bp"], 50)
+        self.assertEqual(self.plan["chr1.json"]["G1.2"]["mask"], [[65, 136], [186, 240]])
+
+    def test_tpm_counts_only_cohort_columns_with_inclusive_cutoffs(self):
+        tpm = ("#1.2\n3\t4\nName\tDescription\textra\tNA\t100.10\tB\n"
+               "P1\tx\t0\t0\t1.5\t2\nP2\ty\t5\t0\t1.499\t2\nP3\tz\t0\t1.5\t0\t1.5\n")
+        args = dict(use_tpm=True, min_tpm=1.5, min_tpm_samples=2)
+        self.paths[EXPRESSION].write_bytes(gzip.compress(tpm.encode()))
+        work = self.prepare(**args)
+        self.assertEqual((work / "expressed_genes.txt").read_text().splitlines(), ["P1", "P3"])
+        self.assertEqual(self.plan["chr1.json"]["G2"]["mask"], [])
+        self.assertEqual(self.plan["chr1.json"]["G3"]["mask"], [[568, 600]])
+        self.paths[EXPRESSION].write_text("P3\nP1\n")
+        self.assertEqual((work / "torino.filters.zip").read_bytes(),
+                         (self.prepare() / "torino.filters.zip").read_bytes())
+        for override in [dict(min_tpm=None), dict(min_tpm_samples=None), dict(min_tpm=0.0),
+                         dict(min_tpm_samples=4), dict(use_tpm=False)]:
+            with self.subTest(override=override):
+                self.paths[EXPRESSION].write_text(tpm)
+                self.prepare(fail=True, **{**args, **override})
+        for before, after in [("100.10", "100.1"), ("extra", "B"), ("1.499", "NaN"),
+                              ("P2", "P1"), ("3\t4\n", "2\t4\n")]:
+            with self.subTest(before=before):
+                self.paths[EXPRESSION].write_text(tpm.replace(before, after))
+                self.prepare(fail=True, **args)
+
+    def test_ensembl_versions_do_not_collapse_par_y(self):
+        text = "".join(annotation())
+        for gid, start in [("ENSG000001.1", 190), ("ENSG000001.1_PAR_Y", 60)]:
+            for feature in ("gene", "exon"):
+                text += (f'chr1\tGT\t{feature}\t{start+1}\t{start+1}\t.\t+\t.\t'
+                         f'gene_id "{gid}"; gene_type "lncRNA";\n')
+        self.paths[GTF].write_text(text)
+        self.paths[EXPRESSION].write_bytes(gzip.compress(b"ENSG000001.7_PAR_Y\n"))
+        work = self.prepare()
+        self.assertEqual((work / "expressed_genes.txt").read_text(), "ENSG000001_PAR_Y\n")
+        self.assertEqual(self.plan["chr1.json"]["G1.2"]["mask"], [[35, 86]])
+        for bad in ("ENSG000001\nENSG000001.1\n", "unknown\n", "P1\nunknown\n"):
+            self.paths[EXPRESSION].write_text(bad)
+            self.prepare(fail=True)
+
+    def test_annotation_and_table_must_match(self):
+        for bad in ("", CHR1 + CHR1, CHR1.replace("G1.2", "G1"), CHR1.replace("10\t210", "11\t210"),
+                    CHR1.replace("\t+", "\t-"), CHR1.replace("chr1", "../bad")):
+            with self.subTest(table=bad):
+                self.paths[GENES].write_text(bad)
+                self.prepare(fail=True)
+        self.paths[GENES].write_text(CHR1)
+        text = "".join(annotation())
+        self.paths[GTF].write_text(text.replace("exon\t91\t111", "exon\t90\t111"))
+        self.prepare(fail=True)
+
+    def test_expression_source_cohort_and_flank_must_be_valid(self):
+        for ids in [[], ["B", "B"], ["B\nA"], [""], ["bad/path"]]:
+            self.prepare(sample_ids=ids, fail=True)
+        self.prepare(flank_bp=-1, fail=True)
+        self.prepare(expression_files=[], fail=True)
+        self.prepare(expression_files=[EXPRESSION, EXPRESSION], fail=True)
+
+    def test_input_files_and_generated_lists_must_localize(self):
+        for missing in [GTF, GENES, EXPRESSION, "sample_ids", "expression_files"]:
+            with self.subTest(missing=missing):
+                self.prepare(missing=missing)
+        self.paths[GENES].unlink()
+        self.prepare(missing="unreadable")
+
+
+if __name__ == "__main__":
+    unittest.main()
