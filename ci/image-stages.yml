@@ -789,6 +789,7 @@ workflow_groups:
 - paths:
   - workflows/torino/prepare_genes.wdl
   - workflows/torino/bam_to_bigwig.wdl
+  - workflows/torino/gene_matrices.wdl
   stages: []
   policy: external_images_manual
 - paths:

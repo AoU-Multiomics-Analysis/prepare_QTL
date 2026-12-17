@@ -1,15 +1,20 @@
-# Torino sample coverage
+# Torino RNA-seq coverage
 
-Use [TorinoBamToBigWig](bam_to_bigwig.wdl) to count 5′ read ends from a
-single RNA-seq BAM. Choose one genome-wide bigWig or separate chromosome
-tracks. The same task can also write per-base counts for each gene while
-the bigWig is on the worker. This lets later tasks read the gene rows
-without copying the bigWig.
+1. Prepare a shared gene table once for the cohort.
+2. For each sample, supply the BAM and the gene table. The task writes
+   bigWigs, a coverage summary and one row of counts per gene. It groups
+   the rows into one ZIP file per chromosome.
+3. Merge the ZIP files across samples. Each chromosome task writes one
+   compressed CSV per gene. This is the input to Torino factorization.
 
-## Prepare one gene table for the cohort (optional)
+The merge needs only the ZIP files for its chromosome, the gene table and
+the sample list. Keep the bigWigs and their summaries. If you change the
+gene windows, you can make new matrices without reading the BAMs again.
+
+## Prepare one gene table for the cohort
 
 Run [TorinoPrepareGenes](prepare_genes.wdl) once with the Dockstore entry
-`torino_prepare_genes`. This step is required to save rows during sample processing.
+`torino_prepare_genes`. The sample workflow requires its `gene_table` output.
 
 | Input | WDL type | Value |
 | --- | --- | --- |
@@ -17,23 +22,34 @@ Run [TorinoPrepareGenes](prepare_genes.wdl) once with the Dockstore entry
 | `chromosomes` | Array[String]+ | One or more reference names, such as `["chr1", "chr2"]` |
 | `protein_coding_only` | Boolean | Defaults to `true`. Set to `false` to include all gene records. |
 
-Use the resulting `gene_table` File (`genes.tsv`) for every sample. It contains gene spans without flanks. This lets you read the
+Use the resulting `gene_table` File (`genes.tsv`) for every sample and the
+cohort run. It contains gene spans without flanks. This lets you read the
 GTF once and pass the smaller table to each sample task.
 
-## Count 5′ read ends per sample
+The table has six tab-separated fields without a header. In order, they
+are `chromosome`, `start0`, `end0`, `gene_id`, `gene_name` and `strand`.
+If the GTF has no gene name, the task uses the gene ID.
+
+## Step 1. Count 5′ read ends per sample
 
 Run [TorinoBamToBigWig](bam_to_bigwig.wdl) once per RNA-seq sample in Terra.
-Each task reads a coordinate-sorted BAM and writes raw counts of 5′ read ends.
+Each coordinate-sorted BAM must contain one sample. The task assigns all
+alignments to the supplied sample ID. It does not check read-group sample names.
 Use a unique sample ID if a participant has more than one RNA-seq sample.
 
 ### Read counts
 
-The workflow uses the command from the authors’ [standard GTEx rule](https://github.com/cfbuenabadn/torino_paper/blob/main/code/rules/GTExBAM.smk#L15-L31)
+The workflow uses the counting options from the authors’ [standard GTEx rule](https://github.com/cfbuenabadn/torino_paper/blob/main/code/rules/GTExBAM.smk#L15-L31)
 and [Torino methods, page 9](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=9).
 
 ```bash
-bedtools genomecov -5 -bga -ibam "$bam"
+set -euo pipefail
+samtools view -u "$bam" | bedtools genomecov -5 -bga -ibam stdin
 ```
+
+Samtools sends the alignments directly to BEDTools. A BAM decoding error
+stops the task before it writes bigWigs or gene rows. The split writer
+also stops if a chromosome appears in separate blocks.
 
 BEDTools counts one 5′ position per mapped alignment. For a forward alignment,
 this is the leftmost reference base. For a reverse alignment, it is the rightmost
@@ -43,8 +59,8 @@ mapping-quality threshold or additional filter for secondary alignments.
 
 The authors save compressed bedGraph files with a Tabix index. This workflow
 converts the same bedGraph values to indexed bigWig with `bedGraphToBigWig`.
-It gets reference lengths from the BAM header. Creating bigWigs requires
-no BAM index, splice junctions or gene annotations.
+It gets reference lengths from the BAM header. The task needs neither a
+BAM index nor a splice junction file.
 
 ### Terra inputs
 
@@ -56,8 +72,8 @@ map the inputs to your columns. The table expressions below are examples.
 | `sample_id` | String | `this.sample_id` |
 | `bam` | File | `this.rna_bam` with a BAM header that includes `SO:coordinate` |
 | `chromosomes` | Array[String] | `[]` includes all references in one file |
-| `gene_table` | File? | Supply `genes.tsv` to save gene rows. Omit it for tracks only. |
-| `flank_bp` | Int | `50` bases on each side of the gene when saving rows |
+| `gene_table` | File | Required. Supply the same `genes.tsv` for every sample. |
+| `flank_bp` | Int | `50` bases on each side of the gene |
 | `memory_gb` | Int | `8` |
 | `extra_disk_gb` | Int | `30` for temporary files and outputs in addition to the input size |
 | `preemptible_attempts` | Int | `1` |
@@ -74,8 +90,8 @@ bedGraph files. The task uses one CPU and a pinned BioContainers image.
 | `[]` | `S1.bw` covering all BAM references |
 | `["chr1", "chr2"]` | `S1.chr1.bw` and `S1.chr2.bw` only |
 
-Both modes run BEDTools once per sample. Use the second mode if downstream
-tasks need bigWigs for individual chromosomes. It limits the amount of data each
+Both modes run BEDTools once per sample. Use the second mode if you plan to
+build matrices directly from bigWigs. It limits the amount of data each
 chromosome task must copy. A requested chromosome with no reads gets an all-zero track.
 A missing or repeated chromosome name stops the task.
 
@@ -84,48 +100,131 @@ The summary (`S1.coverage.tsv`) lists the sample ID, chromosome (`*` for genome-
 number of bases and total 5′ count. Match files by name. The output array can
 have a different order from the chromosome list.
 
-If you supply `gene_table`, also save `gene_rows` (Array[File]) to the sample
-table. Each `SAMPLE.CHROM.rows.zip` contains metadata and one compressed CSV
-row per gene on that chromosome. Without a gene table, `gene_rows` is empty.
+Also save `gene_rows` (Array[File]) to the sample table. Each
+`SAMPLE.CHROM.rows.zip` contains a headerless `<gene_id>.csv` for each gene.
+The first field is the sample ID. The other fields are counts in increasing
+genomic order on both strands. The `metadata.tsv` file records the format
+version, sample ID, chromosome, chromosome length, flank size and SHA-256
+digest of the gene table rows for that chromosome.
 
 - For `chromosomes = []`, the bigWig covers all BAM references. The task saves
   rows only for chromosomes in the gene table.
 - For a chromosome list, the task saves rows for the listed chromosomes.
   The gene table must include every listed chromosome.
 
-## Gene positions and saved rows
+## Step 2. Build gene matrices across the cohort
+
+Run [TorinoGeneMatrices](gene_matrices.wdl) once for the sample set.
+Use the Dockstore entry `torino_gene_matrices`. The workflow runs one matrix task
+per chromosome. Every task includes all requested samples in the same order.
+
+### Select inputs
+
+| Input | WDL type | Example |
+| --- | --- | --- |
+| `sample_ids` | Array[String]+ | `["S2", "S1"]` sets the order of the rows |
+| `chromosomes` | Array[String]+ | `["chr1", "chr2"]` sets the order of the outputs |
+
+Supply exactly one coverage input (`bigwigs` or `gene_rows`) and one reference
+input (`gtf` or `gene_table`). For saved rows, use the same `gene_table` and
+`flank_bp` as in step 1. For bigWigs, you can use a new gene table or supply a
+GTF or GTF.gz directly. The workflow reads the GTF once for the cohort.
+
+Pass the coverage files as a flat `Array[File]`. For two samples and two
+chromosomes, use one of the following layouts. Supply the full cloud paths in Terra.
+
+| Input | Layout | Example basenames |
+| --- | --- | --- |
+| `gene_rows` | Row archives | `S1.chr1.rows.zip`, `S1.chr2.rows.zip`, `S2.chr1.rows.zip`, `S2.chr2.rows.zip` |
+| `bigwigs` | Chromosome tracks | `S1.chr1.bw`, `S1.chr2.bw`, `S2.chr1.bw`, `S2.chr2.bw` |
+| `bigwigs` | Genome-wide tracks | `S1.bw`, `S2.bw` |
+
+Each sample must have exactly one matching file per requested chromosome.
+For bigWigs, set `coverage_summaries` (Array[File]) to one `summary` output
+per sample. The planner checks the sample ID, chromosome and filename in each
+TSV before it selects a track. For example, `A.chr1.bw` can be the chr1 track
+for sample `A` or the genome-wide track for sample `A.chr1`. Use each summary
+with the files from the same run. Both bigWig layouts can occur in one cohort.
+
+For saved rows, omit `coverage_summaries`. The task checks the sample ID, chromosome, reference length,
+flank size and a checksum of the gene table records for that chromosome.
+The merge writes each coordinate header once and appends rows in `sample_ids` order.
+It stops if a row is missing, has the wrong width or contains an invalid count.
+
+Use unique sample IDs, chromosome names and file basenames. In a parent WDL,
+apply `flatten` to the per-sample `bigwigs` or `gene_rows` outputs. Keep each
+item typed as a File. Terra cannot localize files from the summary TSV.
+
+With chromosome tracks, each task copies only the tracks for its chromosome.
+With genome-wide tracks, every chromosome task copies the same set of files.
+For very large input lists, submit separate chromosome groups with their
+corresponding tracks and the same sample list.
+
+### Gene windows and counts
 
 The default selection follows the [Torino human methods](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=9).
-The gene table contains six tab-separated fields without a header.
+Use GTF `gene` records with a unique `gene_id` and a `gene_type` of
+`protein_coding`. The task uses `gene_biotype` if `gene_type` is empty or absent.
+The workflow converts GTF positions to
+zero-based, half-open intervals. For a gene at GTF positions 101 through 200,
+the default window includes positions 50 through 249 in the bigWig.
+The window stops at the chromosome boundaries.
 
-```text
-chromosome  start0  end0  gene_id  gene_name  strand
+The authors’ [matrix script](https://github.com/cfbuenabadn/torino_paper/blob/main/code/scripts/prepare_count_tables.py)
+uses a separate human BED file. Its exact boundaries were unavailable for
+comparison. The gene index records the coordinates used here.
+
+The workflow keeps introns, zero counts and samples with no reads in a gene.
+It rejects gaps in coverage, negative or fractional counts, and inconsistent
+chromosome lengths. It applies no normalization, binning or read-count filter.
+No splice junctions or genotypes are required.
+
+### Optional inputs
+
+| Input | Default | Purpose |
+| --- | --- | --- |
+| `protein_coding_only` | `true` | Applies only when converting a GTF. A gene table already contains the selected genes. |
+| `flank_bp` | `50` | Bases added to each end of the gene. |
+| `genes_per_batch` | `64` | Number of matrix writers open at once. Each batch reads one sample at a time. |
+| `memory_gb` | `8` | Memory per chromosome task. |
+| `extra_disk_gb` | `50` | Space for the archive and current batch in addition to the localized inputs. |
+| `preemptible_attempts` | `1` | Preemptible attempts per chromosome task. |
+
+Each batch reopens each local sample file once. For chromosomes with thousands
+of genes, try `genes_per_batch = 256` if the worker can open that many files.
+This reduces the number of times the task reads each ZIP directory. It also
+increases memory use and temporary disk space.
+
+### Outputs
+
+| Output | Contents |
+| --- | --- |
+| `matrix_archives` | One TAR file per chromosome, such as `chr1.matrices.tar`. Each member is a gzip-compressed `<gene_id>.csv.gz`. |
+| `gene_indexes` | One `<chromosome>.genes.tsv` per archive with gene IDs, symbols, strands, gene and window coordinates, dimensions and filenames. All end coordinates are exclusive. |
+| `sample_order` | A text file with one sample ID per line in matrix row order. |
+
+Each matrix uses increasing genomic positions on both strands. The first
+column contains the original sample IDs. For reference `1`, the gene index
+keeps `1` and the CSV uses `chr1` in its position labels.
+
+```csv
+Sample_ID,chr1:50,chr1:51,chr1:52
+S2,0,1,0
+S1,2,0,0
 ```
 
-The workflow converts GTF gene records to zero-based coordinates with an
-exclusive end. It uses the gene ID as the gene name if the name is missing.
-By default, it keeps genes with a `gene_type` or `gene_biotype` of
-`protein_coding`. The authors used a separate BED file. Its exact boundaries
-were unavailable for comparison.
-
-Use the same gene table and flank size for all samples. The sample task
-adds the flanks and clips each window at the chromosome boundaries.
-For a gene at GTF positions 101 through 200, the default window covers
-zero-based positions 50 through 249. It includes introns and zero counts.
-
-Each ZIP contains a `<gene_id>.csv` file for each selected gene. The single
-row has no header. The first field is the sample ID. The remaining fields
-are counts in increasing genomic order on both strands. The `metadata.tsv`
-record contains the format version, sample ID, chromosome, chromosome length,
-flank size and SHA-256 digest of that chromosome's gene table rows.
-
-The ZIP files require additional storage. Keep the bigWigs if you may need
-different gene windows later.
+The workflow stops before factorization. See the [factorization review](factorization-review.md)
+for guidance on sample IDs, count thresholds and the choice of QTL phenotype.
 
 ## Verification
 
-MiniWDL and Womtool 87 accepted both WDLs. Local task tests checked gene
-selection, raw counts, saved rows and simulated cloud file localization.
-Local Cromwell 90 ran both workflows with synthetic data and local tools
-with the Docker runtime lines removed. The [GitHub Actions check](../../.github/workflows/torino-coverage.yml)
-tests the tasks in the pinned image. Neither workflow has run on Terra.
+MiniWDL and Womtool 87 accepted all three WDLs. The local task tests checked
+5′ counts, damaged BAMs, repeated chromosome blocks, required gene tables,
+track ownership, matrix coordinates, sample order, archive validation and
+simulated cloud file localization. Local Cromwell 90 ran both routes with two chromosomes
+and two synthetic samples. The matrix archives and gene indexes matched byte for
+byte. This test used local tools with the Docker runtime lines removed.
+
+The [GitHub Actions check](../../.github/workflows/torino-coverage.yml) is
+configured to test the tasks in the pinned image. No complete workflow has
+run on Terra.

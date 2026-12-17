@@ -1,6 +1,7 @@
 """Exercise the rendered Terra task on a tiny RNA-seq BAM, locally or in CI."""
 import csv
 import hashlib
+import struct
 import sys
 from pathlib import Path
 import subprocess
@@ -22,16 +23,18 @@ URI = "gs://fixture/input.bam"
 SIZES = {"chr1": 24, "chrY": 8, "chr2": 10}
 
 
-def make_bam(path, sort_order="coordinate"):
+def make_bam(path, sort_order="coordinate", records=None):
     header = {"HD": {"VN": "1.6", "SO": sort_order},
               "SQ": [{"SN": c, "LN": n} for c, n in SIZES.items()]}
-    with pysam.AlignmentFile(path, "wb", header=header) as out:
+    if records is None:
         # Zero-based coordinates. A reverse 2M5N3M at 4 ends at position 13.
-        for i, (ref, pos, flag, cigar) in enumerate([
+        records = [
             (0, 1, 0, "3M"), (0, 1, 1024, "3M"), (0, 2, 256, "2M"),
             (0, 4, 16, "2M5N3M"), (0, 14, 0, "2M4N2M"),
             (2, 0, 0, "1M"), (2, 7, 16, "3M"),
-        ]):
+        ]
+    with pysam.AlignmentFile(path, "wb", header=header) as out:
+        for i, (ref, pos, flag, cigar) in enumerate(records):
             read = pysam.AlignedSegment()
             read.query_name = f"read{i}"
             read.reference_id = ref
@@ -52,15 +55,15 @@ class CoverageTests(unittest.TestCase):
         self.base = Path(tmp.name).resolve()
         self.bam = self.base / "donor's $(touch INJECTED) sample.bam"
         make_bam(self.bam)
+        self.table = self.base / "genes.tsv"
+        self.table.write_text("chr1\t1\t4\tG1\tG\t+\nchrY\t1\t4\tGY\tY\t-\nchr2\t1\t4\tG2\tH\t-\n")
 
     def execute(self, chromosomes=(), sample="S1", missing=None, table=None, flank=1):
         values = {"sample_id": sample, "bam": URI, "chromosomes": list(chromosomes),
-                  "gene_table": None, "flank_bp": flank}
+                  "gene_table": "gs://reference/genes.tsv", "flank_bp": flank}
         paths = {} if missing == "bam" else {URI: self.bam}
-        if table is not None:
-            values["gene_table"] = "gs://reference/genes.tsv"
-            if missing != "table":
-                paths[values["gene_table"]] = table
+        if missing != "table":
+            paths[values["gene_table"]] = table or self.table
         self.work = Path(tempfile.mkdtemp(dir=self.base))
         result = run_task(self.task, values, paths, self.work, localize_lists=missing != "list",
                           mount=self.base)
@@ -114,7 +117,8 @@ class CoverageTests(unittest.TestCase):
         expected["chr2"][0] = expected["chr2"][9] = 1
         self.assertEqual(self.read_track("S1.bw", SIZES), expected)
         self.assertEqual(self.collect_outputs(), [("S1", "*", "S1.bw", 42, 7)])
-        self.assertFalse(list(self.work.rglob("*.zip")))
+        self.assertCountEqual([p.name for p in (self.work / "rows").iterdir()],
+                              [f"S1.{chrom}.rows.zip" for chrom in SIZES])
 
     def test_gene_rows_for_selected_chromosomes_and_zero_counts(self):
         table = self.base / "genes' $(touch INJECTED).tsv"
@@ -145,6 +149,14 @@ class CoverageTests(unittest.TestCase):
             digest = hashlib.sha256(table.read_bytes()).hexdigest()
             self.assertEqual(archive.read("metadata.tsv").decode(), f"v1\tS1\tchr1\t24\t1\t{digest}\n")
             self.assertEqual(archive.read("G.csv"), b"S1,0,2,1,0,0\n")
+
+    def test_gene_table_is_required_and_cannot_be_empty(self):
+        for stage in (self.doc.workflow, self.task):
+            with self.subTest(stage=stage.name):
+                self.assertIn("gene_table", stage.required_inputs)
+                self.assertIsInstance(stage.required_inputs["gene_table"].type, WDL.Type.File)
+        self.table.write_text("")
+        self.check_failure("Empty gene table")
 
     def test_gene_table_must_be_local_and_match_the_bam(self):
         table = self.base / "genes.tsv"
@@ -203,6 +215,35 @@ class CoverageTests(unittest.TestCase):
         self.bam.write_bytes(b"invalid")
         self.assertNotEqual(self.execute().returncode, 0)
         self.assertFalse(list(self.work.rglob("*.bw")))
+
+    def test_interior_bam_corruption_stops_both_layouts_before_conversion(self):
+        make_bam(self.bam, records=[(0, 1, 0, "1M")] * 12000 + [(2, 3, 0, "1M")] * 12000)
+        table = self.base / "genes.tsv"
+        table.write_text("chr1\t1\t4\tG1\tG\t+\nchr2\t1\t4\tG2\tH\t-\n")
+        result = self.execute(["chr1", "chr2"], table=table)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([row[-1] for row in self.collect_outputs()], [12000, 12000])
+
+        # Flip a CRC bit in the fourth BGZF block. Keep the header and EOF intact.
+        data = bytearray(self.bam.read_bytes())
+        offset = 0
+        for _ in range(4):
+            offset += struct.unpack_from("<H", data, offset + 16)[0] + 1
+        self.assertLess(offset, len(data) - 28)
+        data[offset - 8] ^= 1
+        self.bam.write_bytes(data)
+        for chroms in ([], ["chr1", "chr2"]):
+            with self.subTest(chromosomes=chroms):
+                result = self.execute(chroms, table=table)
+                self.assertIn("Counting 5-prime", result.stdout)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("Converting bedGraph", result.stdout)
+                for pattern in ("*.bw", "*.rows.zip", "*.coverage.tsv"):
+                    self.assertFalse(list(self.work.rglob(pattern)))
+
+    def test_repeated_chromosome_cannot_overwrite_split_counts(self):
+        make_bam(self.bam, records=[(0, 1, 0, "1M"), (2, 3, 0, "1M"), (0, 8, 0, "1M")])
+        self.check_failure("Repeated chromosome block", chromosomes=["chr1", "chr2"])
 
 
 if __name__ == "__main__":
