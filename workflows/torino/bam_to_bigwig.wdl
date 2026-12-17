@@ -6,7 +6,7 @@ workflow TorinoBamToBigWig {
         String sample_id
         File bam
         Array[String] chromosomes = []
-        File? gene_table
+        File gene_table
         Int flank_bp = 50
         Int memory_gb = 8
         Int extra_disk_gb = 30
@@ -33,10 +33,10 @@ workflow TorinoBamToBigWig {
 
     parameter_meta {
         sample_id: "Unique sample identifier for the output filenames."
-        bam: "Coordinate-sorted RNA-seq BAM. No index is required."
+        bam: "Coordinate-sorted RNA-seq BAM for one sample. No index is required."
         chromosomes: "Empty for one genome-wide bigWig. Otherwise write one file per listed BAM reference name."
-        gene_table: "Optional genes.tsv from TorinoPrepareGenes. Supply it to save gene rows for the cohort merge."
-        flank_bp: "Bases on each side of each gene. Use the same value across all samples."
+        gene_table: "Required genes.tsv from TorinoPrepareGenes. Use the same table for all samples."
+        flank_bp: "Bases on each side of each gene. Use the same value in TorinoGeneMatrices."
         extra_disk_gb: "Workspace for the temporary bedGraph and output files, in addition to the BAM size."
     }
 }
@@ -46,7 +46,7 @@ task CountReadEnds {
         String sample_id
         File bam
         Array[String] chromosomes
-        File? gene_table
+        File gene_table
         Int flank_bp
         Int memory_gb
         Int extra_disk_gb
@@ -61,15 +61,8 @@ task CountReadEnds {
         sample='~{sub(sample_id, "'", "'\"'\"'")}'
         regions='~{write_lines(chromosomes)}'
         n=~{length(chromosomes)}
-        table='~{if defined(gene_table) then sub(select_first([gene_table]), "'", "'\"'\"'") else ""}'
-        inputs=("$bam" "$regions")
-        header_args=(--bam "$bam" --chromosomes "$regions" --count "$n")
-        if ~{true="true" false="false" defined(gene_table)}; then
-            inputs+=("$table")
-            header_args+=(--gene-table "$table" --flank-bp ~{flank_bp})
-        fi
-
-        for path in "${inputs[@]}"; do
+        table='~{sub(gene_table, "'", "'\"'\"'")}'
+        for path in "$bam" "$regions" "$table"; do
             if [[ "$path" == *://* || ! -f "$path" || ! -r "$path" ]]; then
                 echo "localization error: expected a readable local file: $path" >&2
                 exit 1
@@ -83,7 +76,8 @@ task CountReadEnds {
         echo "Checking BAM header and chromosome selection"
         samtools quickcheck -v "$bam"
         mkdir tracks rows windows
-        python3 - "${header_args[@]}" <<'PY'
+        python3 - --bam "$bam" --chromosomes "$regions" --count "$n" \
+            --gene-table "$table" --flank-bp ~{flank_bp} <<'PY'
         import argparse
         import hashlib
         from pathlib import Path
@@ -94,8 +88,8 @@ task CountReadEnds {
         parser.add_argument("--bam", required=True)
         parser.add_argument("--chromosomes", type=Path, required=True)
         parser.add_argument("--count", type=int, required=True)
-        parser.add_argument("--gene-table", type=Path)
-        parser.add_argument("--flank-bp", type=int)
+        parser.add_argument("--gene-table", type=Path, required=True)
+        parser.add_argument("--flank-bp", type=int, required=True)
         args = parser.parse_args()
         requested = args.chromosomes.read_text().splitlines() if args.count else []
         if len(requested) != args.count or len(set(requested)) != args.count:
@@ -111,53 +105,60 @@ task CountReadEnds {
             for name in requested or sizes:
                 print(name, sizes[name], sep="\t", file=out)
         print(f"dimensions=1_sample,{len(requested or sizes)}_references")
-        if args.gene_table:
-            if args.flank_bp < 0:
-                raise SystemExit("flank_bp must be nonnegative")
-            valid = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
-            by_chrom = {c: [] for c in requested}
-            seen = set()
-            for line in args.gene_table.read_text().splitlines():
-                chrom, start, end, gid, symbol, strand = line.split("\t")
-                if requested and chrom not in by_chrom:
-                    continue
-                if not valid.fullmatch(chrom) or chrom not in sizes:
-                    raise SystemExit(f"Invalid gene table chromosome: {chrom!r}")
-                if not valid.fullmatch(gid) or gid in seen or strand not in ("+", "-"):
-                    raise SystemExit(f"Invalid or duplicate gene: {gid!r}")
-                if not 0 <= int(start) < int(end) <= sizes[chrom]:
-                    raise SystemExit(f"Invalid coordinates for {gid} on {chrom}")
-                seen.add(gid)
-                by_chrom.setdefault(chrom, []).append(line + "\n")
-            if not by_chrom:
-                raise SystemExit("Empty gene table")
-            for chrom, lines in by_chrom.items():
-                if not lines:
-                    raise SystemExit(f"No genes on {chrom}")
-                # Hash only this chromosome so the merge can use a subset of chromosomes.
-                with open(f"windows/{chrom}.tsv", "w") as out:
-                    print(hashlib.sha256("".join(lines).encode()).hexdigest(), args.flank_bp, sep="\t", file=out)
-                    for line in lines:
-                        _, start, end, gid, *_ = line.split("\t")
-                        left = max(0, int(start) - args.flank_bp)
-                        right = min(sizes[chrom], int(end) + args.flank_bp)
-                        print(gid, left, right, sep="\t", file=out)
-            print(f"Selected {len(seen)} genes for {len(by_chrom)} chromosomes")
+        if args.flank_bp < 0:
+            raise SystemExit("flank_bp must be nonnegative")
+        valid = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+        by_chrom = {c: [] for c in requested}
+        seen = set()
+        for line in args.gene_table.read_text().splitlines():
+            chrom, start, end, gid, symbol, strand = line.split("\t")
+            if requested and chrom not in by_chrom:
+                continue
+            if not valid.fullmatch(chrom) or chrom not in sizes:
+                raise SystemExit(f"Invalid gene table chromosome: {chrom!r}")
+            if not valid.fullmatch(gid) or gid in seen or strand not in ("+", "-"):
+                raise SystemExit(f"Invalid or duplicate gene: {gid!r}")
+            if not 0 <= int(start) < int(end) <= sizes[chrom]:
+                raise SystemExit(f"Invalid coordinates for {gid} on {chrom}")
+            seen.add(gid)
+            by_chrom.setdefault(chrom, []).append(line + "\n")
+        if not by_chrom:
+            raise SystemExit("Empty gene table")
+        for chrom, lines in by_chrom.items():
+            if not lines:
+                raise SystemExit(f"No genes on {chrom}")
+            # Hash only this chromosome so the merge can use a subset of chromosomes.
+            with open(f"windows/{chrom}.tsv", "w") as out:
+                print(hashlib.sha256("".join(lines).encode()).hexdigest(), args.flank_bp, sep="\t", file=out)
+                for line in lines:
+                    _, start, end, gid, *_ = line.split("\t")
+                    left = max(0, int(start) - args.flank_bp)
+                    right = min(sizes[chrom], int(end) + args.flank_bp)
+                    print(gid, left, right, sep="\t", file=out)
+        print(f"Selected {len(seen)} genes for {len(by_chrom)} chromosomes")
         PY
 
         echo "Counting 5-prime alignment ends with BEDTools"
-        # Match Torino's GetBedsAndTabix rule. Split only after counting.
+        # BEDTools can return success after a BAM read error. With pipefail,
+        # samtools makes a decode error fatal without filtering any alignments.
+        count_read_ends() {
+            samtools view -u "$bam" | bedtools genomecov -5 -bga -ibam stdin
+        }
         if (( n == 0 )); then
-            bedtools genomecov -5 -bga -ibam "$bam" > all.bedGraph
+            count_read_ends > all.bedGraph
         else
-            bedtools genomecov -5 -bga -ibam "$bam" |
+            count_read_ends |
                 awk -F '\t' 'NR == FNR { keep[$1] = 1; next }
-                    $1 in keep {
+                    $1 != prev {
+                        if (seen[$1]++) {
+                            print "Repeated chromosome block: " $1 > "/dev/stderr"
+                            exit 1
+                        }
+                        if (prev in keep) close(file)
+                        prev = $1 ""
                         file = "ref." $1 ".bedGraph"
-                        if (file != prev && prev != "") close(prev)
-                        print > file
-                        prev = file
-                    }' chrom.sizes -
+                    }
+                    $1 in keep { print > file }' chrom.sizes -
         fi
 
         echo "Converting bedGraph to bigWig and checking coverage"
@@ -212,9 +213,7 @@ task CountReadEnds {
                     print(args.sample_id, chrom or "*", name, header["nBasesCovered"],
                           header["sumData"], sep="\t", file=out)
                     if chrom:
-                        windows = Path(f"windows/{chrom}.tsv")
-                        if windows.exists():
-                            save_rows(bw, args.sample_id, chrom, sizes[chrom], windows)
+                        save_rows(bw, args.sample_id, chrom, sizes[chrom], Path(f"windows/{chrom}.tsv"))
                     else:
                         for windows in sorted(Path("windows").glob("*.tsv")):
                             save_rows(bw, args.sample_id, windows.stem, sizes[windows.stem], windows)

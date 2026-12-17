@@ -13,7 +13,7 @@ implementation modules.
 | `expression/` | RNA-SeQC aggregation and expression-QTL preparation. |
 | `proteomics/` | Olink normalization and protein-QTL preparation. |
 | `splicing/` | Splicing-QTL preparation. |
-| `torino/` | Gene selection and 5′ read counts for each RNA-seq sample. |
+| `torino/` | Gene selection, sample 5′ read counts and cohort gene matrices for Torino. |
 | `methylation/` | Per-sample processing, cohort aggregation, connectivity analysis, annotation, and methylation-QTL outputs. |
 | `phenotype_pc_qtl/` | Genetic association scan of existing phenotype PCs using an external tensorQTL image. |
 | `genotype/` | VCF preparation, PLINK conversion, genotype PCs, allele frequencies, and dosage extraction. |
@@ -36,7 +36,8 @@ The independent `common/ExportRegenie.wdl` helper can export an existing BED.
 | Proteomics | `proteomics/normalize_pQTL.wdl`, `proteomics/prepare_pQTL.wdl` | Normalize Olink data and prepare protein QTL phenotypes. |
 | Splicing | `splicing/prepare_sQTL.wdl` | Prepare splice QTL phenotypes. |
 | Torino | [`torino/prepare_genes.wdl`](torino/prepare_genes.wdl) | Select gene spans from a GTF once for the cohort. See the [Terra guide](torino/README.md). |
-| Torino | [`torino/bam_to_bigwig.wdl`](torino/bam_to_bigwig.wdl) | Convert one sample BAM to bigWig tracks. Supply a gene table to also save gene rows by chromosome. |
+| Torino | [`torino/bam_to_bigwig.wdl`](torino/bam_to_bigwig.wdl) | Use one sample BAM and the shared gene table to write bigWigs and gene rows by chromosome. |
+| Torino | [`torino/gene_matrices.wdl`](torino/gene_matrices.wdl) | Build one CSV per gene across all samples from bigWigs or saved rows. Each chromosome task returns a TAR archive and a gene index. |
 | Methylation | `methylation/prepare_mQTL.wdl` | Prepare QTL phenotypes from an existing merged methylation BED. |
 | Methylation | `methylation/ProcessMethylationSample.wdl` | Per-sample Terra-table processing. |
 | Methylation | `methylation/AggregateMethylationCohort.wdl` | Cohort aggregation from one compact `CohortManifest`. |
