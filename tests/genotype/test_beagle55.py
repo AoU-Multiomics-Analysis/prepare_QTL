@@ -121,6 +121,7 @@ class TestBeagle55(unittest.TestCase):
             with (work / "chr22.beagle.qc.tsv").open() as stream:
                 qc = next(csv.DictReader(stream, delimiter="\t"))
                 self.assertEqual((qc["samples"], qc["variants"], qc["filled_gt"]), ("36", "500", "100"))
+                self.assertEqual(qc["flagged_rare_site_pct"], "NA")
             with gzip.open(paths[VCF], "rt") as before, gzip.open(paths[PHASED], "rt") as after:
                 def records(stream):
                     return [s.split() for s in stream if not s.startswith("#")]
@@ -143,14 +144,17 @@ class TestBeagle55(unittest.TestCase):
         # Sample A has an observed deletion and an imputed SNP on the same copy.
         # B has them on opposite copies. C has an imputed deletion and two observed
         # SNPs on the same copy, which should count as just one flagged genotype.
+        # Add homozygotes to put the example calls below 1% cohort MAF.
         header = ("##fileformat=VCFv4.2\n"
-                  "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\n")
+                  "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC"
+                  + "".join(f"\textra{i}" for i in range(150)) + "\n")
         rows = [
             (10, "ACG", "A",   "0/1 1/0 ./.","1|0 0|1 1|0"),
             (10, "A",   "C",   "./. ./. 0/1","1|0 0|1 1|0"),  # retained anchor
             (11, "C",   "T",   "./. ./. 0/1","1|0 1|0 1|0"),
             (12, "G",   "T",   "0/0 0/0 0/1","0|0 0|0 1|0"),
             (13, "C",   "A,G", "1/2 0/2 1/1","2|1 2|0 1|1"),
+            (14, "G",   "C",   "0/1 1/1 ./.","1|0 1|1 0|1"),  # REF is minor
         ]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -160,14 +164,22 @@ class TestBeagle55(unittest.TestCase):
                 after.write(header)
                 for pos, ref, alt, raw, phased in rows:
                     site = [22, pos, ".", ref, alt, ".", "PASS", "."]
-                    print(*site, "GT:DP", *(x+":20" for x in raw.split()), sep="\t", file=before)
-                    print(*site, "GT", *phased.split(), sep="\t", file=after)
+                    hom = "1/1" if pos == 14 else "0/0"
+                    source = raw.split() + [hom] * 150
+                    result = phased.split() + [hom.replace("/", "|")] * 150
+                    print(*site, "GT:DP", *(x+":20" for x in source), sep="\t", file=before)
+                    print(*site, "GT", *result, sep="\t", file=after)
             subprocess.run(["python3", "-c", "import pysam; pysam.tabix_compress('after.vcf', 'after.vcf.gz')"],
                            cwd=root, check=True)
             work = root / "audit"
             work.mkdir()
             r = execute(self.tasks["AuditBeagle"], AUDIT, paths, root, work)
             self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
+            with (work/"chr22.beagle.qc.tsv").open() as stream:
+                qc = next(csv.DictReader(stream, delimiter="\t"))
+                self.assertEqual((qc["rare_carrier_sites"], qc["flagged_rare_sites"]), ("4", "2"))
+                self.assertEqual((qc["rare_carrier_calls"], qc["flagged_rare_calls"]), ("6", "2"))
+                self.assertEqual(float(qc["flagged_rare_site_pct"]), 50.0)
             with (work/"chr22.beagle.overlaps.tsv").open() as stream:
                 self.assertCountEqual([(r["pos"], r["ref"], r["flagged_carriers"])
                                        for r in csv.DictReader(stream, delimiter="\t")],

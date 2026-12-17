@@ -193,18 +193,21 @@ task AuditBeagle {
 
         # Retain only deletions that can still overlap a later site. Exclude the anchor.
         active = []
-        flagged = 0
+        flagged = rare_flagged_calls = rare_flagged_sites = 0
 
 
         def report(site):
-            global flagged
+            global flagged, rare_flagged_calls, rare_flagged_sites
             count = int(site["flags"].sum())
             if count:
-                print(*site["key"], site["missing"], count, sep="\t", file=overlaps)
+                print(*site["key"], site["missing"], count, site["ac"], site["an"], sep="\t", file=overlaps)
                 flagged += count
+                if 100 * site["ac"] < site["an"]:
+                    rare_flagged_calls += count
+                    rare_flagged_sites += 1
 
 
-        def screen(key, missing, gt):
+        def screen(key, missing, gt, ac, an):
             chrom, pos, ref, alt = key
             for i in range(len(active)-1, -1, -1):
                 if active[i]["end"] < pos:
@@ -214,7 +217,7 @@ task AuditBeagle {
             deletion = len(ref) > 1
             if (deletion and ref[0] != alt) or (not deletion and not active):
                 return
-            site = dict(key=key, start=pos+int(deletion), end=pos+len(ref)-1,
+            site = dict(key=key, ac=ac, an=an, start=pos+int(deletion), end=pos+len(ref)-1,
                         missing=int(missing.sum()), flags=np.zeros(len(gt), dtype=bool),
                         added=(gt == 1) & missing[:, None], known=(gt == 1) & ~missing[:, None])
             for old in active:
@@ -230,12 +233,13 @@ task AuditBeagle {
         opener = open if args.original.endswith(".vcf") else gzip.open
         with opener(args.original, "rb") as src, gzip.open(args.phased, "rb") as dst, \
                 open(prefix + ".overlaps.tsv", "w") as overlaps:
-            print("chrom\tpos\tref\talt\tmissing_gt\tflagged_carriers", file=overlaps)
+            print("chrom\tpos\tref\talt\tmissing_gt\tflagged_carriers\tobserved_alt_ac\tobserved_an", file=overlaps)
             names = samples(src)
             n = len(names)
             if names != samples(dst):
                 raise ValueError("Sample identity or order changed")
             sites = filled = carriers = hets = previous = 0
+            rare_sites = rare_calls = 0
             contig = None
             for before, after in zip_longest(src, dst):
                 if before is None or after is None:
@@ -254,11 +258,21 @@ task AuditBeagle {
                 swapped = (raw[:, 0] == gt[:, 1]) & (raw[:, 1] == gt[:, 0])
                 if not np.all(missing | same | swapped):
                     raise ValueError(f"Observed genotype changed at {chrom}:{pos}")
-                filled += int(missing.sum())
-                carriers += int((missing & ((gt[:, 0] > 0) | (gt[:, 1] > 0))).sum())
+                gaps = int(missing.sum())
+                filled += gaps
+                added = int((missing & ((gt[:, 0] > 0) | (gt[:, 1] > 0))).sum())
+                carriers += added
                 hets += int((raw[:, 0] != raw[:, 1]).sum())
                 sites += 1
-                screen((chrom, pos, ref, alt), missing, gt)
+                if "," not in alt:
+                    # Define the minor allele before filling gaps. A site counts only once.
+                    an = 2 * (n - gaps)
+                    ac = int(raw[~missing].sum())
+                    if gaps and 100 * min(ac, an-ac) < an:
+                        extra = added if ac*2 <= an else int((gt[missing] == 0).any(axis=1).sum())
+                        rare_sites += int(extra > 0)
+                        rare_calls += extra
+                    screen((chrom, pos, ref, alt), missing, gt, ac, an)
             for site in active:
                 report(site)
             if sites == 0:
@@ -271,8 +285,12 @@ task AuditBeagle {
             if table.contigs != [contig]:
                 raise ValueError("Unexpected contig in tabix index")
         with open(prefix + ".qc.tsv", "w") as qc:
-            print("chrom\tsamples\tvariants\tobserved_hets\tfilled_gt\timputed_alt_carriers\tflagged_carriers", file=qc)
-            print(contig, n, sites, hets, filled, carriers, flagged, sep="\t", file=qc)
+            print("chrom\tsamples\tvariants\tobserved_hets\tfilled_gt\timputed_alt_carriers\tflagged_carriers"
+                  "\trare_carrier_sites\tflagged_rare_sites\tflagged_rare_site_pct"
+                  "\trare_carrier_calls\tflagged_rare_calls", file=qc)
+            pct = f"{100 * rare_flagged_sites / rare_sites:.6f}" if rare_sites else "NA"
+            print(contig, n, sites, hets, filled, carriers, flagged, rare_sites,
+                  rare_flagged_sites, pct, rare_calls, rare_flagged_calls, sep="\t", file=qc)
         print(f"stage=AuditBeagle dimensions=samples={n},variants={sites},filled_gt={filled},flagged={flagged}")
         PY
         echo "stage=AuditBeagle outputs=$prefix.vcf.gz.tbi,$prefix.qc.tsv,$prefix.overlaps.tsv completion_time=$(date -u +%FT%TZ)"

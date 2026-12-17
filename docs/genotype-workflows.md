@@ -58,6 +58,14 @@ substitutions in this screen. All records still undergo the genotype check.
 The report counts each sample once per flagged site. Review these sites before
 fine-mapping. The workflow leaves all flagged calls in the output.
 
+The QC column `flagged_rare_site_pct` gives the percentage of sites with a
+flag among biallelic sites with at least one new minor-allele carrier call
+and an observed cohort MAF below 1%. It is `NA` if there are no such sites.
+The denominator includes both REF-minor and ALT-minor sites. The screen can
+only flag imputed ALT alleles. The QC file also gives counts of distinct
+sites and of individual carrier calls. A participant can contribute a call
+at more than one site. A flag indicates a possible conflict. It does not establish an error.
+
 The output has no posterior dosage or probability estimates. Use GT allele
 counts if the downstream analysis needs hard calls. The
 [GitHub Actions test](../.github/workflows/beagle55.yml) uses synthetic genotypes
