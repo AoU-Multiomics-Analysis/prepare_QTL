@@ -1,20 +1,13 @@
 version 1.0
 
-import "prepare_genes.wdl" as reference
-
 workflow TorinoGeneMatrices {
     input {
-        Array[String]+ sample_ids
-        Array[File] bigwigs = []
-        Array[File] coverage_summaries = []
-        Array[File] gene_rows = []
+        File manifest
+        File gene_table
         Array[String]+ chromosomes
-        File? gtf
-        File? gene_table
         File? filter_plan
         Int min_counts = 100
         Float min_samples_pct = 3.0
-        Array[String]+ gene_biotypes = ["protein_coding", "lncRNA"]
         Int flank_bp = 50
         Int samples_per_batch = 100
         Int genes_per_batch = 64
@@ -23,37 +16,35 @@ workflow TorinoGeneMatrices {
         Int preemptible_attempts = 1
     }
 
-    # Only basenames are metadata. The planner never opens the coverage files.
-    Array[File] tracks = flatten([bigwigs, gene_rows])
+    call ReadManifest { input: manifest = manifest }
+
+    # Manifest paths are metadata until we declare them as Files here.
+    # Each task receives only the Files it must open. Chunk order does not determine sample order.
+    scatter (track_chunk in ReadManifest.track_chunks) {
+        Array[Array[String]] fields = transpose(read_tsv(track_chunk))
+        Array[File] chunk_tracks = fields[0]  # !FileCoercion
+        Array[String] chunk_names = fields[1]
+    }
+    scatter (summary_chunk in ReadManifest.summary_chunks) {
+        Array[File] chunk_summaries = read_lines(summary_chunk)  # !FileCoercion
+    }
+    Array[File] tracks = flatten(chunk_tracks)
+    Array[File] coverage_summaries = flatten(chunk_summaries)
     # Resolve the optional File here. Cromwell can require it inside a nested scatter.
     Array[File] plans = select_all([filter_plan])
     Boolean filtering = length(plans) > 0
-    scatter (track in tracks) {
-        String track_name = basename(track)
-    }
     call PlanMatrices {
         input:
-            sample_ids = sample_ids,
+            sample_ids = ReadManifest.sample_ids,
             filtering = filtering,
             min_counts = min_counts,
             min_samples_pct = min_samples_pct,
             samples_per_batch = samples_per_batch,
-            track_names = track_name,
+            track_names = flatten(chunk_names),
             coverage_summaries = coverage_summaries,
             chromosomes = chromosomes,
-            bigwig_count = length(bigwigs),
-            reference_count = length(select_all([gtf, gene_table]))
+            bigwig_count = if length(coverage_summaries) > 0 then length(tracks) else 0
     }
-
-    if (defined(gtf)) {
-        call reference.PrepareGenes {
-            input:
-                gtf = select_first([gtf]),
-                chromosomes = chromosomes,
-                gene_biotypes = gene_biotypes
-        }
-    }
-    File annotation = select_first([gene_table, PrepareGenes.gene_table])
 
     scatter (i in range(length(chromosomes))) {
         Array[Array[Int]] batches = PlanMatrices.track_indices[i]
@@ -69,7 +60,7 @@ workflow TorinoGeneMatrices {
                     sample_list = PlanMatrices.sample_list,
                     batch_index = b,
                     samples_per_batch = samples_per_batch,
-                    gene_table = annotation,
+                    gene_table = gene_table,
                     filter_plans = plans,
                     min_counts = min_counts,
                     flank_bp = flank_bp,
@@ -112,19 +103,141 @@ workflow TorinoGeneMatrices {
     }
 
     parameter_meta {
-        bigwigs: "Flat list of SAMPLE.bw or SAMPLE.CHROMOSOME.bw files. Omit when using gene_rows."
-        coverage_summaries: "One SAMPLE.coverage.tsv from the sample workflow per sample when using bigwigs. Omit when using gene_rows."
-        gene_rows: "Flat list of SAMPLE.CHROMOSOME.rows.zip files. Omit when using bigwigs."
-        gene_table: "Shared genes.tsv from TorinoPrepareGenes. Supply exactly one of gene_table and gtf."
-        sample_ids: "Unique sample IDs in the desired matrix row order."
+        manifest: "Terra sample TSV in matrix row order. Include an entity ID or sample_id and the Step 2 gene_rows column. Omit gene_rows to use bigwig and summary."
+        gene_table: "Use the existing genes.tsv from TorinoPrepareGenes. Use the same table as the row archives and filter plan."
         chromosomes: "Unique reference names matching the annotation and coverage files."
-        gtf: "GTF or gzip-compressed GTF with gene features for the same genome assembly."
-        gene_biotypes: "Exact GTF biotypes to include. Use * alone for all genes. An existing gene_table already sets the selection."
         filter_plan: "Use TorinoPrepareFilters.filter_plan with the same gene table and flank. Step 3 may use a subset of the expression cohort. Omit for raw matrices."
         min_counts: "Minimum 5-prime ends in a sample after masking. Used only with filter_plan."
         min_samples_pct: "Percentage of Step 3 samples that must reach min_counts after masking. Enter 3 for 3%. The required count rounds up across all batches. Used only with filter_plan."
         samples_per_batch: "Maximum samples per chromosome block. A single raw block skips the second merge."
         genes_per_batch: "Number of gene CSVs to write concurrently in each task."
+    }
+}
+
+task ReadManifest {
+    input {
+        File manifest
+    }
+
+    command <<<
+        set -euo pipefail
+        echo "stage=ReadManifest start_time=$(date -u +%FT%TZ)"
+        python3 - --manifest '~{sub(manifest, "'", "'\"'\"'")}' <<'PY'
+        import argparse
+        import csv
+        import gzip
+        import json
+        import os
+        from pathlib import Path
+        import re
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--manifest", required=True)
+        source = parser.parse_args().manifest
+        path = Path(source)
+        if "://" in source or not path.is_file() or not os.access(path, os.R_OK):
+            raise SystemExit(f"localization error: expected a readable local manifest: {source}")
+
+        def fail(message):
+            raise SystemExit(f"Invalid manifest: {message}")
+
+        def files(value, field, line):
+            # A File is a scalar. A Terra Array[File] is a JSON array inside a TSV cell.
+            if value.startswith("["):
+                try:
+                    values = json.loads(value)
+                except json.JSONDecodeError:
+                    fail(f"row {line}: expected a JSON array in {field}")
+            else:
+                values = [value]
+            if not values or (field == "summary" and len(values) != 1):
+                fail(f"row {line}: missing or ambiguous {field}")
+            for uri in values:
+                if (not isinstance(uri, str) or not uri.isprintable() or uri != uri.strip()
+                        or not (re.fullmatch(r"gs://[^/\s]+/.+", uri) or Path(uri).is_absolute())):
+                    fail(f"row {line}: expected a gs:// path or absolute local path in {field}")
+                yield uri
+
+        # Bound each workflow read independently of cohort size. Keep the name with its URI.
+        def write_chunks(prefix, suffix, records):
+            chunk = []
+            size = 0
+            number = 0
+            for record in records:
+                width = len(record.encode())
+                if chunk and size + width > 512 * 1024:
+                    Path(f"{prefix}-{number:06d}.{suffix}").write_text("".join(chunk))
+                    number += 1
+                    chunk = []
+                    size = 0
+                chunk.append(record)
+                size += width
+            if chunk:
+                Path(f"{prefix}-{number:06d}.{suffix}").write_text("".join(chunk))
+
+        samples = set()
+        tracks = []
+        summaries = []
+        valid = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+        with path.open("rb") as handle:
+            compressed = handle.read(2) == b"\x1f\x8b"
+        csv.field_size_limit(16 * 1024 * 1024)
+        with (gzip.open if compressed else open)(path, "rt", encoding="utf-8-sig", newline="") as handle, \
+                open("manifest.samples.txt", "w") as order:
+            reader = csv.DictReader(handle, delimiter="\t", strict=True)
+            header = reader.fieldnames
+            if not header or "" in header or len(set(header)) != len(header):
+                fail("expected a TSV header with unique, nonempty column names")
+            ids = [key for key in header if key.startswith("entity:") and key.endswith("_id")]
+            if not ids:
+                ids = [key for key in ("v9_samples_id", "sample_id") if key in header]
+            if len(ids) != 1:
+                fail("supply one Terra entity ID column, v9_samples_id or sample_id")
+            field = "gene_rows" if "gene_rows" in header else "bigwig"
+            if field == "bigwig" and not {"bigwig", "summary"}.issubset(header):
+                fail("supply gene_rows or both bigwig and summary")
+            print(f"Reading {field} in {ids[0]} order", flush=True)
+            for row in reader:
+                line = reader.line_num
+                if None in row or None in row.values():
+                    fail(f"row {line}: column count differs from the header")
+                sample = row[ids[0]]
+                if not valid.fullmatch(sample) or sample in samples:
+                    fail(f"row {line}: invalid or duplicate sample ID")
+                samples.add(sample)
+                print(sample, file=order)
+                for uri in files(row[field], field, line):
+                    name = uri.rsplit("/", 1)[-1]
+                    suffix = name[len(sample):]
+                    pattern = r"\.[A-Za-z0-9_][A-Za-z0-9_.-]*\.rows\.zip" if field == "gene_rows" else r"(?:\.[A-Za-z0-9_][A-Za-z0-9_.-]*)?\.bw"
+                    if not name.startswith(sample) or not re.fullmatch(pattern, suffix):
+                        fail(f"row {line}: {field} filename does not match {sample}")
+                    tracks.append(f"{uri}\t{name}\n")
+                if field == "bigwig":
+                    summary, = files(row["summary"], "summary", line)
+                    if summary.rsplit("/", 1)[-1] != sample + ".coverage.tsv":
+                        fail(f"row {line}: summary filename does not match {sample}")
+                    summaries.append(summary + "\n")
+        if not samples:
+            fail("no sample rows")
+        write_chunks("tracks", "tsv", tracks)
+        write_chunks("summaries", "txt", summaries)
+        print(f"dimensions={len(samples)}_samples,{len(tracks)}_tracks,{len(summaries)}_summaries")
+        PY
+        echo "stage=ReadManifest completion_time=$(date -u +%FT%TZ) outputs=manifest.samples.txt,tracks-*.tsv,summaries-*.txt"
+    >>>
+
+    output {
+        Array[String] sample_ids = read_lines("manifest.samples.txt")
+        Array[File] track_chunks = glob("tracks-*.tsv")
+        Array[File] summary_chunks = glob("summaries-*.txt")
+    }
+
+    runtime {
+        docker: "quay.io/biocontainers/wizardeye@sha256:004c0ed789eb9623c1b38980898f85c0012bbf1b04072055502b2cb2f624a502"
+        cpu: 1
+        memory: "4 GB"
+        disks: "local-disk 10 SSD"
     }
 }
 
@@ -139,14 +252,13 @@ task PlanMatrices {
         Array[File] coverage_summaries
         Array[String] chromosomes
         Int bigwig_count
-        Int reference_count
     }
 
     command <<<
         set -euo pipefail
         echo "stage=PlanMatrices start_time=$(date -u +%FT%TZ)"
         python3 - \
-            --bigwig-count ~{bigwig_count} --reference-count ~{reference_count} \
+            --bigwig-count ~{bigwig_count} \
             ~{true="--filtering" false="" filtering} --min-counts ~{min_counts} --min-samples-pct ~{min_samples_pct} \
             --samples-per-batch ~{samples_per_batch} \
             --samples '~{write_lines(sample_ids)}' --sample-count ~{length(sample_ids)} \
@@ -211,7 +323,6 @@ task PlanMatrices {
         parser.add_argument("--min-counts", type=int, required=True)
         parser.add_argument("--min-samples-pct", type=Decimal, required=True)
         parser.add_argument("--samples-per-batch", type=int, required=True)
-        parser.add_argument("--reference-count", type=int, required=True)
         parser.add_argument("--summaries", type=readable, required=True)
         parser.add_argument("--summary-count", type=int, required=True)
         for key in ("sample", "track", "chromosome"):
@@ -220,8 +331,6 @@ task PlanMatrices {
         args = parser.parse_args()
         if args.samples_per_batch < 1:
             raise SystemExit("samples_per_batch must be positive")
-        if args.reference_count != 1:
-            raise SystemExit("Supply exactly one of gene_table and gtf")
         if not args.track_count or args.bigwig_count not in (0, args.track_count):
             raise SystemExit("Supply exactly one nonempty list of bigwigs or gene_rows")
         samples = names(args.samples, args.sample_count, "sample ID")

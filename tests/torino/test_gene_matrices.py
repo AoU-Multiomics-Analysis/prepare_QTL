@@ -1,6 +1,7 @@
 """End-to-end task checks with shuffled cloud tracks and hand-checked gene coordinates."""
 import csv
 import gzip
+import json
 from pathlib import Path
 import sys
 import tarfile
@@ -20,6 +21,7 @@ SOURCE = ROOT / "workflows/torino/gene_matrices.wdl"
 GTF = "gs://reference/annotation.gtf.gz"
 GENES = "gs://plan/genes.tsv"
 SAMPLES = "gs://plan/samples.txt"
+MANIFEST = "gs://cohort/v9_samples.tsv"
 HEADER = "sample_id\tchromosome\tfilename\tbases\tread_ends\n"
 ANNOTATION = """## GTF
 chr1\tGT\tgene\t8\t10\t.\t-\t.\tgene_id "G2"; gene_name "SAME"; gene_biotype "protein_coding";
@@ -81,7 +83,8 @@ class MatrixTests(unittest.TestCase):
 
     def prepare(self, gene_biotypes=None):
         if gene_biotypes is None:
-            gene_biotypes = next(d.expr.literal.json for d in self.doc.workflow.inputs
+            step_one = WDL.load(str(SOURCE.with_name("prepare_genes.wdl")))
+            gene_biotypes = next(d.expr.literal.json for d in step_one.workflow.inputs
                                  if d.name == "gene_biotypes")
             self.assertEqual(gene_biotypes, ["protein_coding", "lncRNA"])
         values = dict(gtf=GTF, chromosomes=["chr2", "chr1"], gene_biotypes=gene_biotypes)
@@ -89,7 +92,7 @@ class MatrixTests(unittest.TestCase):
 
     def plan(self, *, fail=False, missing=None, gene_biotypes=None, expected=None, **overrides):
         values = dict(chromosomes=["chr2", "chr1"], sample_ids=["B", "A.1"],
-                      track_names=self.names, bigwig_count=len(self.names), reference_count=1)
+                      track_names=self.names, bigwig_count=len(self.names))
         values.update(overrides)
         values.setdefault("coverage_summaries", self.summaries if values["bigwig_count"] else [])
         work = self.run_stage("PlanMatrices", values, fail=fail, missing=missing)
@@ -276,6 +279,113 @@ class MatrixTests(unittest.TestCase):
             for track_path in list((work / "tracks").glob("*.bw")) + list((work / "rows").glob("*.zip")):
                 self.paths["gs://cohort/" + track_path.name] = track_path
 
+    def test_manifest_and_prepared_gene_table_are_required(self):
+        workflow = self.doc.workflow
+        self.assertFalse(self.doc.imports)
+        types = {d.name: str(d.type) for d in workflow.inputs}
+        self.assertEqual(types["gene_table"], "File")
+        self.assertEqual(types["manifest"], "File")
+        self.assertFalse({"gtf", "gene_biotypes", "sample_ids", "gene_rows",
+                          "bigwigs", "coverage_summaries"}.intersection(types))
+        values = dict(gene_table=GENES, manifest=MANIFEST, chromosomes=["chr1"])
+        WDL.values_from_json(values, workflow.available_inputs, workflow.required_inputs)
+        for missing in ("manifest", "gene_table"):
+            with self.subTest(missing=missing), self.assertRaises(WDL.Error.InputError):
+                WDL.values_from_json({k: v for k, v in values.items() if k != missing},
+                                     workflow.available_inputs, workflow.required_inputs)
+
+    def manifest(self, text, *, compressed=False, **options):
+        self.paths[MANIFEST] = self.paths[GTF].parent / "Terra's table.tsv"
+        data = text.encode()
+        self.paths[MANIFEST].write_bytes(gzip.compress(data) if compressed else data)
+        return self.run_stage("ReadManifest", dict(manifest=MANIFEST), **options)
+
+    def manifest_files(self, work):
+        # Read the task's metadata via simulated cloud URIs. Evaluate the actual
+        # workflow declarations so a regression to Array[String] fails here.
+        class WorkflowFiles(WDL.StdLib.Base):
+            def _devirtualize_filename(self, filename):
+                return str(work / Path(filename).name)
+
+        stdlib = WorkflowFiles("1.0")
+        blocks = {node.variable: node for node in self.doc.workflow.body if isinstance(node, WDL.Tree.Scatter)}
+        groups = {"chunk_tracks": [], "chunk_names": [], "chunk_summaries": []}
+        for variable, pattern in [("track_chunk", "tracks-*.tsv"), ("summary_chunk", "summaries-*.txt")]:
+            for path in sorted(work.glob(pattern), reverse=True):
+                uri = WDL.Value.File("gs://call-ReadManifest/" + path.name)
+                env = WDL.Env.Bindings().bind(variable, uri)
+                for decl in blocks[variable].body:
+                    value = decl.expr.eval(env, stdlib).coerce(decl.type)
+                    env = env.bind(decl.name, value)
+                    if decl.name in groups:
+                        if decl.name != "chunk_names":
+                            self.assertEqual(str(decl.type), "Array[File]")
+                            self.assertTrue(all(isinstance(f, WDL.Value.File) for f in value.value))
+                        groups[decl.name].extend(value.json)
+        return groups["chunk_tracks"], groups["chunk_names"], groups["chunk_summaries"]
+
+    def test_terra_table_reuses_step_two_outputs_for_both_routes(self):
+        self.sample_coverage(flank=1)
+        header = "entity:v9_samples_id\tbigwig\tsummary\tunrelated"
+        table = [f"{s}\tgs://cohort/{s}.bw\tgs://cohort/{s}.coverage.tsv\tignored" for s in ("B", "A.1")]
+        for rows in (False, True):
+            with self.subTest(rows=rows):
+                lines = [header + ("\tgene_rows" if rows else "")]
+                for sample, line in zip(("B", "A.1"), table):
+                    paths = [f"gs://cohort/{sample}.{chrom}.rows.zip" for chrom in ("chr2", "chr1")]
+                    lines.append(line + ("\t" + json.dumps(paths) if rows else ""))
+                work = self.manifest("\n".join(lines) + "\n", compressed=rows)
+                ids = (work / "manifest.samples.txt").read_text().splitlines()
+                self.assertEqual(ids, ["B", "A.1"])
+                self.uris, self.names, self.summaries = self.manifest_files(work)
+                self.assertEqual(self.names, [Path(uri).name for uri in self.uris])
+                self.assertEqual(len(self.summaries), 0 if rows else 2)
+                self.plan(sample_ids=ids, bigwig_count=0 if rows else len(self.uris),
+                          expected=[[0, 2], [1, 3]] if rows else [[0, 1], [0, 1]])
+                result = self.read_matrices(self.build("chr1"), "chr1")
+                self.assertEqual(result["G1.2.csv.gz"][1:], ["B,0,0,0,1,0", "A.1,0,2,1,0,0"])
+                self.build("chr1", missing=self.uris[self.indices[1][0]])
+                if not rows:
+                    self.plan(missing=self.summaries[0])
+
+    def test_manifest_preserves_ids_and_handles_quoted_arrays(self):
+        for header in ["sample_id", "v9_samples_id", "entity:sample_id"]:
+            work = self.manifest(f"{header}\tgene_rows\r\n"
+                                 '001.20\t"[""gs://out/001.20.chr1.rows.zip""]"\r\n'
+                                 'NA\tgs://out/NA.chr1.rows.zip\r\n')
+            self.assertEqual((work / "manifest.samples.txt").read_text(), "001.20\nNA\n")
+        work = self.manifest('sample_id\tbigwig\tsummary\n'
+                             'B\t["gs://cohort/B.chr1.bw","gs://cohort/B.chr2.bw"]\tgs://cohort/B.coverage.tsv\n')
+        self.assertEqual(len(next(work.glob("tracks-*.tsv")).read_text().splitlines()), 2)
+
+    def test_manifest_rejects_incomplete_or_misassigned_outputs(self):
+        header = "sample_id\tgene_rows\n"
+        row = "A\tgs://cohort/A.chr1.rows.zip\n"
+        for text in ["", header, header + row * 2, header + "A\t[]\n", header + "A\t\n",
+                     header + "A\t[null]\n", header + "A\t[\n", header + "A\tA.chr1.rows.zip\n",
+                     header + "A\tgs://cohort/B.chr1.rows.zip\n", header + "A\tother\textra\n",
+                     header + 'A\t["gs://x/dir\\nother/A.chr1.rows.zip"]\n',
+                     "sample_id\tbigwig\nA\tgs://x/A.bw\n",
+                     "sample_id\tbigwig\tsummary\nA\tgs://x/A.bw\tgs://x/B.coverage.tsv\n",
+                     "sample_id\tgene_rows\tbigwig\tsummary\nA\t\tgs://x/A.bw\tgs://x/A.coverage.tsv\n",
+                     "sample_id\tgene_rows\tgene_rows\n", "id\tgene_rows\n" + row]:
+            with self.subTest(text=text):
+                self.manifest(text, fail="manifest")
+        self.manifest(header + row, missing=MANIFEST)
+
+    def test_large_manifest_splits_uri_metadata_without_changing_order(self):
+        ids = [f"S{i:05d}" for i in range(3000)]
+        prefix = "gs://bucket/" + "a" * 170 + "/"
+        work = self.manifest("sample_id\tgene_rows\n" + "".join(
+            f"{s}\t{prefix}{s}.chr1.rows.zip\n" for s in ids))
+        chunks = list(work.glob("tracks-*.tsv"))
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual((work / "manifest.samples.txt").read_text().splitlines(), ids)
+        uris, names, summaries = self.manifest_files(work)
+        self.assertFalse(summaries)
+        self.assertEqual(names, [Path(uri).name for uri in uris])
+        self.assertCountEqual(uris, [f"{prefix}{s}.chr1.rows.zip" for s in ids])
+
     def test_stage_one_bigwigs_and_default_padding(self):
         self.sample_coverage()
         self.plan(expected=[[1, 0], [1, 0]])
@@ -383,7 +493,6 @@ class MatrixTests(unittest.TestCase):
         for overrides in [dict(sample_ids=["B", "B"]), dict(chromosomes=["chr2", "chr2"]),
                           dict(track_names=self.names[:-1], bigwig_count=2),
                           dict(track_names=self.names + ["B.bw"], bigwig_count=4),
-                          dict(reference_count=0), dict(reference_count=2),
                           dict(bigwig_count=1), dict(bigwig_count=0), dict(track_names=[], bigwig_count=0)]:
             with self.subTest(overrides=overrides):
                 self.plan(fail=True, **overrides)

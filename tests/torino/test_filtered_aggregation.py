@@ -96,7 +96,7 @@ class FilteredAggregationTests(unittest.TestCase):
     def required_samples(self, ids, **options):
         work = self.run_stage("PlanMatrices", dict(
             chromosomes=["chr1"], sample_ids=ids, track_names=[s + ".chr1.rows.zip" for s in ids],
-            coverage_summaries=[], bigwig_count=0, reference_count=1, filtering=True, **options))
+            coverage_summaries=[], bigwig_count=0, filtering=True, **options))
         return int((work / "required_samples.txt").read_text())
 
     def merge(self, size, tracks, pct=95.0):
@@ -254,7 +254,7 @@ class FilteredAggregationTests(unittest.TestCase):
 
     def test_invalid_cohort_threshold_stops_before_scatter(self):
         args = dict(chromosomes=["chr1"], sample_ids=self.samples, track_names=[Path(t).name for t in self.zips],
-                    coverage_summaries=[], bigwig_count=0, reference_count=1, filtering=True)
+                    coverage_summaries=[], bigwig_count=0, filtering=True)
         for change in [dict(min_samples_pct=100.1), dict(min_samples_pct=0),
                        dict(min_samples_pct=-1.0), dict(min_counts=0)]:
             self.run_stage("PlanMatrices", {**args, **change}, fail="min_samples")

@@ -5,7 +5,8 @@
    bigWig, a summary and one ZIP of gene rows per chromosome in the table.
    In parallel, prepare **one filter plan for the full cohort** from the
    original gene table, the full GTF and RNA-SeQC 2 gene TPMs.
-3. Merge the rows by chromosome and sample batch. Each batch removes the
+3. Export the selected samples from Terra as a TSV manifest. Merge the rows
+   by chromosome and sample batch. With a filter plan, each batch removes
    masked positions. The final chromosome merge checks how many samples
    have enough remaining counts to keep each gene.
 
@@ -16,7 +17,8 @@ Omit the plan in step 3 if you need raw matrices.
 ## Step 1. Prepare one gene table for the cohort
 
 Run [TorinoPrepareGenes](prepare_genes.wdl) once with the Dockstore entry
-`torino_prepare_genes`. The sample workflow requires its `gene_table` output.
+`torino_prepare_genes`. Run this workflow separately. Steps 2, 2b and 3
+require its `gene_table` output.
 
 | Input | WDL type | Value |
 | --- | --- | --- |
@@ -92,7 +94,7 @@ map the inputs to your columns. The table expressions below are examples.
 
 | Input | Type | Example or default |
 | --- | --- | --- |
-| `sample_id` | String | `this.sample_id` |
+| `sample_id` | String | `this.v9_samples_id` for the `v9_samples` table |
 | `bam` | File | `this.rna_bam` with a BAM header that includes `SO:coordinate` |
 | `gene_table` | File | Required. Supply the same `genes.tsv` for every sample. |
 | `flank_bp` | Int | `50` bases on each side of the gene |
@@ -115,15 +117,15 @@ BioContainers image.
 Save all three outputs to the Terra sample table. The example uses sample
 `S1` and a gene table with genes on `chr1` and `chr2`.
 
-| Output | WDL type | Example |
-| --- | --- | --- |
-| `bigwig` | File | `S1.bw` |
-| `summary` | File | `S1.coverage.tsv` |
-| `gene_rows` | Array[File] | `S1.chr1.rows.zip`, `S1.chr2.rows.zip` |
+| Output | WDL type | Terra mapping | Example |
+| --- | --- | --- | --- |
+| `bigwig` | File | `this.bigwig` | `S1.bw` |
+| `summary` | File | `this.summary` | `S1.coverage.tsv` |
+| `gene_rows` | Array[File] | `this.gene_rows` | `S1.chr1.rows.zip`, `S1.chr2.rows.zip` |
 
 In existing Terra configurations, remove the sample output mapping for
-`bigwigs`. Map `bigwig` to a column that holds one File per sample, such as
-`this.torino_bigwig`. Keep the old array column for earlier runs.
+`bigwigs`. Map `bigwig` to `this.bigwig` for one File per sample. Keep
+the old array column for earlier runs.
 
 The summary lists the sample ID, chromosome (`*` for genome-wide), filename,
 number of bases and total 5′ count. Each chromosome ZIP contains a headerless
@@ -173,7 +175,7 @@ calculates `percentage × sample count / 100` and rounds up to a whole sample.
 | Input | Which samples count | Effect of lowering the percentage |
 | --- | --- | --- |
 | Step 2b `min_tpm_samples_pct` | All TPM sample columns, or only the IDs you select | More neighboring genes can qualify as expressed and mask more positions. |
-| Step 3 `min_samples_pct` | All `sample_ids` in this matrix run, across all batches | More target genes can pass the count filter. The masks stay the same. |
+| Step 3 `min_samples_pct` | All samples in this run’s manifest, across all batches | More target genes can pass the count filter. The masks stay the same. |
 
 In existing Terra configurations, replace `min_tpm_samples` with
 `min_tpm_samples_pct` and `min_samples` with `min_samples_pct`. Convert
@@ -216,10 +218,10 @@ change the expression cohort, annotation, gene table, flank or expression criter
 1. Run Step 2b with the full TPM matrix. Leave `sample_ids` unset. For
    example, with 1,000 samples and `min_tpm_samples_pct = 1`, a neighbor
    must reach `min_tpm` in at least 10 samples.
-2. In Step 3, supply the pilot IDs in the desired row order and their
-   coverage files. With 50 pilot samples, the default `min_samples_pct = 3`
+2. In Step 3, supply a manifest with only the pilot samples in the desired
+   row order. With 50 pilot samples, the default `min_samples_pct = 3`
    requires 2 samples to reach `min_counts` after masking.
-3. Run Step 3 again with all 1,000 samples and their coverage files. Reuse
+3. Run Step 3 again with a manifest for all 1,000 samples. Reuse
    the same `filter_plan`, `gene_table` and `flank_bp`. The same 3% now
    requires 30 samples.
 
@@ -229,16 +231,75 @@ matrices. Only pilot samples contribute to the pilot count filter.
 ## Step 3. Build gene matrices across the cohort
 
 Run [TorinoGeneMatrices](gene_matrices.wdl) once for the sample set.
-Use the Dockstore entry `torino_gene_matrices`. Supply the sample list for this run
-and all requested chromosomes. The workflow creates the batches automatically.
-For filtered matrices, pass `filter_plan` from step 2b alongside the original
-`gene_table`. Step 3 performs all count filtering during aggregation.
+Use the Dockstore entry `torino_gene_matrices`. The workflow creates the
+sample batches automatically.
+
+### Select inputs
+
+| Input | WDL type | Value |
+| --- | --- | --- |
+| `manifest` | File | Required. Terra sample table export in TSV or TSV.gz format. |
+| `gene_table` | File | Required. Use `genes.tsv` from Step 1. |
+| `chromosomes` | Array[String]+ | Required. Use unique reference names such as `["chr1", "chr2"]` in the desired output order. |
+| `filter_plan` | File? | Use `torino.filters.zip` from Step 2b for filtering. Omit for raw matrices. |
+
+In existing Step 3 configurations, replace `sample_ids`, `gene_rows`,
+`bigwigs` and `coverage_summaries` with `manifest`. Move `gtf` and
+`gene_biotypes` to Step 1. Pass the resulting `gene_table` to Step 3.
+
+With a filter plan, use the same gene table and flank as in Step 2b.
+The manifest can contain all samples in the plan or a subset in any order.
+Step 3 rejects samples outside the plan. If an older plan has no recorded
+cohort, run Step 2b again with the cohort TPM matrix.
+
+### Prepare the manifest
+
+Export one row per selected sample after Step 2 finishes for those samples.
+Use a tab-separated header and full `gs://` paths. Upload the TSV or
+gzip-compressed TSV and supply its path as `manifest`. Other columns can
+remain in the export.
+
+Use `entity:v9_samples_id`, `v9_samples_id`, `sample_id` or
+`entity:<table>_id` as the ID column. Keep IDs unique and preserve their
+exact text, including leading zeros and suffixes. The matrix rows follow
+the manifest order. A missing required file stops the run. The workflow
+does not skip incomplete samples.
+
+**Saved rows.** If the header includes `gene_rows`, Step 3 uses the ZIPs
+even when `bigwig` and `summary` are present. Each `gene_rows` cell holds a
+JSON array of paths or a single path. Supply one ZIP per requested chromosome.
+
+```tsv
+entity:v9_samples_id	gene_rows
+S2	["gs://example/rows/S2.chr1.rows.zip","gs://example/rows/S2.chr2.rows.zip"]
+S1	["gs://example/rows/S1.chr1.rows.zip","gs://example/rows/S1.chr2.rows.zip"]
+```
+
+Use the original `gene_table` and `flank_bp` from Step 2. Each worker
+copies only the ZIPs for its chromosome and batch. It checks the sample ID,
+chromosome, reference length, flank and gene table checksum.
+
+**BigWigs.** To use tracks, omit the entire `gene_rows` column. Include
+`bigwig` and `summary` from the same Step 2 run for each sample. An empty
+`gene_rows` cell does not switch the workflow to bigWigs.
+
+```tsv
+entity:v9_samples_id	bigwig	summary
+S2	gs://example/tracks/S2.bw	gs://example/tracks/S2.coverage.tsv
+S1	gs://example/tracks/S1.bw	gs://example/tracks/S1.coverage.tsv
+```
+
+For earlier chromosome tracks, use a JSON array in the `bigwig` cell,
+such as `["gs://example/S1.chr1.bw","gs://example/S1.chr2.bw"]`.
+For genome-wide bigWigs, each chromosome worker copies the entire track
+for each sample in its batch. To change gene windows or add lncRNAs to
+raw matrices, reuse the bigWigs with a new Step 1 gene table.
 
 ### Sample batches
 
 Set `samples_per_batch` to a positive integer. The default is 100. For
 250 samples, the workflow runs three `BuildGeneMatrices` tasks per chromosome.
-They process samples 1–100, 101–200 and 201–250 in `sample_ids` order.
+They process samples 1–100, 101–200 and 201–250 in manifest order.
 The tasks can run in parallel. Each task receives only the coverage files
 for its samples on that chromosome. It processes groups of `genes_per_batch`
 genes within the same Terra job.
@@ -269,71 +330,13 @@ if a worker fails. They increase the number of tasks and create intermediate
 ZIP files in the workflow bucket. The final task still needs all the blocks
 for its chromosome. No additional BAM processing is necessary.
 
-### Select inputs
-
-| Input | WDL type | Example |
-| --- | --- | --- |
-| `sample_ids` | Array[String]+ | `["S2", "S1"]` sets the order of the rows |
-| `chromosomes` | Array[String]+ | `["chr1", "chr2"]` sets the order of the outputs |
-| `filter_plan` | File? | Supply `torino.filters.zip` for filtering. Omit this input for raw matrices. |
-
-Supply exactly one coverage input (`bigwigs` or `gene_rows`) and one reference
-input (`gtf` or `gene_table`). For saved rows, use the same `gene_table` and
-`flank_bp` as in step 2. For bigWigs, you can use a new gene table or supply a
-GTF or GTF.gz directly. The workflow reads the GTF once for the cohort.
-
-Use the same gene table and flank as in the filter plan. Step 3 accepts
-all samples in the plan or a subset in any order. It rejects samples outside
-the plan. If an older plan has no recorded cohort, run Step 2b again with
-the cohort TPM matrix.
-
-To add lncRNAs to **raw** matrices from coding-only ZIPs, use the existing
-bigWigs and their coverage summaries with a new gene table or the GTF.
-This avoids another BAM run. The raw 5′ counting rule stays the same.
-
-Pass the coverage files as a flat `Array[File]`. For two samples and two
-chromosomes, use one of the following layouts. Supply the full cloud paths in Terra.
-
-| Input | Layout | Example basenames |
-| --- | --- | --- |
-| `gene_rows` | Row archives | `S1.chr1.rows.zip`, `S1.chr2.rows.zip`, `S2.chr1.rows.zip`, `S2.chr2.rows.zip` |
-| `bigwigs` | Chromosome tracks from earlier runs | `S1.chr1.bw`, `S1.chr2.bw`, `S2.chr1.bw`, `S2.chr2.bw` |
-| `bigwigs` | Genome-wide tracks | `S1.bw`, `S2.bw` |
-
-Each sample must have exactly one matching file per requested chromosome.
-For bigWigs, set `coverage_summaries` (Array[File]) to one `summary` output
-per sample. The planner checks the sample ID, chromosome and filename in each
-TSV before it selects a track. For example, `A.chr1.bw` can be the chr1 track
-for sample `A` or the genome-wide track for sample `A.chr1`. Use each summary
-with the files from the same run. The cohort workflow accepts earlier
-chromosome tracks and new genome-wide bigWigs together.
-
-For saved rows, omit `coverage_summaries`. The task checks the sample ID, chromosome, reference length,
-flank size and a checksum of the gene table records for that chromosome.
-The merge writes each coordinate header once and appends rows in `sample_ids` order.
-It stops if a row is missing, has the wrong width or contains an invalid count.
-
-Use unique sample IDs, chromosome names and file basenames. In a parent WDL,
-scatter the sample workflow over the samples. Pass the collected `bigwig`
-outputs directly to the cohort input `bigwigs` and the collected `summary`
-outputs to `coverage_summaries`. Both collections are already `Array[File]`.
-Apply `flatten` only to collections of arrays, such as `gene_rows` or the
-per-sample `bigwigs` arrays from earlier runs. Keep each item typed as a File.
-Terra cannot localize files from the summary TSV.
-
-Use `gene_rows` when the gene windows have not changed. A task copies only
-the ZIPs for its chromosome and batch. With genome-wide bigWigs, each
-chromosome needs a new copy of every bigWig in the batch.
-For very large input lists, submit separate chromosome groups with their
-corresponding tracks and the same sample list.
-
 ### Gene windows and counts
 
 The [Torino human analysis](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=9)
 used protein-coding genes. Raw matrices can also include lncRNAs. The
 filter plan restricts the target genes to protein-coding genes.
-Use GTF `gene` records with a unique `gene_id`. The workflow converts GTF positions to
-zero-based, half-open intervals. For a gene at GTF positions 101 through 200,
+Step 1 converts GTF gene positions to zero-based, half-open intervals in
+`genes.tsv`. For a gene at GTF positions 101 through 200,
 the default window includes positions 50 through 249 in the bigWig.
 The window stops at the chromosome boundaries.
 
@@ -350,7 +353,6 @@ junctions or genotypes are required.
 
 | Input | Default | Purpose |
 | --- | --- | --- |
-| `gene_biotypes` | `["protein_coding", "lncRNA"]` | Applies only when converting a GTF. A gene table already contains the selected genes. |
 | `flank_bp` | `50` | Bases added to each end of the gene. |
 | `min_counts` | `100` | Positive minimum 5′ count per sample for a gene after masking. Applies only with a plan. |
 | `min_samples_pct` | `3.0` | Minimum percentage of Step 3 samples that reach `min_counts` after masking. Use a Float greater than 0 and at most 100. Applies only with a plan. |
