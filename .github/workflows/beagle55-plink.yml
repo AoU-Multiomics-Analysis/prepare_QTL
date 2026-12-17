@@ -1,0 +1,58 @@
+name: BEAGLE 5.5 PLINK smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "workflows/genotype/beagle55_plink.wdl"
+      - "examples/genotype/Beagle55Plink.inputs.json"
+      - "examples/genotype/Beagle55Plink.terra.tsv"
+      - "tests/genotype/test_beagle55_plink.py"
+      - "tests/genotype/test_beagle55_wom_render.scala"
+      - ".github/workflows/beagle55-plink.yml"
+  pull_request:
+    paths:
+      - "workflows/genotype/beagle55_plink.wdl"
+      - "examples/genotype/Beagle55Plink.inputs.json"
+      - "examples/genotype/Beagle55Plink.terra.tsv"
+      - "tests/genotype/test_beagle55_plink.py"
+      - "tests/genotype/test_beagle55_wom_render.scala"
+      - ".github/workflows/beagle55-plink.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate_beagle55_plink:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Validate the WDL and example inputs
+        run: |
+          set -euo pipefail
+          WOMTOOL_JAR="$RUNNER_TEMP/womtool-87.jar"
+          python -m pip install miniwdl==1.15.0
+          python scripts/validate_dockstore.py | grep -Fx workflows/genotype/beagle55_plink.wdl
+          python scripts/check_wdl_file_scope.py workflows/genotype/beagle55_plink.wdl
+          python scripts/check_wdl_logging.py workflows/genotype/beagle55_plink.wdl
+          miniwdl check --strict workflows/genotype/beagle55_plink.wdl
+          curl -fsSL --retry 3 -o "$WOMTOOL_JAR" \
+            https://github.com/broadinstitute/cromwell/releases/download/87/womtool-87.jar
+          echo "73b63098ac0a87d586b7c5b8729b6e8b440de3df0f5c8b0daafd796dc4ff734c  $WOMTOOL_JAR" | sha256sum --check -
+          java -jar "$WOMTOOL_JAR" validate workflows/genotype/beagle55_plink.wdl -i examples/genotype/Beagle55Plink.inputs.json
+      - name: Render cloud file inputs with Cromwell
+        run: |
+          java -Dscala.usejavacp=true -cp "$RUNNER_TEMP/womtool-87.jar" scala.tools.nsc.MainGenericRunner tests/genotype/test_beagle55_wom_render.scala .
+      - name: Run the WDL commands in the pinned images with synthetic samples
+        env:
+          BEAGLE_SMOKE_TEST: docker
+        run: python tests/genotype/test_beagle55_plink.py -v

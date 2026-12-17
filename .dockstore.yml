@@ -120,6 +120,12 @@ workflows:
     name: phenotype_pc_qtl
 
   - subclass: WDL
+    primaryDescriptorPath: /workflows/genotype/beagle55_plink.wdl
+    name: Beagle55Plink
+    testParameterFiles:
+      - /examples/genotype/Beagle55Plink.inputs.json
+
+  - subclass: WDL
     primaryDescriptorPath: /workflows/genotype/trans_ld_regions.wdl
     name: trans_ld_regions
 
