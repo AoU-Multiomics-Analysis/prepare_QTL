@@ -4,12 +4,18 @@ on:
     paths:
       - 'workflows/genotype/beagle55.wdl'
       - 'tests/genotype/test_beagle55.py'
+      - 'tests/genotype/test_beagle55_wom_render.scala'
+      - 'examples/genotype/beagle55.manifest.tsv'
+      - 'examples/genotype/beagle55.terra.tsv'
       - 'examples/genotype/beagle55.inputs.json'
       - '.github/workflows/beagle55.yml'
   pull_request:
     paths:
       - 'workflows/genotype/beagle55.wdl'
       - 'tests/genotype/test_beagle55.py'
+      - 'tests/genotype/test_beagle55_wom_render.scala'
+      - 'examples/genotype/beagle55.manifest.tsv'
+      - 'examples/genotype/beagle55.terra.tsv'
       - 'examples/genotype/beagle55.inputs.json'
       - '.github/workflows/beagle55.yml'
 
@@ -41,7 +47,10 @@ jobs:
           curl -fsSL --retry 3 https://github.com/broadinstitute/cromwell/releases/download/87/womtool-87.jar -o "$RUNNER_TEMP/womtool.jar"
           echo "73b63098ac0a87d586b7c5b8729b6e8b440de3df0f5c8b0daafd796dc4ff734c  $RUNNER_TEMP/womtool.jar" | sha256sum --check
           java -jar "$RUNNER_TEMP/womtool.jar" validate "$wdl" -i examples/genotype/beagle55.inputs.json
-      - name: Run localized WDL commands in both pinned containers
+      - name: Render cloud file inputs with Cromwell
+        run: |
+          java -Dscala.usejavacp=true -cp "$RUNNER_TEMP/womtool.jar" scala.tools.nsc.MainGenericRunner tests/genotype/test_beagle55_wom_render.scala .
+      - name: Run the WDL commands in the pinned images with synthetic samples
         env:
-          BEAGLE_CONTAINER_TEST: '1'
+          BEAGLE_SMOKE_TEST: docker
         run: python tests/genotype/test_beagle55.py -v

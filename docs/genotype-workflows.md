@@ -6,70 +6,104 @@ These WDL workflows prepare or summarize genotype data for downstream QTL analys
 
 ## Beagle 5.5
 
-[`Beagle55`](../workflows/genotype/beagle55.wdl) phases the cohort together and fills
-missing diploid genotypes at existing sites. It uses [Beagle 5.5, build 27Feb25.75f](https://faculty.washington.edu/browning/beagle/beagle.html)
-with seed 41722. It uses no external reference panel. The
-[`impute=false` option](https://faculty.washington.edu/browning/beagle/beagle_5.5_17Dec24.pdf)
-disables imputation of reference-only markers. Beagle still fills missing GTs
-during phasing. The workflow adds no MAF or MAC filters.
+Use [`Beagle55`](../workflows/genotype/beagle55.wdl) to phase one cohort across one or more autosomes in a single Terra submission.
+The workflow reads a tab-separated manifest and processes each chromosome separately.
+Each chromosome uses all study samples in its PLINK files.
 
-### Terra inputs
+### Run with a PLINK manifest
 
-Use one row per autosome in a Terra data table. Start with the
-[example inputs](../examples/genotype/beagle55.inputs.json) and replace the example paths.
+1. Copy the [example manifest](../examples/genotype/beagle55.manifest.tsv) or use an existing four-column PLINK 2 manifest.
+2. Keep the header and one row per requested chromosome. For a pilot, keep only chromosome 22.
+3. Replace the paths with accessible `gs://` paths. Upload the TSV as a file.
+4. Set `Beagle55.manifest` to the TSV path. See the [input example](../examples/genotype/beagle55.inputs.json).
+5. For the pooled GRCh38 analysis, set `Beagle55.genetic_map_archive` to the uploaded [Beagle GRCh38 map ZIP](https://bochet.gcc.biostat.washington.edu/beagle/genetic_maps/plink.GRCh38.map.zip). Leave the ZIP compressed.
+6. Leave out the reference panel to fill only gaps at study markers. Check the QC report for each chromosome.
 
-| Input | Requirement |
-|---|---|
-| `vcf` | One sorted autosome in a plain VCF, gzip VCF or BGZF VCF. Use `.vcf`, `.vcf.gz` or `.vcf.bgz`. Put GT first. Use diploid calls and represent missing genotypes as `./.`. |
-| `genetic_map` | A plain four-column PLINK map for the same chromosome and genome build. Columns are chromosome, marker, cM and base position. Omit the header. |
-| `chromosome` | Integer from 1 to 22. The contig names in the map and VCF must match exactly, including any `chr` prefix. |
+If you use a Terra data table, import the [cohort table example](../examples/genotype/beagle55.terra.tsv) with one row per submission.
+Use `beagle_cohort` as the entity type. Bind `manifest` to `this.manifest` and `genetic_map_archive` to `this.genetic_map_archive`.
+The manifest is a separate file. Its header starts with `chromosome`.
 
-For GRCh38, extract the matching text file from the [Beagle genetic map archive](https://bochet.gcc.biostat.washington.edu/beagle/genetic_maps/plink.GRCh38.map.zip).
-Use the version with `chr` for a VCF with `chr22` and the version without it for `22`.
-Upload the selected map to accessible storage. No VCF index or JAR input is required.
+#### File columns
 
-The default phase task requests 8 CPUs, 64 GiB RAM and 200 GB SSD. The Java
-heap uses 75% of the requested memory. The audit task requests 2 CPUs, 8 GiB
-RAM and the same disk size. These are starting values. Size the disk for both
-VCFs and check memory use on a representative chromosome before scaling up.
+Use one PLINK format per TSV. Separate the following column names with tabs, in the order shown.
 
-### Outputs and interpretation
+| Format | Required columns | File requirements |
+| --- | --- | --- |
+| PLINK 2 | `chromosome`, `pgen`, `pvar`, `psam` | Use a PGEN with an internal index, a plain PVAR and the matching PSAM. |
+| PLINK 1 | `chromosome`, `bed`, `bim`, `fam` | Check the BIM alleles. PLINK can use the second allele as a provisional reference. |
 
-| Output | Contents |
-|---|---|
-| `phased_vcf` | BGZF VCF with phased GT hard calls. Use the original VCF for input annotations and the original missingness pattern. |
-| `phased_index` | Tabix index. Localize this file beside the VCF for indexed queries. |
-| `beagle_log` | Beagle version, settings, sample and marker counts, iteration times and completion status. |
-| `qc` | One TSV row with sample and variant counts, observed heterozygotes, filled genotypes, newly assigned ALT carriers and flagged carriers. |
-| `overlaps` | One TSV row per flagged site. The file has only a header if no calls were flagged. |
+Use `1` through `22` or `chr1` through `chr22`. The workflow rejects duplicates, including `22` and `chr22` together.
+Use paths with the matching file extensions. You can reuse a PSAM or a complete PLINK file set across rows.
+PLINK selects the requested chromosome. Use sorted diploid data and unique individual IDs (IIDs).
+The workflow checks sample order within each row. Supply the same cohort for each row if the analysis requires it.
 
-The audit checks sample order, coordinates, REF and ALT alleles, and all observed
-genotypes. It permits swaps of the two alleles. It rejects partial or haploid
-input genotypes, incomplete phasing, remaining missing calls, and changed
-observed allele pairs. It uses NumPy and pysam from a pinned BioContainer.
-Only Beagle performs phasing. This check cannot measure switch error or
-establish the accuracy of a filled genotype.
+The validation task checks the TSV and selects any requested archive members.
+Cromwell then localizes each PLINK, map and panel file as a typed WDL input.
+The validation task does not open the genotype paths. A valid TSV alone cannot establish access to those files.
 
-The overlap report flags an imputed ALT on the same phased copy as an observed
-ALT when a simple deletion removes a base that the other record changes.
-It checks biallelic SNPs and simple left-anchored deletions. It skips the
-anchor base, insertions, symbolic alleles, multiallelic records and complex
-substitutions in this screen. All records still undergo the genotype check.
-The report counts each sample once per flagged site. Review these sites before
-fine-mapping. The workflow leaves all flagged calls in the output.
+#### Optional columns
 
-The QC column `flagged_rare_site_pct` gives the percentage of sites with a
-flag among biallelic sites with at least one new minor-allele carrier call
-and an observed cohort MAF below 1%. It is `NA` if there are no such sites.
-The denominator includes both REF-minor and ALT-minor sites. The screen can
-only flag imputed ALT alleles. The QC file also gives counts of distinct
-sites and of individual carrier calls. A participant can contribute a call
-at more than one site. A flag indicates a possible conflict. It does not establish an error.
+Append either or both columns. Use `.` for an absent value in a row.
 
-The output has no posterior dosage or probability estimates. Use GT allele
-counts if the downstream analysis needs hard calls. The
-[GitHub Actions test](../.github/workflows/beagle55.yml) uses synthetic genotypes
-and runs both rendered task commands in the pinned images. It does not run Terra.
+- **`genetic_map`** supplies a plain PLINK map for this chromosome. Omit the archive when you supply individual maps.
+  The four fields are chromosome, marker ID, genetic position in cM and physical position in bp. Omit the header.
+  The VCF uses the map label, such as `22` or `chr22`. The archive option selects the numeric GRCh38 maps by chromosome.
+  **If you omit both map options, Beagle uses 1 cM per Mb.** Supply the archive to reproduce the pooled map setting.
+- **`reference_panel`** supplies a phased `.bref3`, `.vcf`, `.vcf.gz` or `.vcf.bgz` file.
+  Use the same genome build, chromosome label, marker order and alleles as the study.
+  The panel must contain all study markers. The audit fails if Beagle drops a study marker.
+  With a panel, Beagle can add markers. Use the VCF for dosage estimates and the `IMP` flag.
+
+### Phasing and checks
+
+PLINK 2 removes the input phase and dosage fields before VCF export. It retains the hard calls and missing genotypes.
+It does not split multiallelic markers or apply a new MAF or MAC filter.
+[Beagle 5.5, build 27Feb25.75f](https://faculty.washington.edu/browning/beagle/beagle.html) phases the cohort together.
+Without a reference panel, the workflow sets `impute=false`. Beagle still fills missing study genotypes during phasing.
+See the [Beagle manual](https://faculty.washington.edu/browning/beagle/beagle_5.5_17Dec24.pdf).
+
+The audit checks the sample order, study markers, alleles and observed genotype pairs.
+It permits allele swaps. It rejects a study marker with no observed genotype and any unphased or incomplete output call.
+The audit restores provisional reference flags (`INFO/PR`) before the PLINK import.
+The import uses phased GT calls and restores the study sample fields after an IID order check.
+Keep the source files for the original missingness pattern.
+
+### Outputs
+
+All output arrays follow manifest order. Match entries by the same index in `chromosomes`, even if tasks finish in a different order.
+If you used the previous single-chromosome workflow, update the Terra output attributes to accept arrays.
+
+| Output | Contents per row |
+| --- | --- |
+| `chromosomes` | Autosome number as an integer |
+| `phased_pgen`, `phased_pvar`, `phased_psam` | Phased PLINK 2 hard calls, variants and sample information |
+| `phased_vcf`, `phased_index` | Compressed VCF and its tabix index |
+| `qc` | One summary row with study, added marker, filled genotype, carrier and flag counts |
+| `overlaps` | One row per flagged study site, or a header only |
+| `export_log`, `beagle_log`, `import_log` | Logs for PLINK export, phasing and PLINK import |
+
+Check that `observed_gt + filled_gt = samples × study_markers` and `output_markers = study_markers + added_markers`.
+The fields `chrom` and `variants` repeat `chromosome` and `study_markers` for earlier QC readers.
+
+The overlap check compares a new ALT allele with an observed ALT allele on the same phased chromosome copy.
+It checks biallelic SNPs and simple left-anchored deletions. It excludes the retained anchor, insertions, symbolic alleles,
+multiallelic records and complex substitutions. Each participant counts once per flagged site. The workflow retains all flagged calls.
+
+A rare site has an observed cohort minor allele frequency below 1% before filling gaps.
+The minor allele can be REF or ALT. The denominator for `flagged_rare_site_pct` includes biallelic sites with at least one new minor allele carrier.
+The numerator counts these sites with any flag. The percentage is `NA` if the denominator is zero.
+`flagged_rare_calls` counts only flagged individuals who received the minor allele at a missing genotype.
+A flag indicates a possible conflict. The workflow does not run a masking test or measure phasing accuracy.
+
+### Resources and validation
+
+Each Beagle task requests 8 CPUs and 64 GiB by default. The Java heap uses 75% of this memory.
+The default seed is 41722. The limit is 4,000,000 markers per window. The minimum limit is 100,000.
+Each chromosome task requests 200 GB of local SSD by default. Allow space for the input, intermediate and output files.
+Terra can run several chromosomes at the same time.
+
+The [GitHub Actions test](../.github/workflows/beagle55.yml) renders cloud paths with Cromwell and exercises the task commands on synthetic data in pinned images.
+The complete workflow has not been tested on Terra.
 
 ## `workflows/genotype/prepare_VCF.wdl`
 

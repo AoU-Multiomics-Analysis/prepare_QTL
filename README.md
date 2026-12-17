@@ -51,7 +51,7 @@ prepare_QTL/
 - [`workflows/proteomics/normalize_pQTL.wdl`](workflows/proteomics/normalize_pQTL.wdl): Median-normalizes Olink NPX parquet files before pQTL preparation.
 - [`workflows/methylation/ProcessMethylationSample.wdl`](workflows/methylation/ProcessMethylationSample.wdl) and [`workflows/methylation/AggregateMethylationCohort.wdl`](workflows/methylation/AggregateMethylationCohort.wdl): Terra-table sample and cohort entry points for pb-CpG-tools 5mC QTL preparation. Cohort aggregation accepts one compact output manifest rather than 22 Terra file arrays. [`workflows/methylation/merge_methylation.wdl`](workflows/methylation/merge_methylation.wdl) remains the source-BED manifest/shard wrapper.
 - [`workflows/genotype/prepare_VCF.wdl`](workflows/genotype/prepare_VCF.wdl): Prepares genotype data from an All of Us Hail MatrixTable.
-- [Beagle 5.5](docs/genotype-workflows.md#beagle-55) phases one cohort VCF per autosome, fills missing genotypes and checks the output.
+- [Beagle 5.5](docs/genotype-workflows.md#beagle-55) reads one chromosome manifest, phases PLINK genotypes, fills missing calls and returns phased PLINK files, VCFs and QC reports.
 
 See the [workflow catalog](workflows/README.md) for public entry points, internal building blocks, and maintenance conventions.
 

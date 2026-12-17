@@ -1,198 +1,470 @@
-"""Check WDL File localization and run both rendered tasks on synthetic data."""
+"""Exercise the WDL commands on synthetic autosomal PLINK data."""
+
 import csv
 import gzip
+import json
 import os
 from pathlib import Path
 import random
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 import WDL
 
 
-SOURCE = Path(__file__).resolve().parents[2] / "workflows/genotype/beagle55.wdl"
-VCF = "gs://input/study.vcf.bgz"
-MAP = "gs://input/genetic.map"
-PHASED = "gs://submission/call-PhaseWithBeagle/chr22.beagle.vcf.gz"
-PHASE = dict(vcf=VCF, genetic_map=MAP, chromosome=22, threads=1, memory_gb=4,
-             disk_gb=20, seed=41722)
-AUDIT = dict(vcf=VCF, phased_vcf=PHASED, chromosome=22, disk_gb=20)
-CONTAINER = os.getenv("BEAGLE_CONTAINER_TEST") == "1"
-LOCAL = os.getenv("BEAGLE_LOCAL_TEST") == "1"
+ROOT = Path(__file__).resolve().parents[2]
+WDL_FILE = ROOT / "workflows/genotype/beagle55.wdl"
+EXAMPLE = ROOT / "examples/genotype/beagle55.inputs.json"
+SMOKE = os.getenv("BEAGLE_SMOKE_TEST", "")
+TRIPLETS = (("pgen", "pvar", "psam"), ("bed", "bim", "fam"))
+FILES = {ext: f"gs://fixture/{ext}/study.{ext}" for group in TRIPLETS for ext in group}
+FILES.update(manifest="gs://fixture/input.tsv", genetic_map_archive="gs://fixture/maps.zip",
+             genetic_map="gs://fixture/22.map", reference_panel="gs://fixture/panel.vcf.gz",
+             vcf="gs://outputs/export/chr22.study.vcf.gz", samples="gs://outputs/export/chr22.study.psam",
+             phased_vcf="gs://outputs/beagle/chr22.beagle.vcf.gz")
+TASKS = {
+    "ValidateManifest": {},
+    "ExportPlink": dict(chromosome=22, disk_gb=10),
+    "PhaseAndImpute": dict(chromosome=22, disk_gb=10, seed=41722, threads=1,
+                           memory_gb=2, window_markers=4000000),
+    "AuditGenotypes": dict(chromosome=22, disk_gb=10),
+    "ImportPlink": dict(chromosome=22, disk_gb=10),
+}
 
 
-def fixture(vcf, genetic_map):
-    rng = random.Random(41722)
-    genetic_map.write_text("22 . 0 1000000\n22 . 1 2000000\n")
-    with gzip.open(vcf, "wt") as stream:
-        print("##fileformat=VCFv4.2", file=stream)
-        print("##contig=<ID=22,length=50818468>", file=stream)
-        print('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">', file=stream)
-        print("#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT",
-              *(f"s{i}" for i in range(36)), sep="\t", file=stream)
-        for i in range(500):
-            calls = ["0/0", "0/1", "1/1"] + rng.choices(["0/0", "0/1", "1/1"], k=33)
-            if i % 5 == 0:
-                calls[rng.randrange(3, 36)] = "./."
-            print(22, 1001000 + 1000*i, f"rs{i}", "A", "G", ".", "PASS", ".", "GT",
-                  *calls, sep="\t", file=stream)
+def inputs(task, bed=False, panel=False, use_map=True):
+    values = TASKS[task.name].copy()
+    for decl in task.inputs:
+        if decl.name in TRIPLETS[int(not bed)]:
+            continue
+        if decl.name == "reference_panel" and not panel:
+            continue
+        if decl.name == "genetic_map" and not use_map:
+            continue
+        if decl.name in FILES:
+            values[decl.name] = FILES[decl.name]
+    if task.name == "AuditGenotypes":
+        values["has_panel"] = panel
+    return values
+
+
+def localize(task, values, paths):
+    optional = {d.name: None for d in task.inputs if d.type.optional}
+    env = WDL.values_from_json({**optional, **values}, task.available_inputs)
+    return WDL.Value.rewrite_env_paths(env, lambda f: str(paths.get(f.value, f.value)))
 
 
 def render(task, values, paths):
-    env = WDL.values_from_json(values, task.available_inputs)
-    lib = WDL.StdLib.Base("1.0")
-    for decl in task.postinputs:
-        env = env.bind(decl.name, decl.expr.eval(env, lib))
-    env = WDL.Value.rewrite_env_paths(env, lambda f: str(paths.get(f.value, f.value)))
-    return task.command.eval(env, lib).value
+    return task.command.eval(localize(task, values, paths), WDL.StdLib.Base("1.0")).value
 
 
-def execute(task, values, paths, root, work):
-    command = render(task, values, paths)
-    args = ["bash", "-c", command]
-    if CONTAINER:
+def run(task, root, cwd, command):
+    if SMOKE == "docker":
         if os.getenv("GITHUB_ACTIONS") != "true":
-            raise RuntimeError("Only GitHub Actions may run the container tests")
+            raise RuntimeError("Container smoke tests run in GitHub Actions only")
         image = task.runtime["docker"].literal.value
-        args = ["docker", "run", "--rm", "--entrypoint", "/bin/bash",
-                "-v", f"{root}:{root}", "-w", str(work), image, "-c", command]
-    return subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=240)
+        args = ["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "--entrypoint", "/bin/bash",
+                "-v", f"{root}:{root}", "-w", str(cwd), image, "-c", command]
+    else:
+        args = ["bash", "-c", command]
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=300)
 
 
-class TestBeagle55(unittest.TestCase):
+def make_data(root, contig, mixed_pr):
+    rng = random.Random(41722)
+    (root / "22.map").write_text(f"{contig} . 0 1000000\n{contig} . 1 2000000\n")
+    for panel in (False, True):
+        stream = gzip.open(root / "panel.vcf.gz", "wt") if panel else (root / "raw.vcf").open("w")
+        with stream:
+            prefix = "ref" if panel else "sample"
+            print("##fileformat=VCFv4.2", file=stream)
+            print("##contig=<ID=21>", file=stream)
+            print(f"##contig=<ID={contig}>", file=stream)
+            if mixed_pr and not panel:
+                print('##INFO=<ID=PR,Number=0,Type=Flag,Description="Provisional reference allele">', file=stream)
+            print('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">', file=stream)
+            print("#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT",
+                  *(f"{prefix}_{i}" for i in range(36)), sep="\t", file=stream)
+            if not panel:
+                print(21, 12345, "off_chrom", "A", "G", ".", "PASS", ".", "GT",
+                      *(["0/1"] * 36), sep="\t", file=stream)
+            for i in range(1000):
+                if not panel and i % 2:
+                    continue
+                if panel:
+                    calls = rng.choices(["0|0", "0|1", "1|0", "1|1"], k=36)
+                else:
+                    calls = ["0/0", "0/1", "1/1"] + rng.choices(["0/0", "0/1", "1/1"], k=33)
+                    if i % 10 == 0:
+                        calls[rng.randrange(3, 36)] = "./."
+                info = "PR" if mixed_pr and not panel and i % 4 == 0 else "."
+                print(contig, 1000000 + i * 1000, f"rs{i}", "A", "G", ".", "PASS", info, "GT",
+                      *calls, sep="\t", file=stream)
+
+
+class Beagle55Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.doc = WDL.load(str(SOURCE))
+        cls.doc = WDL.load(str(WDL_FILE))
         cls.tasks = {t.name: t for t in cls.doc.tasks}
 
-    def test_workflow_scope_and_types(self):
-        self.assertEqual(self.doc.wdl_version, "1.0")
-        self.assertEqual(self.doc.workflow.name, "Beagle55")
-
+    def test_terra_scope_and_contract(self):
         def visit(node):
             if isinstance(node, WDL.Expr.Apply):
                 self.assertFalse(node.function_name.startswith("write_"), node.pos)
             for child in node.children:
                 visit(child)
 
-        visit(self.doc.workflow)
-        for task, values in [("PhaseWithBeagle", PHASE), ("AuditBeagle", AUDIT)]:
-            inputs = {decl.name: decl.type for decl in self.tasks[task].inputs}
-            paths = {}
-            for name, value in values.items():
-                if isinstance(value, str):
-                    self.assertIsInstance(inputs[name], WDL.Type.File)
-                    paths[value] = "/localized/" + Path(value).name
-            command = render(self.tasks[task], values, paths)
-            self.assertNotIn("gs://", command)
+        self.assertEqual(self.doc.effective_wdl_version, "1.0")
+        workflow = self.doc.workflow
+        visit(workflow)
+        self.assertEqual(set(self.tasks), set(TASKS))
+        self.assertEqual(workflow.name, "Beagle55")
+        example = json.loads(EXAMPLE.read_text())
+        WDL.values_from_json(example, workflow.available_inputs, workflow.required_inputs, namespace=workflow.name)
+        self.assertEqual({d.name for d in workflow.inputs if not d.type.optional and not d.expr}, {"manifest"})
+        self.assertEqual({d.name: str(d.type) for d in workflow.outputs},
+                         {"chromosomes": "Array[Int]", **{key: "Array[File]" for key in
+                          ("phased_pgen", "phased_pvar", "phased_psam", "phased_vcf", "phased_index",
+                           "export_log", "beagle_log", "import_log", "qc", "overlaps")}})
+        for node in [workflow, *self.tasks.values()]:
+            for decl in node.inputs:
+                if decl.name in FILES:
+                    self.assertIsInstance(decl.type, WDL.Type.File)
+        for task in self.tasks.values():
+            self.assertFalse(task.postinputs)
+            self.assertRegex(task.runtime["docker"].literal.value, r"@sha256:[0-9a-f]{64}$")
+
+    def parse_manifest(self, root, content, archive=None, error=None):
+        task = self.tasks["ValidateManifest"]
+        source = root / "input ' $(touch BAD) `touch BAD`.tsv"
+        source.write_text(content)
+        values = {"manifest": FILES["manifest"]}
+        paths = {FILES["manifest"]: source}
+        if archive is not None:
+            path = root / "maps.zip"
+            with zipfile.ZipFile(path, "w") as bundle:
+                for c in archive:
+                    bundle.writestr(f"no_chr_in_chrom_field/plink.chr{c}.GRCh38.map",
+                                    f"{c} . 0 1000000\n{c} . 1 2000000\n")
+            values["genetic_map_archive"] = FILES["genetic_map_archive"]
+            paths[FILES["genetic_map_archive"]] = path
+        result = run(task, root, root, render(task, values, paths))
+        self.assertFalse((root / "BAD").exists())
+        if error is not None:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            return
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        with (root / "rows.tsv").open() as stream:
+            return [line.rstrip("\n").split("\t") for line in stream]
+
+    def test_manifest_rows_localize_before_export(self):
+        manifest = EXAMPLE.with_name("beagle55.manifest.tsv").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = self.parse_manifest(Path(tmp).resolve(), manifest)
+            self.assertEqual([r[0] for r in rows], [str(i) for i in range(1, 23)])
+        scatter = next(n for n in self.doc.workflow.body if isinstance(n, WDL.Tree.Scatter))
+        self.assertEqual(scatter.variable, "row")
+        self.assertEqual({n.name for n in scatter.body if isinstance(n, WDL.Tree.Call)},
+                         set(TASKS) - {"ValidateManifest"})
+        lib = WDL.StdLib.Base("1.0")
+        for trio in TRIPLETS:
+            with self.subTest(trio=trio), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                header = ["chromosome", *trio, "genetic_map", "reference_panel"]
+                data = [["chr22", *[FILES[k] for k in trio], FILES["genetic_map"], FILES["reference_panel"]],
+                        ["2", *[FILES[k] for k in trio], ".", ""]]
+                text = "".join("\t".join(r) + "\r\n" for r in [header, *data])
+                rows = self.parse_manifest(root, text)
+                self.assertEqual(rows, [["22", trio[0], *data[0][1:]], ["2", trio[0], *data[1][1:4], ".", "."]])
+                for row in rows:
+                    env = WDL.Env.Bindings().bind("row", WDL.Value.from_json(WDL.Type.Array(WDL.Type.String()), row))
+                    files = {}
+                    for node in scatter.body:
+                        if isinstance(node, WDL.Tree.Conditional) and node.expr.eval(env, lib).value:
+                            for decl in node.body:
+                                value = decl.expr.eval(env, lib).coerce(decl.type)
+                                self.assertIsInstance(value, WDL.Value.File)
+                                files[decl.name] = value.value
+                    expected = dict(zip(trio, row[2:5]))
+                    if row[0] == "22":
+                        expected.update(row_map=row[5], reference_panel=row[6])
+                    self.assertEqual(files, expected)
+                    export = self.tasks["ExportPlink"]
+                    values = dict(chromosome=int(row[0]), disk_gb=20, **dict(zip(trio, row[2:5])))
+                    paths = {uri: "/localized/" + Path(uri).name for uri in row[2:5]}
+                    command = render(export, values, paths)
+                    self.assertNotIn("gs://", command)
+                    for local in paths.values():
+                        self.assertIn(local, command)
+
+    def test_archive_selection_and_invalid_rows(self):
+        header = "chromosome\tpgen\tpvar\tpsam"
+        row = "\t".join(FILES[k] for k in TRIPLETS[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            rows = self.parse_manifest(root, f"{header}\n22\t{row}\nchr2\t{row}\n", archive=[2, 3, 22])
+            self.assertEqual([r[0] for r in rows], ["22", "2"])
+            self.assertEqual({f.name for f in (root / "maps").iterdir()}, {"chr2.map", "chr22.map"})
+            for chrom in ("2", "22"):
+                self.assertTrue((root / "maps" / f"chr{chrom}.map").read_text().startswith(chrom + " "))
+        for text, archive, error in [
+            (header, None, "no chromosome rows"),
+            (header.replace("pvar", "bim"), None, "header"),
+            (f"{header}\n23\t{row}", None, "unique autosome"),
+            (f"{header}\n22\t{row}\nchr22\t{row}", None, "unique autosome"),
+            (f"{header}\n22\t{row}\textra", None, "column count"),
+            (f"{header}\n22\t{row.replace('gs://', '')}", None, "invalid pgen"),
+            (f"{header}\n22\t{row.replace('.pvar', '.bim')}", None, "invalid pvar"),
+            (f"{header}\n22\t{row}", [1], "plink.chr22.GRCh38.map"),
+            (f"{header}\tgenetic_map\n22\t{row}\tgs://test/map", [22], "either individual maps"),
+            (f"{header}\treference_panel\n22\t{row}\tgs://test/panel.zip", None, "reference_panel"),
+        ]:
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                self.parse_manifest(Path(tmp).resolve(), text, archive, error)
+
+    def test_cloud_paths_and_missing_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = {uri: root / ("with ' quotes $(touch BAD) `touch BAD` " + name) for name, uri in FILES.items()}
             for path in paths.values():
-                self.assertIn(path, command)
+                path.write_text("22 . 0 1\n22 . 1 2\n")
+            (root / "empty").touch()
+            for task in self.tasks.values():
+                for use_bed in (True, False):
+                    values = inputs(task, bed=use_bed, panel=True)
+                    command = render(task, values, paths)
+                    for name in values.keys() & FILES.keys():
+                        uri = FILES[name]
+                        self.assertNotIn(uri, command)
+                        for bad in (uri, root / "absent", root / "empty"):
+                            with self.subTest(task=task.name, name=name, bad=bad):
+                                cmd = render(task, values, {**paths, uri: bad})
+                                result = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+                                self.assertNotEqual(result.returncode, 0)
+                                self.assertIn("localization error", result.stderr)
+            self.assertFalse((root / "BAD").exists())
 
-    @unittest.skipUnless(CONTAINER or LOCAL, "Set BEAGLE_LOCAL_TEST=1 or run in CI")
-    def test_localization_and_phasing(self):
+    def test_reject_invalid_inputs(self):
+        task = self.tasks["ExportPlink"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "file"
+            data.write_text("22 . 0 1\n21 . 1 2\n")
+            paths = {uri: data for uri in FILES.values()}
+            for extras, error in [({"chromosome": 23}, "autosome"), ({"pgen": None}, "complete"),
+                                  ({"bed": FILES["bed"]}, "complete"), ({}, "PLINK map")]:
+                cmd = render(task, {**inputs(task), **extras}, paths)
+                result = subprocess.run(["bash", "-c", cmd], cwd=root, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+
+    def check_vcf_selection(self, decl, env, work, paths, expect_restored):
+        """Test the workflow expression with cloud URIs before the PLINK import."""
+        self.assertEqual(decl.expr.function_name, "glob")
+        pattern = decl.expr.arguments[0].eval(env, WDL.StdLib.Base("1.0")).value
+        files = list(work.glob(pattern))
+        self.assertEqual(len(files), int(expect_restored))
+        uris = ["gs://outputs/audit/" + f.name for f in files]
+        wenv = WDL.Env.Bindings().bind("PhaseAndImpute.phased_vcf", WDL.Value.File(FILES["phased_vcf"]))
+        wenv = wenv.bind("AuditGenotypes.restored_vcf", WDL.Value.from_json(decl.type, uris))
+        scatter = next(n for n in self.doc.workflow.body if isinstance(n, WDL.Tree.Scatter))
+        selection = next(d for d in scatter.body if isinstance(d, WDL.Tree.Decl) and d.name == "checked_vcf")
+        chosen = selection.expr.eval(wenv, WDL.StdLib.Base("1.0"))
+        self.assertIsInstance(chosen, WDL.Value.File)
+        self.assertEqual(chosen.value, uris[0] if expect_restored else FILES["phased_vcf"])
+        if files:
+            paths[FILES["phased_vcf"]] = files[0]
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Set BEAGLE_SMOKE_TEST=native or run in CI")
+    def test_plink_round_trip(self):
+        for bed, panel, use_map, contig in [(False, False, True, "22"), (True, True, True, "chr22"),
+                                            (True, False, False, "22"), (False, True, True, "22")]:
+            with self.subTest(bed=bed, panel=panel, use_map=use_map), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                source = root / "local ' $(touch BAD) `touch BAD`"
+                source.mkdir()
+                mixed_pr = panel and not bed
+                make_data(source, contig, mixed_pr)
+                export = self.tasks["ExportPlink"]
+                mode = "--make-bed" if bed else "--make-pgen"
+                result = run(export, root, source, f"plink2 --vcf raw.vcf --double-id {mode} --out study")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                metadata = [(f"family_{i//2}", f"sample_{i}", str(i%2 + 1), str(i%3 + 10)) for i in range(36)]
+                sample_file = source / ("study.fam" if bed else "study.psam")
+                with sample_file.open("w") as stream:
+                    if not bed:
+                        print("#FID\tIID\tPAT\tMAT\tSEX\tPHENO1", file=stream)
+                    for fid, iid, sex, trait in metadata:
+                        print(fid, iid, 0, 0, sex, trait, sep="\t", file=stream)
+                paths = {uri: source / Path(uri).name for uri in FILES.values()}
+                for name in ("ExportPlink", "PhaseAndImpute", "AuditGenotypes", "ImportPlink"):
+                    task = self.tasks[name]
+                    work = source / name
+                    work.mkdir()
+                    values = inputs(task, bed, panel, use_map)
+                    cmd = render(task, values, paths)
+                    result = run(task, root, work, cmd)
+                    self.assertEqual(result.returncode, 0, name + result.stdout + result.stderr)
+                    env = localize(task, values, paths)
+                    for decl in task.outputs:
+                        if decl.name == "restored_vcf":
+                            self.check_vcf_selection(decl, env, work, paths, bed or mixed_pr)
+                            continue
+                        file = work / decl.expr.eval(env, WDL.StdLib.Base("1.0")).value
+                        self.assertGreater(file.stat().st_size, 0)
+                        if decl.name in FILES:
+                            paths[FILES[decl.name]] = file
+                self.assertFalse(list(root.rglob("BAD")))
+                with (source / "AuditGenotypes" / "chr22.beagle.qc.tsv").open() as report:
+                    counts = next(csv.DictReader(report, delimiter="\t"))
+                expected_counts = dict(chromosome=contig, samples="36", study_markers="500",
+                                       filled_gt="100", observed_gt="17900", flagged_rare_site_pct="NA",
+                                       added_markers="500" if panel else "0",
+                                       output_markers="1000" if panel else "500")
+                self.assertEqual({k: counts[k] for k in expected_counts}, expected_counts)
+                plink = source / "ImportPlink"
+                self.assertEqual((plink / "chr22.beagle.plink.psam").read_bytes(), paths[FILES["samples"]].read_bytes())
+                with (plink / "chr22.beagle.plink.psam").open() as stream:
+                    samples = csv.DictReader(stream, delimiter="\t")
+                    self.assertEqual([(s["#FID"], s["IID"], s["SEX"], s["PHENO1"]) for s in samples], metadata)
+                result = run(export, root, plink,
+                             "plink2 --pfile chr22.beagle.plink --export vcf id-paste=iid --out check")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                with gzip.open(paths[FILES["phased_vcf"]], "rt") as original, (plink / "check.vcf").open() as check:
+                    def records(stream):
+                        return [line.split() for line in stream if not line.startswith("##")]
+
+                    expected, actual = records(original), records(check)
+                    self.assertEqual(expected[0][9:], actual[0][9:])
+                    for before, after in zip(expected[1:], actual[1:], strict=True):
+                        self.assertEqual(before[1:5], after[1:5])
+                        for record in (before, after):
+                            marker = int(record[2][2:])
+                            provisional = (bed and marker % 2 == 0) or (mixed_pr and marker % 4 == 0)
+                            self.assertEqual("PR" in record[7].split(";"), provisional)
+                        self.assertEqual([g.split(":")[0] for g in before[9:]],
+                                         [g.replace("0/0", "0|0").replace("1/1", "1|1") for g in after[9:]])
+                        if panel:
+                            self.assertIn("DS", before[8])
+                            self.assertIn("DR2=", before[7])
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Set BEAGLE_SMOKE_TEST=native or run in CI")
+    def test_audit_rejects_changes(self):
+        task = self.tasks["AuditGenotypes"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            inputs = root / "data ' $(touch INJECTED) `touch INJECTED2`"
-            inputs.mkdir()
-            paths = {VCF: inputs / "study.vcf.bgz", MAP: inputs / "genetic.map"}
-            fixture(paths[VCF], paths[MAP])
-            for name, values in [("PhaseWithBeagle", PHASE), ("AuditBeagle", AUDIT)]:
-                task = self.tasks[name]
-                for uri in [v for v in values.values() if isinstance(v, str)]:
-                    for invalid in [uri, root / "absent"]:
-                        with self.subTest(task=name, file=uri, invalid=invalid):
-                            with tempfile.TemporaryDirectory(dir=root) as work:
-                                r = execute(task, values, {**paths, uri: invalid}, root, work)
-                                self.assertNotEqual(r.returncode, 0)
-                                self.assertIn("localization error", r.stdout + r.stderr)
-                work = inputs / name
-                work.mkdir()
-                r = execute(task, values, paths, root, work)
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                if name == "PhaseWithBeagle":
-                    paths[PHASED] = work / "chr22.beagle.vcf.gz"
-                    files = ["vcf.gz", "log"]
-                else:
-                    files = ["vcf.gz.tbi", "qc.tsv", "overlaps.tsv"]
-                for suffix in files:
-                    self.assertGreater((work / ("chr22.beagle." + suffix)).stat().st_size, 0)
-            self.assertFalse(list(root.rglob("INJECTED*")))
-            with (work / "chr22.beagle.qc.tsv").open() as stream:
-                qc = next(csv.DictReader(stream, delimiter="\t"))
-                self.assertEqual((qc["samples"], qc["variants"], qc["filled_gt"]), ("36", "500", "100"))
-                self.assertEqual(qc["flagged_rare_site_pct"], "NA")
-            with gzip.open(paths[VCF], "rt") as before, gzip.open(paths[PHASED], "rt") as after:
-                def records(stream):
-                    return [s.split() for s in stream if not s.startswith("#")]
+            study, phased = root / "study.vcf.gz", root / "phased.vcf.gz"
+            header = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\n"
+            site = "22\t123\trs1\tG\tA\t.\tPASS\t.\tGT\t"
+            with gzip.open(study, "wt") as stream:
+                stream.write(header + site + "0/1\t./.\n")
+            expected = header + site + "1|0\t1|1\n"
+            for corrupt, reason in [
+                (expected.replace("A\tB", "B\tA"), "Sample IDs"),
+                (expected.replace("1|0", "1|1"), "Observed genotype changed"),
+                (expected.replace("1|1", ".|."), "Missing output"),
+                (expected.replace("1|1", "0/1"), "phased output"),
+                (expected.replace("123", "124"), "Study marker lost"),
+                (header, "Missing study markers"),
+            ]:
+                with self.subTest(reason=reason):
+                    with gzip.open(phased, "wt") as stream:
+                        stream.write(corrupt)
+                    cmd = render(task, inputs(task, panel=True), {FILES["vcf"]: study, FILES["phased_vcf"]: phased})
+                    result = run(task, root, root, cmd)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(reason, result.stderr)
 
-                rows = records(after)
-                self.assertEqual(len(rows), 500)
-                missing = 0
-                for source, result in zip(records(before), rows, strict=True):
-                    self.assertEqual(source[:5], result[:5])
-                    for original, phased in zip(source[9:], result[9:], strict=True):
-                        self.assertRegex(phased, r"^[01]\|[01]$")
-                        if original == "./.":
-                            missing += 1
-                        else:
-                            self.assertEqual(sorted(original.split("/")), sorted(phased.split("|")))
-                self.assertEqual(missing, 100)
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Set BEAGLE_SMOKE_TEST=native or run in CI")
+    def test_audit_overlaps_and_missing_marker(self):
+        import pysam
 
-    @unittest.skipUnless(CONTAINER or LOCAL, "Set BEAGLE_LOCAL_TEST=1 or run in CI")
-    def test_audit_overlaps_and_corrupt_calls(self):
-        # Sample A has an observed deletion and an imputed SNP on the same copy.
-        # B has them on opposite copies. C has an imputed deletion and two observed
-        # SNPs on the same copy, which should count as just one flagged genotype.
-        # Add homozygotes to put the example calls below 1% cohort MAF.
-        header = ("##fileformat=VCFv4.2\n"
-                  "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC"
-                  + "".join(f"\textra{i}" for i in range(150)) + "\n")
+        # A and B carry the SNP on the same and opposite copies of the deletion,
+        # respectively. C's new deletion conflicts with two SNPs but counts once.
+        # Repeat the fourth genotype for 150 samples to keep the minor allele rare.
         rows = [
-            (10, "ACG", "A",   "0/1 1/0 ./.","1|0 0|1 1|0"),
-            (10, "A",   "C",   "./. ./. 0/1","1|0 0|1 1|0"),  # retained anchor
-            (11, "C",   "T",   "./. ./. 0/1","1|0 1|0 1|0"),
-            (12, "G",   "T",   "0/0 0/0 0/1","0|0 0|0 1|0"),
-            (13, "C",   "A,G", "1/2 0/2 1/1","2|1 2|0 1|1"),
-            (14, "G",   "C",   "0/1 1/1 ./.","1|0 1|1 0|1"),  # REF is minor
+            (10, "acg",  "a",   "0/1 1/0 ./. 0/0", "1|0 0|1 1|0 0|0"),
+            (10, "A",    "C",   "./. ./. 0/1 0/0", "1|0 0|1 1|0 0|0"),  # retained anchor
+            (11, "C",    "T",   "./. ./. 0/1 0/0", "1|0 1|0 1|0 0|0"),
+            (12, "G",    "T",   "0/0 0/0 0/1 0/0", "0|0 0|0 1|0 0|0"),
+            (13, "C",    "A,G", "1/2 0/2 ./. 0/0", "2|1 2|0 2|2 0|0"),  # exclude from rare counts
+            (14, "G",    "C",   "0/1 1/1 ./. 1/1", "1|0 1|1 0|1 1|1"),
+            (20, "ACGT", "A",   "0/1 0/1 0/0 0/0", "0|1 0|1 0|0 0|0"),
+            # REF is rare. At 21, both A and B have flags, but only A carries REF.
+            # At 22, only B has a flag. At 23, there is no new REF carrier.
+            (21, "C",    "T",   "./. ./. 0/1 1/1", "0|1 1|1 0|1 1|1"),
+            (22, "G",    "A",   "./. ./. 0/1 1/1", "1|0 1|1 0|1 1|1"),
+            (23, "T",    "C",   "./. 1/1 0/1 1/1", "1|1 1|1 0|1 1|1"),
         ]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            paths = {VCF: root / "before.vcf", PHASED: root / "after.vcf.gz"}
-            with paths[VCF].open("w") as before, (root/"after.vcf").open("w") as after:
+
+        def expand(calls):
+            a, b, c, other = calls.split()
+            return [a, b, c] + [other] * 150
+
+        def audit(work, records):
+            work.mkdir()
+            study, phased = work / "study.vcf.gz", work / "phased.vcf.gz"
+            header = ("##fileformat=VCFv4.2\n"
+                      "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC"
+                      + "".join(f"\textra{i}" for i in range(150)) + "\n")
+            with gzip.open(study, "wt") as before, (work / "phased.vcf").open("w") as after:
                 before.write(header)
                 after.write(header)
-                for pos, ref, alt, raw, phased in rows:
+                for pos, ref, alt, raw, result in records:
                     site = [22, pos, ".", ref, alt, ".", "PASS", "."]
-                    hom = "1/1" if pos == 14 else "0/0"
-                    source = raw.split() + [hom] * 150
-                    result = phased.split() + [hom.replace("/", "|")] * 150
-                    print(*site, "GT:DP", *(x+":20" for x in source), sep="\t", file=before)
-                    print(*site, "GT", *result, sep="\t", file=after)
-            subprocess.run(["python3", "-c", "import pysam; pysam.tabix_compress('after.vcf', 'after.vcf.gz')"],
-                           cwd=root, check=True)
+                    print(*site, "GT:DP", *(g + ":20" for g in expand(raw)), sep="\t", file=before)
+                    print(*site, "GT", *expand(result), sep="\t", file=after)
+            pysam.tabix_compress(str(work / "phased.vcf"), str(phased))
+            task = self.tasks["AuditGenotypes"]
+            paths = {FILES["vcf"]: study, FILES["phased_vcf"]: phased}
+            return run(task, work, work, render(task, inputs(task), paths))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
             work = root / "audit"
-            work.mkdir()
-            r = execute(self.tasks["AuditBeagle"], AUDIT, paths, root, work)
-            self.assertEqual(r.returncode, 0, r.stdout+r.stderr)
-            with (work/"chr22.beagle.qc.tsv").open() as stream:
+            result = audit(work, rows)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with (work / "chr22.beagle.qc.tsv").open() as stream:
                 qc = next(csv.DictReader(stream, delimiter="\t"))
-                self.assertEqual((qc["rare_carrier_sites"], qc["flagged_rare_sites"]), ("4", "2"))
-                self.assertEqual((qc["rare_carrier_calls"], qc["flagged_rare_calls"]), ("6", "2"))
-                self.assertEqual(float(qc["flagged_rare_site_pct"]), 50.0)
-            with (work/"chr22.beagle.overlaps.tsv").open() as stream:
-                self.assertCountEqual([(r["pos"], r["ref"], r["flagged_carriers"])
-                                       for r in csv.DictReader(stream, delimiter="\t")],
-                                      [("10", "ACG", "1"), ("11", "C", "1")])
-            original = (root/"after.vcf").read_text()
-            for bad, reason in [("0|0", "Observed genotype changed"), ("0/1", "phased output"),
-                                (".|.", "missing output genotype")]:
-                with self.subTest(bad=bad):
-                    with gzip.open(paths[PHASED], "wt") as stream:
-                        stream.write(original.replace("1|0", bad, 1))
-                    r = execute(self.tasks["AuditBeagle"], AUDIT, paths, root, work)
-                    self.assertNotEqual(r.returncode, 0)
-                    self.assertIn(reason, r.stderr)
+            expected = dict(study_markers=10, observed_gt=1518, observed_hets=13, filled_gt=12,
+                            imputed_alt_carriers=12, flagged_carriers=6, rare_carrier_sites=6,
+                            flagged_rare_sites=4, rare_carrier_calls=8, flagged_rare_calls=3)
+            self.assertEqual({key: int(qc[key]) for key in expected}, expected)
+            self.assertAlmostEqual(float(qc["flagged_rare_site_pct"]), 100 * 4 / 6, places=5)
+            with (work / "chr22.beagle.overlaps.tsv").open() as stream:
+                self.assertCountEqual(
+                    [(r["pos"], r["ref"], r["alt"], r["flagged_carriers"])
+                     for r in csv.DictReader(stream, delimiter="\t")],
+                    [("10", "acg", "a", "1"), ("11", "C", "T", "1"), ("21", "C", "T", "2"),
+                     ("22", "G", "A", "1"), ("23", "T", "C", "1")])
+            result = audit(root / "missing", [(30, "A", "T", "./. ./. ./. ./.", "0|0 0|0 0|0 0|0")])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no observed", result.stderr.lower())
+
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Set BEAGLE_SMOKE_TEST=native or run in CI")
+    def test_multiallelic_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            task = self.tasks["ExportPlink"]
+            (root / "raw.vcf").write_text(
+                "##fileformat=VCFv4.2\n##contig=<ID=22>\n"
+                '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\tC\n"
+                "22\t500\trs1\tA\tC,G\t.\tPASS\t.\tGT\t2|1\t0|2\t./.\n")
+            result = run(task, root, root, "plink2 --vcf raw.vcf --make-pgen --out study")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            paths = {FILES[k]: root / f"study.{k}" for k in TRIPLETS[0]}
+            result = run(task, root, root, render(task, inputs(task, use_map=False), paths))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            with gzip.open(root / "chr22.study.vcf.gz", "rt") as stream:
+                row, = [line.split() for line in stream if not line.startswith("#")]
+            self.assertEqual(row[:5], ["22", "500", "rs1", "A", "C,G"])
+            self.assertEqual(row[8:], ["GT", "1/2", "0/2", "./."])
 
 
 if __name__ == "__main__":

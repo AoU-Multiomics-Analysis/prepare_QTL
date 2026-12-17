@@ -1,0 +1,2 @@
+entity:beagle_cohort_id	manifest	genetic_map_archive
+example	gs://example-bucket/genotypes/cohort.plink.tsv	gs://example-bucket/maps/plink.GRCh38.map.zip

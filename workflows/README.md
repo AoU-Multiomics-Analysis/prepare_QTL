@@ -39,7 +39,7 @@ The independent `common/ExportRegenie.wdl` helper can export an existing BED.
 | Methylation | `methylation/merge_methylation.wdl` | Legacy source-BED manifest/shard entry point. |
 | Phenotype PC scan | `phenotype_pc_qtl/phenotype_pc_qtl.wdl` | Test phenotype PCs against genotypes while adjusting for remaining covariates. |
 | Trans-QTL regions | `genotype/trans_ld_regions.wdl` | Define ancestry-specific LD regions, combine boundaries, and enforce a minimum width of 2 Mb. |
-| Genotypes | `genotype/prepare_VCF.wdl`, `genotype/convertVCF2Plink.wdl`, `genotype/calculateGenotypePCs.wdl`, `genotype/calculateAF.wdl`, `genotype/calculateGenotypeDosage.wdl` | Genotype preparation and derived outputs. |
+| Genotypes | `genotype/beagle55.wdl`, `genotype/prepare_VCF.wdl`, `genotype/convertVCF2Plink.wdl`, `genotype/calculateGenotypePCs.wdl`, `genotype/calculateAF.wdl`, `genotype/calculateGenotypeDosage.wdl` | Genotype preparation and derived outputs. |
 
 Every public entry point and the independently callable common helpers are
 registered in [`.dockstore.yml`](../.dockstore.yml) and checked in CI.
