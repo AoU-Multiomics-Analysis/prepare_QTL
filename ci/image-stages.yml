@@ -787,6 +787,11 @@ workflow_groups:
   stages: []
   policy: external_images_manual
 - paths:
+  - workflows/torino/prepare_genes.wdl
+  - workflows/torino/bam_to_bigwig.wdl
+  stages: []
+  policy: external_images_manual
+- paths:
   - workflows/cell_type_specific_expression/cibersortx_hires.wdl
   - workflows/cell_type_specific_expression/cibersortx_fractions.wdl
   - workflows/cell_type_specific_expression/cibersortx_markers.wdl
