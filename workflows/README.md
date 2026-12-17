@@ -37,7 +37,7 @@ The independent `common/ExportRegenie.wdl` helper can export an existing BED.
 | Splicing | `splicing/prepare_sQTL.wdl` | Prepare splice QTL phenotypes. |
 | Torino | [`torino/prepare_genes.wdl`](torino/prepare_genes.wdl) | Select gene spans from a GTF once for the cohort. See the [Terra guide](torino/README.md). |
 | Torino | [`torino/bam_to_bigwig.wdl`](torino/bam_to_bigwig.wdl) | Use one sample BAM and the shared gene table to write one genome-wide bigWig and a gene-row ZIP for each chromosome in the table. |
-| Torino | [`torino/prepare_filters.wdl`](torino/prepare_filters.wdl) | Prepare candidate genes and position masks once per cohort. Use the full GTF and RNA-SeQC 2 gene TPMs or an expressed-gene list. |
+| Torino | [`torino/prepare_filters.wdl`](torino/prepare_filters.wdl) | Prepare candidate genes and position masks once per cohort. Use the Step 1 gene table, the full GTF and the RNA-SeQC 2 gene TPM matrix. |
 | Torino | [`torino/gene_matrices.wdl`](torino/gene_matrices.wdl) | Apply the filter plan as each sample batch merges saved rows or bigWigs. Check the count threshold across all batches in the final chromosome merge. Omit the plan for raw matrices. |
 | Methylation | `methylation/prepare_mQTL.wdl` | Prepare QTL phenotypes from an existing merged methylation BED. |
 | Methylation | `methylation/ProcessMethylationSample.wdl` | Per-sample Terra-table processing. |
