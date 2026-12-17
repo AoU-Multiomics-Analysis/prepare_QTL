@@ -20,7 +20,7 @@ object Beagle55WomRender extends App {
   assert(tasks.exists(_.name == "MergePlink"), "Missing MergePlink")
 
   for (task <- tasks; usePanel <- List(false, true)) {
-    val present = if (usePanel) Set("genetic_map_archive", "bed", "bim", "fam", "genetic_map", "reference_panel")
+    val present = if (usePanel) Set("bed", "bim", "fam", "reference_panel")
                   else Set("pgen", "pvar", "psam")
     val paths = mutable.Map.empty[String, String]
     val chromosomes = Vector(22, 3)
@@ -59,6 +59,12 @@ object Beagle55WomRender extends App {
     val command = task.instantiateCommand(inputs, io, localize)
       .toEither.fold(errors => sys.error(errors.toString), _.commandString)
     assert(paths.nonEmpty && !paths.keys.exists(uri => command.contains(uri)), s"Check localization in ${task.name}")
+    if (task.name == "ValidateManifest") {
+      assert(paths.contains("gs://bucket/genetic_map_archive"), "Missing GRCh38 ZIP")
+    }
+    if (task.name == "ExportPlink" || task.name == "PhaseAndImpute") {
+      assert(paths.contains("gs://bucket/genetic_map"), s"Missing map for ${task.name}")
+    }
     if (task.name == "MergePlink") {
       assert(expectedLists.keySet == Set("pgens", "pvars", "psams"), "Expected three PLINK File arrays")
       assert(command.contains(chromosomes.mkString(" ")), "Incorrect chromosome order")

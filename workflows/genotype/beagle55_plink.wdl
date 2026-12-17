@@ -3,7 +3,7 @@ version 1.0
 workflow Beagle55Plink {
   input {
     File manifest
-    File? genetic_map_archive
+    File genetic_map_archive
     Boolean output_vcf = false
     Boolean merge_plink = false
     Int merge_disk_gb = 500
@@ -34,10 +34,7 @@ workflow Beagle55Plink {
       File fam = row[4]  # !FileCoercion
     }
     if (row[5] != ".") {
-      File row_map = row[5]  # !FileCoercion
-    }
-    if (row[6] != ".") {
-      File reference_panel = row[6]  # !FileCoercion
+      File reference_panel = row[5]  # !FileCoercion
     }
 
     # Match the file name. Glob order can differ from manifest order.
@@ -46,7 +43,7 @@ workflow Beagle55Plink {
         File archive_map = candidate
       }
     }
-    File? genetic_map = if defined(genetic_map_archive) then select_first(archive_map) else row_map
+    File genetic_map = select_first(archive_map)
 
     call ExportPlink {
       input:
@@ -120,8 +117,8 @@ workflow Beagle55Plink {
   }
 
   parameter_meta {
-    manifest: "TSV with chromosome, pgen, pvar, psam or chromosome, bed, bim, fam. Optional columns are genetic_map and reference_panel. One row per autosome."
-    genetic_map_archive: "Optional Beagle plink.GRCh38.map.zip for all rows. Omit when supplying individual maps."
+    manifest: "TSV with chromosome, pgen, pvar, psam or chromosome, bed, bim, fam. Optional fifth column is reference_panel. One row per autosome."
+    genetic_map_archive: "Required Beagle plink.GRCh38.map.zip. Supply the compressed archive for all chromosomes."
     output_vcf: "Also return an indexed phased VCF per chromosome. Both arrays are empty by default."
     merge_plink: "Also return one phased PLINK 2 file set across all chromosomes. Requires identical PSAM files."
     merge_disk_gb: "Local SSD space in GB for the optional merge, including all inputs, temporary files and output."
@@ -134,17 +131,15 @@ workflow Beagle55Plink {
 task ValidateManifest {
   input {
     File manifest
-    File? genetic_map_archive
+    File genetic_map_archive
   }
 
   command <<<
     set -euo pipefail
-    echo "stage=ValidateManifest start_time=$(date -u +%FT%TZ) dimensions=one_manifest"
+    echo "stage=ValidateManifest start_time=$(date -u +%FT%TZ) dimensions=one_manifest,one_map_archive"
     manifest='~{sub(manifest, "'", "'\"'\"'")}'
-    archive='~{sub(select_first([genetic_map_archive, ""]), "'", "'\"'\"'")}'
-    args=(--manifest "$manifest")
-    if [[ -n "$archive" ]]; then args+=(--archive "$archive"); fi
-    python3 - "${args[@]}" <<'PY'
+    archive='~{sub(genetic_map_archive, "'", "'\"'\"'")}'
+    python3 - --manifest "$manifest" --archive "$archive" <<'PY'
     import argparse
     import re
     import shutil
@@ -153,27 +148,28 @@ task ValidateManifest {
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
-    parser.add_argument("--archive")
+    parser.add_argument("--archive", required=True)
     args = parser.parse_args()
 
-    def localized(path):
+    def localized(path, name):
         file = Path(path)
         if "://" in path or not file.is_file() or not file.stat().st_size:
-            raise ValueError("Manifest localization error. Expected a readable nonempty file.")
+            raise ValueError(f"{name} localization error. Expected a readable nonempty file.")
         with file.open("rb") as stream:
             stream.read(1)
         return file
 
-    manifest = localized(args.manifest)
-    archive = localized(args.archive) if args.archive else None
+    manifest = localized(args.manifest, "Manifest")
+    archive = localized(args.archive, "GRCh38 map archive")
     formats = {("pgen", "pvar", "psam"), ("bed", "bim", "fam")}
     seen = set()
     with manifest.open(encoding="utf-8-sig") as source, open("rows.tsv", "w") as output:
         header = source.readline().rstrip("\r\n").split("\t")
         trio = tuple(header[1:4])
         optional = header[4:]
-        if (header[0] != "chromosome" or trio not in formats or
-                len(set(optional)) != len(optional) or set(optional) - {"genetic_map", "reference_panel"}):
+        if "genetic_map" in header:
+            raise ValueError("Remove the genetic_map column. Supply the GRCh38 ZIP as genetic_map_archive.")
+        if header[0] != "chromosome" or trio not in formats or optional not in ([], ["reference_panel"]):
             raise ValueError("Expected chromosome and one complete PLINK triplet in the TSV header")
         for number, line in enumerate(source, 2):
             fields = line.rstrip("\r\n").split("\t")
@@ -192,26 +188,26 @@ task ValidateManifest {
                 if (not re.fullmatch(r"(gs://[^/\s]+|)/[^\x00-\x1f]+", path) or path != path.strip()
                         or path.endswith("/") or (key in trio and not path.endswith("." + key))):
                     raise ValueError(f"Line {number}: invalid {key} path")
-            genetic_map = row.get("genetic_map", ".")
             panel = row.get("reference_panel", ".")
-            if archive and genetic_map != ".":
-                raise ValueError(f"Line {number}: use either individual maps or the map archive")
             if panel != "." and not panel.endswith((".bref3", ".vcf", ".vcf.gz", ".vcf.bgz")):
                 raise ValueError(f"Line {number}: invalid reference_panel extension")
-            print(chrom, trio[0], *fields[1:4], genetic_map, panel, sep="\t", file=output)
+            print(chrom, trio[0], *fields[1:4], panel, sep="\t", file=output)
     if not seen:
         raise ValueError("The manifest has no chromosome rows")
 
     # Extract only the requested numeric GRCh38 maps to controlled filenames.
     Path("maps").mkdir()
-    if archive:
-        with zipfile.ZipFile(archive) as bundle:
-            for chrom in seen:
-                member = f"no_chr_in_chrom_field/plink.chr{chrom}.GRCh38.map"
-                if bundle.namelist().count(member) != 1:
-                    raise ValueError(f"Expected one {member} in the genetic map archive")
-                with bundle.open(member) as src, open(f"maps/chr{chrom}.map", "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+    if not zipfile.is_zipfile(archive):
+        raise ValueError("Supply the compressed plink.GRCh38.map.zip archive.")
+    with zipfile.ZipFile(archive) as bundle:
+        for chrom in sorted(seen, key=int):
+            member = f"no_chr_in_chrom_field/plink.chr{chrom}.GRCh38.map"
+            if bundle.namelist().count(member) != 1:
+                raise ValueError(f"Expected one {member} in the genetic map archive")
+            if not bundle.getinfo(member).file_size:
+                raise ValueError(f"The genetic map is empty for chromosome {chrom}")
+            with bundle.open(member) as src, open(f"maps/chr{chrom}.map", "wb") as dst:
+                shutil.copyfileobj(src, dst)
     print(f"stage=ValidateManifest dimensions=chromosomes:{len(seen)}")
     PY
     echo "stage=ValidateManifest outputs=rows.tsv,maps completion_time=$(date -u +%FT%TZ)"
@@ -239,7 +235,7 @@ task ExportPlink {
     File? bed
     File? bim
     File? fam
-    File? genetic_map
+    File genetic_map
     Int disk_gb
   }
 
@@ -256,10 +252,14 @@ task ExportPlink {
     bed='~{sub(select_first([bed, ""]), "'", "'\"'\"'")}'
     bim='~{sub(select_first([bim, ""]), "'", "'\"'\"'")}'
     fam='~{sub(select_first([fam, ""]), "'", "'\"'\"'")}'
-    map='~{sub(select_first([genetic_map, ""]), "'", "'\"'\"'")}'
-    for path in "$pgen" "$pvar" "$psam" "$bed" "$bim" "$fam" "$map"; do
+    map='~{sub(genetic_map, "'", "'\"'\"'")}'
+    if [[ "$map" == *://* || ! -f "$map" || ! -r "$map" || ! -s "$map" ]]; then
+      echo "ExportPlink localization error. Check the GRCh38 genetic map." >&2
+      exit 1
+    fi
+    for path in "$pgen" "$pvar" "$psam" "$bed" "$bim" "$fam"; do
       if [[ -n "$path" && ( "$path" == *://* || ! -f "$path" || ! -r "$path" || ! -s "$path" ) ]]; then
-        echo "ExportPlink localization error. Check the PLINK files and genetic map." >&2
+        echo "ExportPlink localization error. Check the PLINK files." >&2
         exit 1
       fi
     done
@@ -273,22 +273,20 @@ task ExportPlink {
     fi
 
     coding=MT
-    if [[ -n "$map" ]]; then
-      # Keep the chromosome label identical in the VCF and the map.
-      if ! awk -v chr="~{chromosome}" '
-        NR == 1 { label = $1; first = $3 }
-        NF != 4 || ($1 != chr && $1 != "chr" chr) || $1 != label ||
-          $3 !~ /^-?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$/ || $4 !~ /^[0-9]+$/ ||
-          (NR > 1 && ($3+0 < cm || $4+0 <= bp)) { bad = 1; exit }
-        { cm = $3+0; bp = $4+0 }
-        END { exit (bad || NR < 2 || cm <= first+0) }
-      ' "$map"; then
-        echo "Use a sorted four-column PLINK map with increasing genetic distance for chromosome ~{chromosome}." >&2
-        exit 1
-      fi
-      read -r label _ < "$map"
-      if [[ "$label" == "chr~{chromosome}" ]]; then coding=chrMT; fi
+    # Keep the chromosome label identical in the VCF and the map.
+    if ! awk -v chr="~{chromosome}" '
+      NR == 1 { label = $1; first = $3 }
+      NF != 4 || ($1 != chr && $1 != "chr" chr) || $1 != label ||
+        $3 !~ /^-?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$/ || $4 !~ /^[0-9]+$/ ||
+        (NR > 1 && ($3+0 < cm || $4+0 <= bp)) { bad = 1; exit }
+      { cm = $3+0; bp = $4+0 }
+      END { exit (bad || NR < 2 || cm <= first+0) }
+    ' "$map"; then
+      echo "Use a sorted four-column PLINK map with increasing genetic distance for chromosome ~{chromosome}." >&2
+      exit 1
     fi
+    read -r label _ < "$map"
+    if [[ "$label" == "chr~{chromosome}" ]]; then coding=chrMT; fi
 
     prefix=chr~{chromosome}.study
     # Discard supplied phase and dosages without splitting multi-allelic records.
@@ -322,7 +320,7 @@ task PhaseAndImpute {
   input {
     Int chromosome
     File vcf
-    File? genetic_map
+    File genetic_map
     File? reference_panel
     Int seed
     Int threads
@@ -335,10 +333,9 @@ task PhaseAndImpute {
     set -euo pipefail
     echo "stage=PhaseAndImpute start_time=$(date -u +%FT%TZ) dimensions=chr~{chromosome}"
     vcf='~{sub(vcf, "'", "'\"'\"'")}'
-    map='~{sub(select_first([genetic_map, ""]), "'", "'\"'\"'")}'
+    map='~{sub(genetic_map, "'", "'\"'\"'")}'
     panel='~{sub(select_first([reference_panel, ""]), "'", "'\"'\"'")}'
-    files=("$vcf")
-    if [[ -n "$map" ]]; then files+=("$map"); fi
+    files=("$vcf" "$map")
     if [[ -n "$panel" ]]; then files+=("$panel"); fi
     for path in "${files[@]}"; do
       if [[ "$path" == *://* || ! -f "$path" || ! -r "$path" || ! -s "$path" ]]; then
@@ -353,16 +350,11 @@ task PhaseAndImpute {
 
     # Give BEAGLE fixed names with the correct file extensions.
     ln -s "$(realpath "$vcf")" study.vcf.gz
-    label=~{chromosome}
+    read -r label _ < "$map"
+    ln -s "$(realpath "$map")" genetic.map
     prefix=chr~{chromosome}.beagle
-    args=(gt=study.vcf.gz "out=$prefix" nthreads=~{threads} seed=~{seed} window-markers=~{window_markers})
-    if [[ -n "$map" ]]; then
-      read -r label _ < "$map"
-      ln -s "$(realpath "$map")" genetic.map
-      args+=(map=genetic.map)
-    else
-      echo "No genetic map supplied. BEAGLE will use 1 cM per Mb."
-    fi
+    args=(gt=study.vcf.gz map=genetic.map "out=$prefix" nthreads=~{threads} seed=~{seed} window-markers=~{window_markers})
+    echo "stage=PhaseAndImpute map=GRCh38 chromosome=$label"
     if [[ -n "$panel" ]]; then
       case "$panel" in
         *.bref3) ref=panel.bref3 ;;

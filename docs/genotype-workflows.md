@@ -30,7 +30,8 @@ Workflow that converts a VCF file to PLINK2 binary format.
 
 ## `workflows/genotype/beagle55_plink.wdl`
 
-[Beagle 5.5 for PLINK](Beagle55Plink.md) reads one chromosome manifest and fills missing genotypes.
+[Beagle 5.5 for PLINK](Beagle55Plink.md) requires a chromosome manifest and the GRCh38 map ZIP.
+It phases each chromosome and fills missing genotypes.
 It returns phased PLINK 2 files, QC reports and logs for each chromosome.
 Set `merge_plink` to combine the chromosomes. Set `output_vcf` to return the indexed VCFs.
 A phased reference panel can supply additional markers.

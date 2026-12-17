@@ -35,14 +35,12 @@ TASKS = {
 }
 
 
-def inputs(task, bed=False, panel=False, use_map=True):
+def inputs(task, bed=False, panel=False):
     values = TASKS[task.name].copy()
     for decl in task.inputs:
         if decl.name in TRIPLETS[int(not bed)]:
             continue
         if decl.name == "reference_panel" and not panel:
-            continue
-        if decl.name == "genetic_map" and not use_map:
             continue
         if decl.name in FILES:
             values[decl.name] = FILES[decl.name]
@@ -125,7 +123,12 @@ class Beagle55Tests(unittest.TestCase):
         self.assertEqual(workflow.name, "Beagle55Plink")
         example = json.loads(EXAMPLE.read_text())
         WDL.values_from_json(example, workflow.available_inputs, workflow.required_inputs, namespace=workflow.name)
-        self.assertEqual({d.name for d in workflow.inputs if not d.type.optional and not d.expr}, {"manifest"})
+        self.assertEqual({d.name for d in workflow.inputs if not d.type.optional and not d.expr},
+                         {"manifest", "genetic_map_archive"})
+        self.assertEqual(str(self.tasks["ValidateManifest"].available_inputs["genetic_map_archive"].type), "File")
+        with self.assertRaisesRegex(WDL.Error.InputError, "genetic_map_archive"):
+            WDL.values_from_json({"Beagle55Plink.manifest": FILES["manifest"]}, workflow.available_inputs,
+                                 workflow.required_inputs, namespace=workflow.name)
         self.assertEqual({d.name: str(d.type) for d in workflow.outputs},
                          {"chromosomes": "Array[Int]",
                           **{key: "File?" for key in ("merged_pgen", "merged_pvar", "merged_psam", "merge_log")},
@@ -140,20 +143,17 @@ class Beagle55Tests(unittest.TestCase):
             self.assertFalse(task.postinputs)
             self.assertRegex(task.runtime["docker"].literal.value, r"@sha256:[0-9a-f]{64}$")
 
-    def parse_manifest(self, root, content, archive=None, error=None):
+    def parse_manifest(self, root, content, archive=(), error=None, *, empty_map=None):
         task = self.tasks["ValidateManifest"]
         source = root / "input ' $(touch BAD) `touch BAD`.tsv"
         source.write_text(content)
-        values = {"manifest": FILES["manifest"]}
-        paths = {FILES["manifest"]: source}
-        if archive is not None:
-            path = root / "maps.zip"
-            with zipfile.ZipFile(path, "w") as bundle:
-                for c in archive:
-                    bundle.writestr(f"no_chr_in_chrom_field/plink.chr{c}.GRCh38.map",
-                                    f"{c} . 0 1000000\n{c} . 1 2000000\n")
-            values["genetic_map_archive"] = FILES["genetic_map_archive"]
-            paths[FILES["genetic_map_archive"]] = path
+        values = inputs(task)
+        path = root / "maps ' $(touch BAD) `touch BAD`.zip"
+        paths = {FILES["manifest"]: source, FILES["genetic_map_archive"]: path}
+        with zipfile.ZipFile(path, "w") as bundle:
+            for c in archive:
+                bundle.writestr(f"no_chr_in_chrom_field/plink.chr{c}.GRCh38.map",
+                                f"{c} . 0 1000000\n{c} . 1 2000000\n" if c != empty_map else "")
         result = run(task, root, root, render(task, values, paths))
         self.assertFalse((root / "BAD").exists())
         if error is not None:
@@ -167,7 +167,7 @@ class Beagle55Tests(unittest.TestCase):
     def test_manifest_rows_localize_before_export(self):
         manifest = EXAMPLE.with_name("Beagle55Plink.manifest.tsv").read_text()
         with tempfile.TemporaryDirectory() as tmp:
-            rows = self.parse_manifest(Path(tmp).resolve(), manifest)
+            rows = self.parse_manifest(Path(tmp).resolve(), manifest, range(1, 23))
             self.assertEqual([r[0] for r in rows], [str(i) for i in range(1, 23)])
         scatter = next(n for n in self.doc.workflow.body if isinstance(n, WDL.Tree.Scatter))
         self.assertEqual(scatter.variable, "row")
@@ -177,12 +177,12 @@ class Beagle55Tests(unittest.TestCase):
         for trio in TRIPLETS:
             with self.subTest(trio=trio), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
-                header = ["chromosome", *trio, "genetic_map", "reference_panel"]
-                data = [["chr22", *[FILES[k] for k in trio], FILES["genetic_map"], FILES["reference_panel"]],
-                        ["2", *[FILES[k] for k in trio], ".", ""]]
+                header = ["chromosome", *trio, "reference_panel"]
+                data = [["chr22", *[FILES[k] for k in trio], FILES["reference_panel"]],
+                        ["2", *[FILES[k] for k in trio], ""]]
                 text = "".join("\t".join(r) + "\r\n" for r in [header, *data])
-                rows = self.parse_manifest(root, text)
-                self.assertEqual(rows, [["22", trio[0], *data[0][1:]], ["2", trio[0], *data[1][1:4], ".", "."]])
+                rows = self.parse_manifest(root, text, [22, 2])
+                self.assertEqual(rows, [["22", trio[0], *data[0][1:]], ["2", trio[0], *data[1][1:4], "."]])
                 for row in rows:
                     env = WDL.Env.Bindings().bind("row", WDL.Value.from_json(WDL.Type.Array(WDL.Type.String()), row))
                     files = {}
@@ -194,11 +194,12 @@ class Beagle55Tests(unittest.TestCase):
                                 files[decl.name] = value.value
                     expected = dict(zip(trio, row[2:5]))
                     if row[0] == "22":
-                        expected.update(row_map=row[5], reference_panel=row[6])
+                        expected.update(reference_panel=row[5])
                     self.assertEqual(files, expected)
                     export = self.tasks["ExportPlink"]
-                    values = dict(chromosome=int(row[0]), disk_gb=20, **dict(zip(trio, row[2:5])))
-                    paths = {uri: "/localized/" + Path(uri).name for uri in row[2:5]}
+                    uri = f"gs://outputs/maps/chr{row[0]}.map"
+                    values = dict(chromosome=int(row[0]), disk_gb=20, genetic_map=uri, **dict(zip(trio, row[2:5])))
+                    paths = {f: "/localized/" + Path(f).name for f in [*row[2:5], uri]}
                     command = render(export, values, paths)
                     self.assertNotIn("gs://", command)
                     for local in paths.values():
@@ -215,19 +216,22 @@ class Beagle55Tests(unittest.TestCase):
             for chrom in ("2", "22"):
                 self.assertTrue((root / "maps" / f"chr{chrom}.map").read_text().startswith(chrom + " "))
         for text, archive, error in [
-            (header, None, "no chromosome rows"),
-            (header.replace("pvar", "bim"), None, "header"),
-            (f"{header}\n23\t{row}", None, "unique autosome"),
-            (f"{header}\n22\t{row}\nchr22\t{row}", None, "unique autosome"),
-            (f"{header}\n22\t{row}\textra", None, "column count"),
-            (f"{header}\n22\t{row.replace('gs://', '')}", None, "invalid pgen"),
-            (f"{header}\n22\t{row.replace('.pvar', '.bim')}", None, "invalid pvar"),
+            (header, [22], "no chromosome rows"),
+            (header.replace("pvar", "bim"), [22], "header"),
+            (f"{header}\n23\t{row}", [22], "unique autosome"),
+            (f"{header}\n22\t{row}\nchr22\t{row}", [22], "unique autosome"),
+            (f"{header}\n22\t{row}\textra", [22], "column count"),
+            (f"{header}\n22\t{row.replace('gs://', '')}", [22], "invalid pgen"),
+            (f"{header}\n22\t{row.replace('.pvar', '.bim')}", [22], "invalid pvar"),
             (f"{header}\n22\t{row}", [1], "plink.chr22.GRCh38.map"),
-            (f"{header}\tgenetic_map\n22\t{row}\tgs://test/map", [22], "either individual maps"),
-            (f"{header}\treference_panel\n22\t{row}\tgs://test/panel.zip", None, "reference_panel"),
+            (f"{header}\tgenetic_map\n22\t{row}\tgs://test/map", [22], "genetic_map_archive"),
+            (f"{header}\treference_panel\n22\t{row}\tgs://test/panel.zip", [22], "reference_panel"),
         ]:
             with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
                 self.parse_manifest(Path(tmp).resolve(), text, archive, error)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.parse_manifest(Path(tmp).resolve(), f"{header}\n22\t{row}", [22], "empty", empty_map=22)
 
     def test_map_selection_by_chromosome(self):
         # Evaluate the WDL expressions with cloud Files and deliberately reversed glob order.
@@ -237,27 +241,21 @@ class Beagle55Tests(unittest.TestCase):
         select = next(n for n in loop.body if isinstance(n, WDL.Tree.Decl) and n.name == "genetic_map")
         lib = WDL.StdLib.Base("1.0")
         maps = ["gs://outputs/maps/chr3.map", "gs://outputs/maps/chr22.map"]
-        for source, individual, expected in [(maps, None, maps[1]), ([], FILES["genetic_map"], FILES["genetic_map"]),
-                                             ([], None, None)]:
-            with self.subTest(source=source, individual=individual):
-                row = WDL.Value.from_json(WDL.Type.Array(WDL.Type.String()), ["22", "pgen"])
-                env = WDL.Env.Bindings().bind("row", row)
-                env = env.bind("ValidateManifest.maps", WDL.Value.from_json(WDL.Type.Array(WDL.Type.File()), source))
-                matches = []
-                for candidate in nested.expr.eval(env, lib).value:
-                    local = env.bind(nested.variable, candidate)
-                    if match.expr.eval(local, lib).value:
-                        matches.append(match.body[0].expr.eval(local, lib).value)
-                    else:
-                        matches.append(None)
-                optional = WDL.Type.File(optional=True)
-                archive = FILES["genetic_map_archive"] if source else None
-                env = env.bind("genetic_map_archive", WDL.Value.from_json(optional, archive))
-                env = env.bind("row_map", WDL.Value.from_json(optional, individual))
-                env = env.bind("archive_map", WDL.Value.from_json(WDL.Type.Array(optional), matches))
-                selected = select.expr.eval(env, lib)
-                self.assertIsInstance(selected, WDL.Value.File if expected else WDL.Value.Null)
-                self.assertEqual(selected.value, expected)
+        self.assertEqual(str(select.type), "File")
+        row = WDL.Value.from_json(WDL.Type.Array(WDL.Type.String()), ["22", "pgen"])
+        env = WDL.Env.Bindings().bind("row", row)
+        env = env.bind("ValidateManifest.maps", WDL.Value.from_json(WDL.Type.Array(WDL.Type.File()), maps))
+        matches = []
+        for candidate in nested.expr.eval(env, lib).value:
+            local = env.bind(nested.variable, candidate)
+            if match.expr.eval(local, lib).value:
+                matches.append(match.body[0].expr.eval(local, lib).value)
+            else:
+                matches.append(None)
+        env = env.bind("archive_map", WDL.Value.from_json(WDL.Type.Array(WDL.Type.File(optional=True)), matches))
+        selected = select.expr.eval(env, lib)
+        self.assertIsInstance(selected, WDL.Value.File)
+        self.assertEqual(selected.value, maps[1])
 
     def test_cloud_paths_and_missing_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -316,9 +314,9 @@ class Beagle55Tests(unittest.TestCase):
 
     @unittest.skipUnless(SMOKE in ("native", "docker"), "Set BEAGLE_SMOKE_TEST=native or run in CI")
     def test_plink_round_trip(self):
-        for bed, panel, use_map, contig in [(False, False, True, "22"), (True, True, True, "chr22"),
-                                            (True, False, False, "22"), (False, True, True, "22")]:
-            with self.subTest(bed=bed, panel=panel, use_map=use_map), tempfile.TemporaryDirectory() as tmp:
+        for bed, panel, contig in [(False, False, "22"), (True, True, "chr22"),
+                                    (True, False, "22"), (False, True, "22")]:
+            with self.subTest(bed=bed, panel=panel, contig=contig), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 source = root / "local ' $(touch BAD) `touch BAD`"
                 source.mkdir()
@@ -340,7 +338,7 @@ class Beagle55Tests(unittest.TestCase):
                     task = self.tasks[name]
                     work = source / name
                     work.mkdir()
-                    values = inputs(task, bed, panel, use_map)
+                    values = inputs(task, bed, panel)
                     if name == "AuditGenotypes":
                         values["output_vcf"] = panel
                     cmd = render(task, values, paths)
@@ -356,6 +354,8 @@ class Beagle55Tests(unittest.TestCase):
                             continue
                         file = work / decl.expr.eval(env, WDL.StdLib.Base("1.0")).value
                         self.assertGreater(file.stat().st_size, 0)
+                        if decl.name == "beagle_log":
+                            self.assertIn("map=genetic.map", file.read_text().split())
                         if decl.name in FILES:
                             paths[FILES[decl.name]] = file
                 self.assertFalse(list(root.rglob("BAD")))
@@ -485,6 +485,19 @@ class Beagle55Tests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("no observed", result.stderr.lower())
 
+    def test_required_map_without_panel(self):
+        paths = {uri: "/localized/map test/" + Path(uri).name for uri in FILES.values()}
+        for name in ("ExportPlink", "PhaseAndImpute"):
+            with self.subTest(task=name):
+                task = self.tasks[name]
+                self.assertEqual(str(task.available_inputs["genetic_map"].type), "File")
+                values = inputs(task, panel=False)
+                command = render(task, values, paths)
+                self.assertNotIn("gs://", command)
+                self.assertIn(paths[FILES["genetic_map"]], command)
+                del values["genetic_map"]
+                with self.assertRaisesRegex(WDL.Error.InputError, "genetic_map"):
+                    WDL.values_from_json(values, task.available_inputs, task.required_inputs)
 
     @unittest.skipUnless(SMOKE in ("native", "docker"), "Set BEAGLE_SMOKE_TEST=native or run in CI")
     def test_multiallelic_export(self):
@@ -499,7 +512,9 @@ class Beagle55Tests(unittest.TestCase):
             result = run(task, root, root, "plink2 --vcf raw.vcf --make-pgen --out study")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             paths = {FILES[k]: root / f"study.{k}" for k in TRIPLETS[0]}
-            result = run(task, root, root, render(task, inputs(task, use_map=False), paths))
+            paths[FILES["genetic_map"]] = root / "22.map"
+            paths[FILES["genetic_map"]].write_text("22 . 0 1\n22 . 1 1000\n")
+            result = run(task, root, root, render(task, inputs(task), paths))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             with gzip.open(root / "chr22.study.vcf.gz", "rt") as stream:
                 row, = [line.split() for line in stream if not line.startswith("#")]
