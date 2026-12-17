@@ -1,7 +1,6 @@
 {
-  "Beagle55Plink.chromosome": 22,
-  "Beagle55Plink.pgen": "gs://example-bucket/genotypes/COMB.chr22.pgen",
-  "Beagle55Plink.pvar": "gs://example-bucket/genotypes/COMB.chr22.pvar",
-  "Beagle55Plink.psam": "gs://example-bucket/genotypes/COMB.chr22.psam",
-  "Beagle55Plink.genetic_map": "gs://example-bucket/maps/plink.chr22.GRCh38.map"
+  "Beagle55Plink.manifest": "gs://example-bucket/genotypes/cohort.plink.tsv",
+  "Beagle55Plink.genetic_map_archive": "gs://example-bucket/maps/plink.GRCh38.map.zip",
+  "Beagle55Plink.output_vcf": false,
+  "Beagle55Plink.merge_plink": false
 }
