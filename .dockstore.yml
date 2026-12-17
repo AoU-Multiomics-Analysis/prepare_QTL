@@ -2,6 +2,9 @@
 version: 1.2
 workflows:
   - subclass: WDL
+    primaryDescriptorPath: /workflows/expression/phaser.wdl
+    name: phaser
+  - subclass: WDL
     primaryDescriptorPath: /workflows/expression/rnaseqc2_aggregate_batched.wdl
     name: rnaseqc2_aggregate_batched
   - subclass: WDL

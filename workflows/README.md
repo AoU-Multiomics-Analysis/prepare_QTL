@@ -30,6 +30,7 @@ The independent `common/ExportRegenie.wdl` helper can export an existing BED.
 | Cell-type expression | `cell_type_specific_expression/cibersortx_hires.wdl` | Split target genes into lists of at most `genes_per_chunk` genes, run HiRes with the full cohort, and merge one expression matrix per cell type. |
 | Cell-type expression | `cell_type_specific_expression/cibersortx_markers.wdl` | Derive a marker signature and reference profiles from a labeled single-cell matrix. |
 | Cell-type expression | `cell_type_specific_expression/prepare_cell_type_eQTL.wdl` | Deconvolve whole blood and prepare INT and scaled QTL inputs for each retained cell type. |
+| Expression | [`expression/phaser.wdl`](expression/phaser.wdl) | Estimate local phase and allele counts from RNA alignments and a cohort VCF. See the [phASER guide](../docs/phaser.md). |
 | Expression | `expression/prepare_eQTL.wdl` | Prepare expression QTL phenotypes. |
 | Proteomics | `proteomics/normalize_pQTL.wdl`, `proteomics/prepare_pQTL.wdl` | Normalize Olink data and prepare protein QTL phenotypes. |
 | Splicing | `splicing/prepare_sQTL.wdl` | Prepare splice QTL phenotypes. |
