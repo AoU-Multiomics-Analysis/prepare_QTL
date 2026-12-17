@@ -74,10 +74,14 @@ reference base. A pair of mapped mates contributes two counts. The command
 retains zero-count intervals. It applies no normalization, duplicate removal,
 mapping-quality threshold or additional filter for secondary alignments.
 
-The task creates one temporary bedGraph per sample. It uses `bedGraphToBigWig`
-to convert this file to an indexed bigWig. The bedGraph stays on the worker.
 The task gets reference lengths from the BAM header. It needs neither a BAM
-index nor a splice junction file.
+index nor a splice junction file. It orders the bedGraph blocks by reference
+name (`chr1`, `chr10`, `chr2`) before it runs `bedGraphToBigWig`. This lets
+the reader find each chromosome in a large index. A file can pass the
+chromosome length checks even if the reader cannot find a gene window.
+
+The temporary files stay on the worker. During reordering, allow disk space
+for the full bedGraph plus its largest chromosome block.
 
 ### Terra inputs
 

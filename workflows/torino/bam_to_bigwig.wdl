@@ -119,10 +119,37 @@ task CountReadEnds {
         print(f"Selected {len(seen)} genes for {len(by_chrom)} chromosomes")
         PY
 
-        echo "Counting 5-prime alignment ends with BEDTools"
+        # BEDTools emits one coordinate-sorted block per reference in BAM
+        # order, then empty references. The bigWig index needs byte order
+        # (chr10 before chr2) for reliable lookups across index leaves.
+        cat > order_bedgraph.py <<'PY'
+        from itertools import groupby
+        from pathlib import Path
+        import shutil
+        import sys
+        import tempfile
+
+        with tempfile.TemporaryDirectory(dir=".") as tmp:
+            parts = {}
+            for chrom, rows in groupby(sys.stdin.buffer, lambda row: row.split(b"\t", 1)[0]):
+                if chrom in parts:
+                    raise SystemExit(f"Chromosome {chrom!r} not in single block. Check BAM sort order.")
+                # Never use a BAM reference name as a temporary path.
+                path = Path(tmp) / str(len(parts))
+                with path.open("wb") as out:
+                    out.writelines(rows)
+                parts[chrom] = path
+            for chrom in sorted(parts):
+                with parts[chrom].open("rb") as src:
+                    shutil.copyfileobj(src, sys.stdout.buffer, length=1024 * 1024)
+                parts[chrom].unlink()
+        PY
+
+        echo "Counting 5-prime alignment ends with BEDTools and ordering bedGraph blocks by reference name"
         # BEDTools can return success after a BAM read error. With pipefail,
         # samtools makes a decode error fatal without filtering any alignments.
-        samtools view -u "$bam" | bedtools genomecov -5 -bga -ibam stdin > all.bedGraph
+        samtools view -u "$bam" | bedtools genomecov -5 -bga -ibam stdin |
+            python3 order_bedgraph.py > all.bedGraph
 
         echo "Converting bedGraph to bigWig and checking coverage"
         bedGraphToBigWig all.bedGraph chrom.sizes "tracks/$sample.bw"

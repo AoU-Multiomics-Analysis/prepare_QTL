@@ -23,9 +23,9 @@ URI = "gs://fixture/input.bam"
 SIZES = {"chr1": 24, "chrY": 8, "chr2": 10}
 
 
-def make_bam(path, sort_order="coordinate", records=None):
+def make_bam(path, sort_order="coordinate", records=None, *, sizes=SIZES):
     header = {"HD": {"VN": "1.6", "SO": sort_order},
-              "SQ": [{"SN": c, "LN": n} for c, n in SIZES.items()]}
+              "SQ": [{"SN": c, "LN": n} for c, n in sizes.items()]}
     if records is None:
         # Zero-based coordinates. A reverse 2M5N3M at 4 ends at position 13.
         records = [
@@ -147,6 +147,23 @@ class CoverageTests(unittest.TestCase):
             with zipfile.ZipFile(self.work / "rows" / f"S1.{chrom}.rows.zip") as archive:
                 self.assertCountEqual(archive.namelist(), ["metadata.tsv", gene + ".csv"])
                 self.assertEqual(archive.read(gene + ".csv"), row)
+
+    def test_chr10_window_after_large_chr2_in_bam_order(self):
+        # Fill the first 256 bigWig blocks (1024 intervals each) so chr10 needs a
+        # second index leaf. Small, single-leaf tracks hide ordering errors.
+        sizes = {"chr2": 1000000, "chr10": 1000000}
+        records = [(0, pos, 0, "1M") for pos in range(1, 262144, 2)]
+        records.append((1, 10731, 0, "1M"))
+        make_bam(self.bam, records=records, sizes=sizes)
+        self.table.write_text("chr10\t10780\t43869\tG10\tG\t+\n")
+        result = self.execute(flank=50)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.collect_outputs(), [("S1", "*", "S1.bw", 2000000, 131073)])
+        with pyBigWig.open(str(self.work / "tracks/S1.bw")) as bw:
+            self.assertEqual(bw.values("chr2", 0, 4), [0, 1, 0, 1])
+            self.assertEqual(bw.values("chr10", 10730, 10733), [0, 1, 0])
+        with zipfile.ZipFile(self.work / "rows/S1.chr10.rows.zip") as archive:
+            self.assertEqual(archive.read("G10.csv"), b"S1,0,1" + b",0" * (43919 - 10732) + b"\n")
 
     def test_shared_gene_table_with_genome_wide_track(self):
         gtf = self.base / "annotation.gtf"
