@@ -38,6 +38,9 @@ jobs:
           WOMTOOL_JAR: ${{ runner.temp }}/womtool-87.jar
         run: python tests/cell_type_specific_expression/test_cromwell_wdl.py
 
+      - name: Validate phASER and the example inputs
+        run: java -jar "$RUNNER_TEMP/womtool-87.jar" validate -i examples/phaser/inputs.example.json workflows/expression/phaser.wdl
+
       - name: Validate MethBat workflows with Cromwell
         run: |
           set -euo pipefail
@@ -87,12 +90,14 @@ jobs:
           python tests/cell_type_specific_expression/test_reference_filter_wdl.py
           python tests/cell_type_specific_expression/test_terra_file_paths.py
           python tests/test_expression_input_wdl.py
+          python -m unittest discover -s tests/phaser -v
           python tests/test_filtered_bed_outputs.py
           python tests/test_stage_layout.py
           python scripts/check_wdl_file_scope.py workflows
           python3 scripts/check_wdl_logging.py \
             workflows/cell_type_specific_expression \
             workflows/expression/prepare_eQTL.wdl \
+            workflows/expression/phaser.wdl \
             workflows/methylation/MethBat_deconvolve_blood.wdl \
             workflows/methylation/MethBat_profile_chromosome.wdl \
             workflows/methylation/MethBat_aggregate_profiles.wdl \

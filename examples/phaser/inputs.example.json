@@ -1,0 +1,23 @@
+{
+  "Phaser.cohort_vcf": "gs://example-bucket/genotypes/cohort.vcf.gz",
+  "Phaser.cohort_index": "gs://example-bucket/genotypes/cohort.vcf.gz.tbi",
+  "Phaser.samples": [
+    {
+      "vcf_sample": "DNA_001",
+      "bam_sample": "sm1",
+      "bam": "gs://example-bucket/rna/RNA_001.Aligned.sortedByCoord.out.md.bam",
+      "bai": "gs://example-bucket/rna/RNA_001.Aligned.sortedByCoord.out.md.bam.bai"
+    },
+    {
+      "vcf_sample": "DNA_002",
+      "bam_sample": "sm1",
+      "bam": "gs://example-bucket/rna/RNA_002.Aligned.sortedByCoord.out.md.bam",
+      "bai": "gs://example-bucket/rna/RNA_002.Aligned.sortedByCoord.out.md.bam.bai"
+    }
+  ],
+  "Phaser.docker_image": "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:REPLACE_WITH_PUBLISHED_DIGEST",
+  "Phaser.paired_end": true,
+  "Phaser.min_mapq": 255,
+  "Phaser.min_baseq": 10,
+  "Phaser.pass_only": true
+}

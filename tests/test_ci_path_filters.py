@@ -88,6 +88,16 @@ class CiPathTests(unittest.TestCase):
                          {'build_and_push', 'build_cell_type_specific_expression',
                           'build_methylation_rust', 'container', 'trans_ld_image'})
 
+    def test_phaser_image_builds_only_for_bundled_scripts(self):
+        for event in ('push', 'pull_request'):
+            for script in ('local_inputs.py', 'run_phaser.py', 'select_genotypes.py'):
+                self.assertEqual(self.heavy_jobs('tools/phaser/' + script, event),
+                                 {'smoke_phaser_image'})
+            for path in ('tools/phaser/Dockerfile', 'docs/phaser.md',
+                         'workflows/expression/phaser.wdl', 'tests/phaser/smoke.py',
+                         '.github/workflows/phaser-image.yml'):
+                self.assertEqual(self.heavy_jobs(path, event), set())
+
     def test_pb_cpg_downsample_image_builds_only_for_its_runtime_files(self):
         for event in ('push', 'pull_request'):
             for name in ('Dockerfile', 'pb_cpg_downsample.py'):

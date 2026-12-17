@@ -1,0 +1,100 @@
+name: Build and test phASER
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['tools/phaser/*.py']
+  push:
+    branches: [main]
+    paths: ['tools/phaser/*.py']
+
+permissions:
+  contents: read
+
+jobs:
+  smoke_phaser_image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Prepare the synthetic test
+        run: |
+          set -euo pipefail
+          python -m pip install pysam==0.23.3 miniwdl==1.15.0
+          miniwdl check --strict workflows/expression/phaser.wdl
+          python scripts/check_wdl_file_scope.py workflows/expression/phaser.wdl
+          python scripts/check_wdl_logging.py workflows/expression/phaser.wdl
+          python -m unittest discover -s tests/phaser -v
+          curl -fsSL --retry 3 https://github.com/broadinstitute/cromwell/releases/download/90/cromwell-90.jar -o cromwell.jar
+          echo 'd90e46f60f430ff627222c97b950c43f1ededc992619e0aeceaa334690d06073  cromwell.jar' | sha256sum -c -
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the phASER image
+        uses: docker/build-push-action@v6
+        with:
+          context: tools/phaser
+          platforms: linux/amd64
+          load: true
+          tags: phaser:test
+      - name: Test both WDL tasks with Cromwell
+        run: |
+          set -euo pipefail
+          python tests/phaser/smoke.py make phaser:test
+          printf '{"default_runtime_attributes":{"docker_user":"%s:%s"}}\n' "$(id -u)" "$(id -g)" > options.json
+          java -Ddocker.hash-lookup.enabled=false -jar cromwell.jar run workflows/expression/phaser.wdl \
+            -i inputs.json -o options.json -m metadata.json
+          python tests/phaser/smoke.py check
+      - name: Save the tested image for publishing
+        if: github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          docker save phaser:test | gzip -1 > "$RUNNER_TEMP/phaser-image.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: phaser-image
+          path: ${{ runner.temp }}/phaser-image.tar.gz
+          compression-level: 0
+          retention-days: 1
+
+  publish_phaser_image:
+    if: github.event_name == 'push'
+    needs: smoke_phaser_image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-publish
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: phaser-image
+          path: ${{ runner.temp }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the tested image and record its immutable reference
+        run: |
+          set -euo pipefail
+          docker load -i "$RUNNER_TEMP/phaser-image.tar.gz"
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$repository:phaser-${GITHUB_SHA}"
+          docker tag phaser:test "$tag"
+          docker push "$tag"
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'GHCR returned an invalid manifest digest for %s\n' "$tag" >&2
+            exit 1
+          fi
+          printf 'Phaser.docker_image = %s@%s\n' "$repository" "$digest" >> "$GITHUB_STEP_SUMMARY"

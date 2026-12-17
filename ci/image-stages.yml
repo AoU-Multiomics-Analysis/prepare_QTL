@@ -656,6 +656,11 @@ legacy_runtime_roots:
 - scripts/proteomics
 - scripts/splicing
 workflow_groups:
+# The phASER image has its own build and smoke test.
+- paths:
+  - workflows/expression/phaser.wdl
+  stages: []
+  policy: external_images_manual
 # These methylation workflows use images managed outside this release registry.
 - paths:
   - workflows/methylation/MethBat_jointseg.wdl
