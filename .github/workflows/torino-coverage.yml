@@ -1,0 +1,51 @@
+name: Check Torino read coverage
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'workflows/torino/**'
+      - 'tests/torino/**'
+      - '.github/workflows/torino-coverage.yml'
+  pull_request:
+    paths:
+      - 'workflows/torino/**'
+      - 'tests/torino/**'
+      - '.github/workflows/torino-coverage.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install validators and independent test readers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bedtools
+          python -m pip install miniwdl==1.15.0 numpy==1.26.4 pysam==0.23.3 pyBigWig==0.3.24
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/womtool.jar" https://github.com/broadinstitute/cromwell/releases/download/87/womtool-87.jar
+          echo "73b63098ac0a87d586b7c5b8729b6e8b440de3df0f5c8b0daafd796dc4ff734c  $RUNNER_TEMP/womtool.jar" | sha256sum --check
+      - name: Check WDL 1.0, workflow file scope and task logs
+        run: |
+          for wdl in workflows/torino/*.wdl; do
+            miniwdl check --strict "$wdl"
+            java -jar "$RUNNER_TEMP/womtool.jar" validate "$wdl"
+          done
+          python scripts/check_wdl_file_scope.py workflows/torino
+          python scripts/check_wdl_logging.py workflows/torino
+      - name: Check gene selection, 5-prime counts and saved gene rows in the pinned task image
+        env:
+          TORINO_DOCKER_TEST: '1'
+        run: python -m unittest discover -s tests/torino -v
