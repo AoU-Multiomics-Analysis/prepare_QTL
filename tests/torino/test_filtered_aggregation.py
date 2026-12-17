@@ -14,7 +14,7 @@ import WDL
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_gene_matrices import track
-from test_prepare_filters import annotation, CHR1, GTF, EXPRESSION
+from test_prepare_filters import annotation, CHR1, GTF, TPM
 from torino_test_support import run_task
 
 SOURCE = Path(__file__).resolve().parents[2] / "workflows/torino/gene_matrices.wdl"
@@ -133,13 +133,13 @@ class FilteredAggregationTests(unittest.TestCase):
         self.paths[TABLE].write_text(CHR1)
         self.paths[GTF] = self.base / "full.gtf.gz"
         self.paths[GTF].write_bytes(gzip.compress("".join(annotation()).encode()))
-        self.paths[EXPRESSION] = self.base / "cohort.gene_tpm.gct.gz"
+        self.paths[TPM] = self.base / "cohort.gene_tpm.gct.gz"
         tpm = ("#1.2\n1\t31\nName\tDescription\t" + "\t".join(reversed(self.samples)) +
                "\nP1\tneighbor" + "\t1"*2 + "\t0"*29 + "\n")
-        self.paths[EXPRESSION].write_bytes(gzip.compress(tpm.encode()))
+        self.paths[TPM].write_bytes(gzip.compress(tpm.encode()))
         prep = self.run_stage("PrepareFilters", dict(
             gene_table=TABLE, gtf=GTF, sample_ids=None, flank_bp=0,
-            expression_files=[EXPRESSION], use_tpm=True, min_tpm=1.0, min_tpm_samples_pct=5.0))
+            gene_tpm=TPM, min_tpm=1.0, min_tpm_samples_pct=5.0))
         self.paths[PLAN] = prep / "torino.filters.zip"
         for i, uri in enumerate(self.bigwigs):
             row = [0]*600
@@ -166,11 +166,11 @@ class FilteredAggregationTests(unittest.TestCase):
         self.assertEqual(rows[0], matrix[0])
         self.assertEqual(rows[1:], [matrix[2], matrix[1]])
 
-    def test_saved_rows_accept_larger_plans_and_unrestricted_gene_lists(self):
+    def test_saved_rows_require_a_plan_with_a_cohort(self):
         self.plan(sample_ids=self.samples + ["outside_pilot"])
         self.build(0, 10, self.zips)
         self.plan(sample_ids=[], sample_scope="unrestricted")
-        self.build(0, 10, self.zips)
+        self.build(0, 10, self.zips, fail="filter plan")
 
     def test_threshold_applies_after_masking_across_all_batches(self):
         for size, inputs in [(12, self.zips), (16, self.bigwigs), (100, self.zips)]:

@@ -5,24 +5,22 @@ workflow TorinoPrepareFilters {
     input {
         File gtf
         File gene_table
+        File gene_tpm
+        Float min_tpm
+        Float min_tpm_samples_pct
         Array[String]? sample_ids
         Int flank_bp = 50
-        File? expressed_genes
-        File? gene_tpm
-        Float? min_tpm
-        Float? min_tpm_samples_pct
     }
 
     call PrepareFilters {
         input:
             gtf = gtf,
             gene_table = gene_table,
-            sample_ids = sample_ids,
-            flank_bp = flank_bp,
-            expression_files = select_all([expressed_genes, gene_tpm]),
-            use_tpm = defined(gene_tpm),
+            gene_tpm = gene_tpm,
             min_tpm = min_tpm,
-            min_tpm_samples_pct = min_tpm_samples_pct
+            min_tpm_samples_pct = min_tpm_samples_pct,
+            sample_ids = sample_ids,
+            flank_bp = flank_bp
     }
 
     output {
@@ -34,12 +32,11 @@ workflow TorinoPrepareFilters {
     parameter_meta {
         gtf: "Full GTF with genes, exons and APPRIS tags from the release used for gene_table."
         gene_table: "Original genes.tsv used for all samples, including targets that may be excluded."
-        sample_ids: "Optional expression cohort. Omit to use every TPM sample or to use a gene list without a sample restriction. Step 3 may use a subset."
-        flank_bp: "Use the same window padding as in TorinoBamToBigWig and TorinoGeneMatrices."
-        expressed_genes: "List of expressed neighbor gene IDs, one per line. Supply this or gene_tpm."
-        gene_tpm: "RNA-SeQC 2 cohort gene TPM matrix in GCT 1.2 format. Set min_tpm and min_tpm_samples_pct."
+        gene_tpm: "RNA-SeQC 2 cohort gene TPM matrix in GCT 1.2 format."
         min_tpm: "Positive, inclusive TPM threshold for neighboring genes only."
         min_tpm_samples_pct: "Percentage of selected TPM samples that must reach min_tpm. Enter a value above 0 and up to 100. The required count rounds up."
+        sample_ids: "Optional expression cohort. Omit to use every TPM sample. Step 3 may use a subset."
+        flank_bp: "Use the same window padding as in TorinoBamToBigWig and TorinoGeneMatrices."
     }
 }
 
@@ -47,12 +44,11 @@ task PrepareFilters {
     input {
         File gtf
         File gene_table
+        File gene_tpm
+        Float min_tpm
+        Float min_tpm_samples_pct
         Array[String]? sample_ids
         Int flank_bp
-        Array[File] expression_files
-        Boolean use_tpm
-        Float? min_tpm
-        Float? min_tpm_samples_pct
     }
 
     command <<<
@@ -63,10 +59,8 @@ task PrepareFilters {
             --gene-table '~{sub(gene_table, "'", "'\"'\"'")}' --flank-bp ~{flank_bp} \
             --samples '~{write_lines(select_first([sample_ids, []]))}' \
             ~{if defined(sample_ids) then "--sample-count " + length(select_first([sample_ids])) else ""} \
-            --expression-files '~{write_lines(expression_files)}' --file-count ~{length(expression_files)} \
-            ~{true="--use-tpm" false="" use_tpm} \
-            ~{if defined(min_tpm) then "--min-tpm " else ""}~{default="" min_tpm} \
-            ~{if defined(min_tpm_samples_pct) then "--min-tpm-samples-pct " else ""}~{default="" min_tpm_samples_pct} <<'PY'
+            --gene-tpm '~{sub(gene_tpm, "'", "'\"'\"'")}' \
+            --min-tpm ~{min_tpm} --min-tpm-samples-pct ~{min_tpm_samples_pct} <<'PY'
         import argparse
         from bisect import bisect_right
         from collections import defaultdict
@@ -134,26 +128,18 @@ task PrepareFilters {
             if count != nrows:
                 raise SystemExit("TPM row count disagrees with GCT dimensions")
 
-        def expressed_ids(source, samples, args):
+        def expressed_ids(path, samples, min_tpm, pct):
+            if not math.isfinite(min_tpm) or min_tpm <= 0 or not pct.is_finite() or not 0 < pct <= 100:
+                raise SystemExit("Set min_tpm > 0 and 0 < min_tpm_samples_pct <= 100")
             expressed = set()
             seen = set()
-            with open_text(source) as handle:
-                if args.use_tpm:
-                    samples, columns, nrows, ncols = tpm_header(handle, samples)
-                    pct = args.min_tpm_samples_pct
-                    if (args.min_tpm is None or not math.isfinite(args.min_tpm) or args.min_tpm <= 0
-                            or pct is None or not pct.is_finite() or not 0 < pct <= 100):
-                        raise SystemExit("Set min_tpm > 0 and 0 < min_tpm_samples_pct <= 100")
-                    # Use the selected expression cohort, even when Step 3 will run on a subset.
-                    required = math.ceil(pct * len(samples) / 100)
-                    print(f"Selecting neighbors at TPM >= {args.min_tpm} in >= {required} "
-                          f"of {len(samples)} expression samples ({pct}%)", flush=True)
-                    rows = tpm_rows(handle, columns, nrows, ncols, args.min_tpm, required)
-                else:
-                    if args.min_tpm is not None or args.min_tpm_samples_pct is not None:
-                        raise SystemExit("Omit TPM thresholds when supplying expressed_genes")
-                    rows = ((line.rstrip("\r\n"), True) for line in handle)
-                for gid, include in rows:
+            with open_text(path) as handle:
+                samples, columns, nrows, ncols = tpm_header(handle, samples)
+                # Use the selected expression cohort, even when Step 3 will run on a subset.
+                required = math.ceil(pct * len(samples) / 100)
+                print(f"Selecting neighbors at TPM >= {min_tpm} in >= {required} "
+                      f"of {len(samples)} expression samples ({pct}%)", flush=True)
+                for gid, include in tpm_rows(handle, columns, nrows, ncols, min_tpm, required):
                     key = stable(gid)
                     if not valid.fullmatch(gid) or key in seen:
                         raise SystemExit(f"Invalid or duplicate expression gene ID: {gid!r}")
@@ -161,7 +147,7 @@ task PrepareFilters {
                     if include:
                         expressed.add(key)
             if not expressed:
-                raise SystemExit("No expressed genes. Check the expression source and thresholds.")
+                raise SystemExit("No expressed genes. Check the TPM matrix and expression thresholds.")
             return expressed, samples
 
         def read_targets(path):
@@ -281,19 +267,13 @@ task PrepareFilters {
             return plan
 
         parser = argparse.ArgumentParser()
-        for key in ("gtf", "gene-table", "samples", "expression-files"):
+        for key in ("gtf", "gene-table", "gene-tpm", "samples"):
             parser.add_argument("--" + key, required=True, type=readable)
-        for key in ("flank-bp", "file-count"):
-            parser.add_argument("--" + key, required=True, type=int)
+        parser.add_argument("--flank-bp", required=True, type=int)
         parser.add_argument("--sample-count", type=int)
-        parser.add_argument("--use-tpm", action="store_true")
-        parser.add_argument("--min-tpm", type=float)
-        parser.add_argument("--min-tpm-samples-pct", type=Decimal)
+        parser.add_argument("--min-tpm", required=True, type=float)
+        parser.add_argument("--min-tpm-samples-pct", required=True, type=Decimal)
         args = parser.parse_args()
-        files = args.expression_files.read_text().splitlines()
-        if args.file_count != 1 or len(files) != 1:
-            raise SystemExit("Supply exactly one of expressed_genes and gene_tpm")
-        source = readable(files[0])
         samples = None
         if args.sample_count is not None:
             samples = args.samples.read_text().splitlines()
@@ -303,15 +283,11 @@ task PrepareFilters {
         if args.flank_bp < 0:
             raise SystemExit("flank_bp must be nonnegative")
         targets, by_chrom, digests = read_targets(args.gene_table)
-        expressed, samples = expressed_ids(source, samples, args)
+        expressed, samples = expressed_ids(args.gene_tpm, samples, args.min_tpm, args.min_tpm_samples_pct)
         print("Reading GTF genes and exons on both strands", flush=True)
         kinds, principals, neighbors = annotation(args.gtf, targets, by_chrom, expressed)
         Path("expressed_genes.txt").write_text("".join(g + "\n" for g in sorted(expressed)))
-        manifest = dict(version=1, flank_bp=args.flank_bp, sample_ids=samples or [], gene_table_sha256=digests)
-        if samples is None:
-            # Only a supplied gene list can have no expression cohort.
-            manifest["sample_scope"] = "unrestricted"
-            print("Using the supplied expressed-gene list without a sample restriction")
+        manifest = dict(version=1, flank_bp=args.flank_bp, sample_ids=samples, gene_table_sha256=digests)
         candidates = set()
         with zipfile.ZipFile("torino.filters.zip", "w") as archive:
             def write_plan(name, data):
@@ -324,7 +300,7 @@ task PrepareFilters {
                 candidates.update(gid for gid, row in plan.items() if row["status"] == "candidate")
                 write_plan(chrom + ".json", plan)
         Path("candidate_genes.txt").write_text("".join(g + "\n" for g in targets if g in candidates))
-        print(f"dimensions={len(samples or [])}_samples,{len(by_chrom)}_chromosomes,{len(targets)}_targets,"
+        print(f"dimensions={len(samples)}_samples,{len(by_chrom)}_chromosomes,{len(targets)}_targets,"
               f"{len(expressed)}_expressed_genes,{len(candidates)}_candidates")
         PY
         echo "stage=PrepareFilters completion_time=$(date -u +%FT%TZ) outputs=torino.filters.zip,expressed_genes.txt,candidate_genes.txt"
@@ -340,6 +316,6 @@ task PrepareFilters {
         docker: "quay.io/biocontainers/wizardeye@sha256:004c0ed789eb9623c1b38980898f85c0012bbf1b04072055502b2cb2f624a502"
         cpu: 1
         memory: "8 GB"
-        disks: "local-disk ~{ceil(size(gtf, 'GB') + size(gene_table, 'GB') + size(expression_files, 'GB')) + 15} SSD"
+        disks: "local-disk ~{ceil(size(gtf, 'GB') + size(gene_table, 'GB') + size(gene_tpm, 'GB')) + 15} SSD"
     }
 }

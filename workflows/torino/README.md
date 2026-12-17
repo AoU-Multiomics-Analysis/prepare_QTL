@@ -4,7 +4,7 @@
 2. Count 5′ read ends for each sample. Each BAM produces a genome-wide
    bigWig, a summary and one ZIP of gene rows per chromosome in the table.
    In parallel, prepare **one filter plan for the full cohort** from the
-   original gene table, the full GTF and gene expression.
+   original gene table, the full GTF and RNA-SeQC 2 gene TPMs.
 3. Merge the rows by chromosome and sample batch. Each batch removes the
    masked positions. The final chromosome merge checks how many samples
    have enough remaining counts to keep each gene.
@@ -136,14 +136,17 @@ digest of the gene table rows for that chromosome.
 ## Step 2b. Prepare the filter plan once per cohort
 
 Run [TorinoPrepareFilters](prepare_filters.wdl) with the Dockstore entry
-`torino_prepare_filters`. You can start as soon as the gene table and the
-cohort expression data are available. This workflow needs no BAMs,
-bigWigs or matrices from step 3.
+`torino_prepare_filters`. The Step 1 gene table supplies the target coordinates.
+The RNA-SeQC 2 gene TPM matrix identifies expressed neighbors. You can run
+this step before the BAM processing finishes.
 
 | Input | WDL type | Value |
 | --- | --- | --- |
-| `gene_table` | File | Original `genes.tsv` from step 1, including all genes used to make the sample ZIPs |
+| `gene_table` | File | Original `genes.tsv` from `TorinoPrepareGenes.gene_table`, including all genes used to make the sample ZIPs |
+| `gene_tpm` | File | Required. Use `rnaseqc2_aggregate_batched_workflow.tpm_gct` from [RNA-SeQC 2 aggregation](../expression/rnaseqc2_aggregate_batched.wdl), the cohort matrix `<prefix>.gene_tpm.gct.gz`. |
 | `gtf` | File | Full GTF or GTF.gz from step 1 with gene records, exon records and APPRIS tags. Include genes outside the target set. |
+| `min_tpm` | Float | Required. Positive minimum gene TPM in a sample. |
+| `min_tpm_samples_pct` | Float | Required. Minimum percentage of selected TPM samples at or above `min_tpm`. |
 | `sample_ids` | Array[String]? | Optional. Omit to use all TPM columns. Supply a nonempty list to select the expression cohort. |
 | `flank_bp` | Int | Same flank as in step 2, default `50` |
 
@@ -151,36 +154,16 @@ The workflow gets the chromosome names from `gene_table`. Gene IDs in this
 table must match the GTF, including any version suffixes. Keep the lncRNA
 rows in the original table. The plan selects protein-coding targets.
 
-### Choose one expression input
-
-**RNA-SeQC 2 gene TPMs.** For `gene_tpm` (File), use the
-`rnaseqc2_aggregate_batched_workflow.tpm_gct` output from
-[RNA-SeQC 2 aggregation](../expression/rnaseqc2_aggregate_batched.wdl).
-This is the cohort file `<prefix>.gene_tpm.gct.gz`.
+Supply `gene_tpm` as a plain text or gzip-compressed GCT 1.2 file.
 The GCT 1.2 header must start with `Name` and `Description`. Each remaining
 column must have a unique sample ID. If you omit `sample_ids`, the workflow
 uses all sample columns. If you supply IDs, only those samples contribute
 to the expression threshold. Each ID must occur in the header. Column order
 can differ. You need no exon expression file.
 
-Set both thresholds for this option. Neither has a default.
-
-| Input | WDL type | Meaning |
-| --- | --- | --- |
-| `min_tpm` | Float? | Positive minimum gene TPM in a sample |
-| `min_tpm_samples_pct` | Float? | Minimum percentage of the selected TPM samples at or above `min_tpm` |
-
-**Expressed-gene list.** For `expressed_genes` (File), supply one gene ID
-per line with no header. Omit `gene_tpm`, `min_tpm` and `min_tpm_samples_pct`.
-Omit `sample_ids` to use the list with any sample set. If you supply IDs,
-they limit which samples Step 3 can process. They do not change the gene list.
-The [authors’ human filter](https://github.com/cfbuenabadn/torino_paper/blob/940f3289e6a150dcf19bec826e1d21c1c5f2f974/code/scripts/filter_counts.py#L47-L65)
-reads an expressed-gene list. We could not verify the TPM cutoff for that list.
-
-Both formats can be plain text or gzip compressed. When matching expression
-IDs to the GTF, the workflow ignores the numeric version of an Ensembl human
-gene ID and preserves the `_PAR_Y` suffix. Each selected ID must match a
-unique gene in the GTF.
+When matching gene IDs from the TPM matrix to the GTF, the workflow ignores
+the numeric version of a human Ensembl gene ID and preserves the `_PAR_Y`
+suffix. Each selected gene ID must match a unique gene in the GTF.
 
 ### Set the two sample percentages
 
@@ -200,9 +183,10 @@ of 30 out of 1,000 samples becomes `3`. Entering `30` would require 300 samples.
 ### How the plan selects genes and positions
 
 Expression determines **which neighboring genes can mask positions**.
-Include expressed neighbors of any biotype, even if they have no matrix of
-their own. A target can be a candidate without appearing in the expressed
-list. Its final eligibility depends on its 5′ counts after masking in step 3.
+The workflow considers expressed neighbors of any biotype, even if they
+have no matrix of their own. A target can be a candidate without meeting
+the TPM thresholds. Its final eligibility depends on its 5′ counts after
+masking in step 3.
 
 1. Select only protein-coding targets with [APPRIS principal exons](https://github.com/cfbuenabadn/torino_paper/blob/940f3289e6a150dcf19bec826e1d21c1c5f2f974/code/rules/Annotations.smk#L87-L104).
 2. Find exons of other expressed genes on either strand that intersect the
@@ -300,7 +284,9 @@ GTF or GTF.gz directly. The workflow reads the GTF once for the cohort.
 
 Use the same gene table and flank as in the filter plan. Step 3 accepts
 all samples in the plan or a subset in any order. It rejects samples outside
-the plan unless you used a gene list without a sample restriction.
+the plan. If an older plan has no recorded cohort, run Step 2b again with
+the cohort TPM matrix.
+
 To add lncRNAs to **raw** matrices from coding-only ZIPs, use the existing
 bigWigs and their coverage summaries with a new gene table or the GTF.
 This avoids another BAM run. The raw 5′ counting rule stays the same.

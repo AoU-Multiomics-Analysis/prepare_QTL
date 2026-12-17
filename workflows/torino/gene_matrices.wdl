@@ -378,20 +378,15 @@ task BuildGeneMatrices {
                 if (manifest["version"] != 1 or manifest["flank_bp"] != flank
                         or manifest["gene_table_sha256"].get(chrom) != digest):
                     raise SystemExit(f"Incompatible filter plan for {chrom}. Check flank and gene table.")
-                # Existing plans record an explicit cohort. Only gene lists may be unrestricted.
                 ids = manifest.get("sample_ids")
-                scope = manifest.get("sample_scope", "cohort")
-                if scope == "cohort":
-                    if (not isinstance(ids, list) or not ids
-                            or any(not isinstance(s, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", s)
-                                   for s in ids) or len(set(ids)) != len(ids)):
-                        raise SystemExit("Invalid sample IDs in filter plan")
-                    missing = set(cohort).difference(ids)
-                    if missing:
-                        raise SystemExit(f"{len(missing)} Step 3 samples are absent from the filter plan")
-                    print(f"Using {len(cohort)} matrix samples from {len(ids)} filter plan samples")
-                elif scope != "unrestricted" or ids != []:
-                    raise SystemExit("Invalid sample scope in filter plan")
+                if (manifest.get("sample_scope", "cohort") != "cohort" or not isinstance(ids, list) or not ids
+                        or any(not isinstance(s, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", s)
+                               for s in ids) or len(set(ids)) != len(ids)):
+                    raise SystemExit("Invalid sample IDs in filter plan. Regenerate the plan with gene_tpm.")
+                missing = set(cohort).difference(ids)
+                if missing:
+                    raise SystemExit(f"{len(missing)} Step 3 samples are absent from the filter plan")
+                print(f"Using {len(cohort)} matrix samples from {len(ids)} filter plan samples")
                 rules = json.loads(z.read(chrom + ".json"))
             if set(rules) != {row[0] for row in selected}:
                 raise SystemExit(f"Missing or extra genes in filter plan for {chrom}")
