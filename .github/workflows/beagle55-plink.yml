@@ -8,6 +8,7 @@ on:
       - "workflows/genotype/beagle55_plink.wdl"
       - "examples/genotype/Beagle55Plink.inputs.json"
       - "examples/genotype/Beagle55Plink.terra.tsv"
+      - "examples/genotype/Beagle55Plink.manifest.tsv"
       - "tests/genotype/test_beagle55_plink.py"
       - "tests/genotype/test_beagle55_wom_render.scala"
       - ".github/workflows/beagle55-plink.yml"
@@ -16,6 +17,7 @@ on:
       - "workflows/genotype/beagle55_plink.wdl"
       - "examples/genotype/Beagle55Plink.inputs.json"
       - "examples/genotype/Beagle55Plink.terra.tsv"
+      - "examples/genotype/Beagle55Plink.manifest.tsv"
       - "tests/genotype/test_beagle55_plink.py"
       - "tests/genotype/test_beagle55_wom_render.scala"
       - ".github/workflows/beagle55-plink.yml"
@@ -40,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           WOMTOOL_JAR="$RUNNER_TEMP/womtool-87.jar"
-          python -m pip install miniwdl==1.15.0
+          python -m pip install miniwdl==1.15.0 pysam==0.24.0
           python scripts/validate_dockstore.py | grep -Fx workflows/genotype/beagle55_plink.wdl
           python scripts/check_wdl_file_scope.py workflows/genotype/beagle55_plink.wdl
           python scripts/check_wdl_logging.py workflows/genotype/beagle55_plink.wdl
