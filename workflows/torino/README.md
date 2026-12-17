@@ -144,7 +144,7 @@ bigWigs or matrices from step 3.
 | --- | --- | --- |
 | `gene_table` | File | Original `genes.tsv` from step 1, including all genes used to make the sample ZIPs |
 | `gtf` | File | Full GTF or GTF.gz from step 1 with gene records, exon records and APPRIS tags. Include genes outside the target set. |
-| `sample_ids` | Array[String]+ | The complete list of sample IDs you will use in step 3 |
+| `sample_ids` | Array[String]? | Optional. Omit to use all TPM columns. Supply a nonempty list to select the expression cohort. |
 | `flank_bp` | Int | Same flank as in step 2, default `50` |
 
 The workflow gets the chromosome names from `gene_table`. Gene IDs in this
@@ -157,19 +157,23 @@ rows in the original table. The plan selects protein-coding targets.
 `rnaseqc2_aggregate_batched_workflow.tpm_gct` output from
 [RNA-SeQC 2 aggregation](../expression/rnaseqc2_aggregate_batched.wdl).
 This is the cohort file `<prefix>.gene_tpm.gct.gz`.
-The GCT 1.2 header must start with `Name` and `Description`. Each sample
-in `sample_ids` must have exactly one column. Column order can differ.
-Extra samples do not affect selection. You need no exon expression file.
+The GCT 1.2 header must start with `Name` and `Description`. Each remaining
+column must have a unique sample ID. If you omit `sample_ids`, the workflow
+uses all sample columns. If you supply IDs, only those samples contribute
+to the expression threshold. Each ID must occur in the header. Column order
+can differ. You need no exon expression file.
 
 Set both thresholds for this option. Neither has a default.
 
 | Input | WDL type | Meaning |
 | --- | --- | --- |
-| `min_tpm` | Float | Positive minimum gene TPM in a sample |
-| `min_tpm_samples` | Int | Minimum number of cohort samples at or above `min_tpm`, from 1 through the cohort size |
+| `min_tpm` | Float? | Positive minimum gene TPM in a sample |
+| `min_tpm_samples_pct` | Float? | Minimum percentage of the selected TPM samples at or above `min_tpm` |
 
 **Expressed-gene list.** For `expressed_genes` (File), supply one gene ID
-per line with no header. Omit `gene_tpm`, `min_tpm` and `min_tpm_samples`.
+per line with no header. Omit `gene_tpm`, `min_tpm` and `min_tpm_samples_pct`.
+Omit `sample_ids` to use the list with any sample set. If you supply IDs,
+they limit which samples Step 3 can process. They do not change the gene list.
 The [authors’ human filter](https://github.com/cfbuenabadn/torino_paper/blob/940f3289e6a150dcf19bec826e1d21c1c5f2f974/code/scripts/filter_counts.py#L47-L65)
 reads an expressed-gene list. We could not verify the TPM cutoff for that list.
 
@@ -177,6 +181,21 @@ Both formats can be plain text or gzip compressed. When matching expression
 IDs to the GTF, the workflow ignores the numeric version of an Ensembl human
 gene ID and preserves the `_PAR_Y` suffix. Each selected ID must match a
 unique gene in the GTF.
+
+### Set the two sample percentages
+
+Enter a value greater than 0 and at most 100. Use `3` for 3%. Each step
+calculates `percentage × sample count / 100` and rounds up to a whole sample.
+
+| Input | Which samples count | Effect of lowering the percentage |
+| --- | --- | --- |
+| Step 2b `min_tpm_samples_pct` | All TPM sample columns, or only the IDs you select | More neighboring genes can qualify as expressed and mask more positions. |
+| Step 3 `min_samples_pct` | All `sample_ids` in this matrix run, across all batches | More target genes can pass the count filter. The masks stay the same. |
+
+In existing Terra configurations, replace `min_tpm_samples` with
+`min_tpm_samples_pct` and `min_samples` with `min_samples_pct`. Convert
+each old count using the sample count for that step. For example, a minimum
+of 30 out of 1,000 samples becomes `3`. Entering `30` would require 300 samples.
 
 ### How the plan selects genes and positions
 
@@ -206,12 +225,27 @@ Each text file contains one gene ID per line.
 Keep the original `gene_table` as the step 3 reference. Each sample ZIP
 contains a checksum of that table for its chromosome. Replacing the table
 with the candidate list would break this check. Prepare a new plan if you
-change the cohort, annotation, gene table, flank or expression criteria.
+change the expression cohort, annotation, gene table, flank or expression criteria.
+
+### Test a subset with the full cohort masks
+
+1. Run Step 2b with the full TPM matrix. Leave `sample_ids` unset. For
+   example, with 1,000 samples and `min_tpm_samples_pct = 1`, a neighbor
+   must reach `min_tpm` in at least 10 samples.
+2. In Step 3, supply the pilot IDs in the desired row order and their
+   coverage files. With 50 pilot samples, the default `min_samples_pct = 3`
+   requires 2 samples to reach `min_counts` after masking.
+3. Run Step 3 again with all 1,000 samples and their coverage files. Reuse
+   the same `filter_plan`, `gene_table` and `flank_bp`. The same 3% now
+   requires 30 samples.
+
+A gene expressed only outside the pilot can still mask positions in pilot
+matrices. Only pilot samples contribute to the pilot count filter.
 
 ## Step 3. Build gene matrices across the cohort
 
 Run [TorinoGeneMatrices](gene_matrices.wdl) once for the sample set.
-Use the Dockstore entry `torino_gene_matrices`. Supply the full sample list
+Use the Dockstore entry `torino_gene_matrices`. Supply the sample list for this run
 and all requested chromosomes. The workflow creates the batches automatically.
 For filtered matrices, pass `filter_plan` from step 2b alongside the original
 `gene_table`. Step 3 performs all count filtering during aggregation.
@@ -232,11 +266,15 @@ the remaining 5′ counts per sample and records how many samples meet
 
 One `MergeGeneMatrices` task per chromosome checks sample order, block
 numbers, chromosome lengths, flanks and gene index checksums. For each
-gene it adds the eligible sample counts from **all batches**. By default,
-at least `30` samples must each have at least `100` counts after masking.
-The settings follow the [GTEx analysis](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=4).
-For example, if the three batches have 12, 10 and 8 eligible samples for a
-gene, the total is 30. The final merge keeps this gene and all 250 rows.
+gene it adds the eligible sample counts from **all batches**. With 250
+samples, the default 3% requires 8 eligible samples. If the three batches
+have 1, 1 and 6 eligible samples, the merge keeps the gene and all 250 rows.
+Changing the batch size does not change this threshold.
+
+The [GTEx analysis](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=4)
+required at least 100 reads in at least 30 of 1,000 samples. The Step 3
+default scales that gene eligibility threshold to 3% of the samples in
+the current run. Step 2b has no default expression percentage.
 
 The merge joins the compressed rows in batch order. A filtered run uses
 the final merge even for one batch. A raw run with only one batch writes
@@ -260,7 +298,9 @@ input (`gtf` or `gene_table`). For saved rows, use the same `gene_table` and
 `flank_bp` as in step 2. For bigWigs, you can use a new gene table or supply a
 GTF or GTF.gz directly. The workflow reads the GTF once for the cohort.
 
-Use the same sample list, gene table and flank as in the filter plan.
+Use the same gene table and flank as in the filter plan. Step 3 accepts
+all samples in the plan or a subset in any order. It rejects samples outside
+the plan unless you used a gene list without a sample restriction.
 To add lncRNAs to **raw** matrices from coding-only ZIPs, use the existing
 bigWigs and their coverage summaries with a new gene table or the GTF.
 This avoids another BAM run. The raw 5′ counting rule stays the same.
@@ -327,16 +367,12 @@ junctions or genotypes are required.
 | `gene_biotypes` | `["protein_coding", "lncRNA"]` | Applies only when converting a GTF. A gene table already contains the selected genes. |
 | `flank_bp` | `50` | Bases added to each end of the gene. |
 | `min_counts` | `100` | Positive minimum 5′ count per sample for a gene after masking. Applies only with a plan. |
-| `min_samples` | `30` | Minimum eligible samples across the entire cohort. With a plan, set this from 1 through the cohort size. |
+| `min_samples_pct` | `3.0` | Minimum percentage of Step 3 samples that reach `min_counts` after masking. Use a Float greater than 0 and at most 100. Applies only with a plan. |
 | `samples_per_batch` | `100` | Maximum samples per block on each chromosome. |
 | `genes_per_batch` | `64` | Genes processed together within each task. This controls open files and temporary disk use. |
 | `memory_gb` | `8` | Memory per build or merge task. |
 | `extra_disk_gb` | `50` | Additional working space per task. |
 | `preemptible_attempts` | `1` | Preemptible attempts per build or merge task. |
-
-For a pilot with fewer than 30 samples, lower `min_samples` to fit the
-pilot cohort. A batch can be smaller than `min_samples`. These count settings
-are independent of the expression thresholds in step 2b.
 
 The build task reserves space for its inputs plus `extra_disk_gb`. The
 final merge reserves twice the size of its blocks for the inputs and output,

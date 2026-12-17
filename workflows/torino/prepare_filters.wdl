@@ -5,12 +5,12 @@ workflow TorinoPrepareFilters {
     input {
         File gtf
         File gene_table
-        Array[String]+ sample_ids
+        Array[String]? sample_ids
         Int flank_bp = 50
         File? expressed_genes
         File? gene_tpm
         Float? min_tpm
-        Int? min_tpm_samples
+        Float? min_tpm_samples_pct
     }
 
     call PrepareFilters {
@@ -22,7 +22,7 @@ workflow TorinoPrepareFilters {
             expression_files = select_all([expressed_genes, gene_tpm]),
             use_tpm = defined(gene_tpm),
             min_tpm = min_tpm,
-            min_tpm_samples = min_tpm_samples
+            min_tpm_samples_pct = min_tpm_samples_pct
     }
 
     output {
@@ -34,12 +34,12 @@ workflow TorinoPrepareFilters {
     parameter_meta {
         gtf: "Full GTF with genes, exons and APPRIS tags from the release used for gene_table."
         gene_table: "Original genes.tsv used for all samples, including targets that may be excluded."
-        sample_ids: "Full cohort in the order supplied to TorinoGeneMatrices."
+        sample_ids: "Optional expression cohort. Omit to use every TPM sample or to use a gene list without a sample restriction. Step 3 may use a subset."
         flank_bp: "Use the same window padding as in TorinoBamToBigWig and TorinoGeneMatrices."
         expressed_genes: "List of expressed neighbor gene IDs, one per line. Supply this or gene_tpm."
-        gene_tpm: "RNA-SeQC 2 cohort gene TPM matrix in GCT 1.2 format. Set min_tpm and min_tpm_samples."
+        gene_tpm: "RNA-SeQC 2 cohort gene TPM matrix in GCT 1.2 format. Set min_tpm and min_tpm_samples_pct."
         min_tpm: "Positive, inclusive TPM threshold for neighboring genes only."
-        min_tpm_samples: "Minimum number of cohort samples at or above min_tpm."
+        min_tpm_samples_pct: "Percentage of selected TPM samples that must reach min_tpm. Enter a value above 0 and up to 100. The required count rounds up."
     }
 }
 
@@ -47,12 +47,12 @@ task PrepareFilters {
     input {
         File gtf
         File gene_table
-        Array[String] sample_ids
+        Array[String]? sample_ids
         Int flank_bp
         Array[File] expression_files
         Boolean use_tpm
         Float? min_tpm
-        Int? min_tpm_samples
+        Float? min_tpm_samples_pct
     }
 
     command <<<
@@ -61,14 +61,16 @@ task PrepareFilters {
         python3 - \
             --gtf '~{sub(gtf, "'", "'\"'\"'")}' \
             --gene-table '~{sub(gene_table, "'", "'\"'\"'")}' --flank-bp ~{flank_bp} \
-            --samples '~{write_lines(sample_ids)}' --sample-count ~{length(sample_ids)} \
+            --samples '~{write_lines(select_first([sample_ids, []]))}' \
+            ~{if defined(sample_ids) then "--sample-count " + length(select_first([sample_ids])) else ""} \
             --expression-files '~{write_lines(expression_files)}' --file-count ~{length(expression_files)} \
             ~{true="--use-tpm" false="" use_tpm} \
             ~{if defined(min_tpm) then "--min-tpm " else ""}~{default="" min_tpm} \
-            ~{if defined(min_tpm_samples) then "--min-tpm-samples " else ""}~{default="" min_tpm_samples} <<'PY'
+            ~{if defined(min_tpm_samples_pct) then "--min-tpm-samples-pct " else ""}~{default="" min_tpm_samples_pct} <<'PY'
         import argparse
         from bisect import bisect_right
         from collections import defaultdict
+        from decimal import Decimal
         import gzip
         import hashlib
         import json
@@ -96,17 +98,26 @@ task PrepareFilters {
         def stable(gid):
             return re.sub(r"^(ENSG[0-9]+)\.[0-9]+(?=_PAR_Y$|$)", r"\1", gid)
 
-        def tpm_rows(handle, samples, threshold, minimum):
+        def tpm_header(handle, samples):
             if handle.readline().strip() != "#1.2":
                 raise SystemExit("Expected an RNA-SeQC 2 gene TPM GCT 1.2 file")
             nrows, ncols = map(int, handle.readline().split())
             header = handle.readline().rstrip("\r\n").split("\t")
             ids = header[2:]
+            if (header[:2] != ["Name", "Description"] or not ids or len(ids) != ncols or
+                    len(set(ids)) != ncols or "" in ids):
+                raise SystemExit("Invalid TPM header or duplicate sample")
+            if samples is None:
+                if any(not valid.fullmatch(s) for s in ids):
+                    raise SystemExit("Invalid sample ID in TPM header")
+                samples = ids
             cohort = set(samples)
-            if (header[:2] != ["Name", "Description"] or len(ids) != ncols or
-                    len(set(ids)) != ncols or "" in ids or not cohort.issubset(ids)):
+            if not cohort.issubset(ids):
                 raise SystemExit("Invalid TPM header, duplicate sample or missing cohort sample")
             columns = [i for i, name in enumerate(ids, 2) if name in cohort]
+            return samples, columns, nrows, ncols
+
+        def tpm_rows(handle, columns, nrows, ncols, threshold, minimum):
             count = 0
             for line in handle:
                 count += 1
@@ -124,18 +135,24 @@ task PrepareFilters {
                 raise SystemExit("TPM row count disagrees with GCT dimensions")
 
         def expressed_ids(source, samples, args):
-            if args.use_tpm:
-                if (args.min_tpm is None or not math.isfinite(args.min_tpm) or args.min_tpm <= 0
-                        or args.min_tpm_samples is None or not 1 <= args.min_tpm_samples <= len(samples)):
-                    raise SystemExit("Set a positive min_tpm and min_tpm_samples within the cohort size")
-                print(f"Selecting neighbors at TPM >= {args.min_tpm} in >= {args.min_tpm_samples} samples")
-            elif args.min_tpm is not None or args.min_tpm_samples is not None:
-                raise SystemExit("Omit TPM thresholds when supplying expressed_genes")
             expressed = set()
             seen = set()
             with open_text(source) as handle:
-                rows = (tpm_rows(handle, samples, args.min_tpm, args.min_tpm_samples) if args.use_tpm
-                        else ((line.rstrip("\r\n"), True) for line in handle))
+                if args.use_tpm:
+                    samples, columns, nrows, ncols = tpm_header(handle, samples)
+                    pct = args.min_tpm_samples_pct
+                    if (args.min_tpm is None or not math.isfinite(args.min_tpm) or args.min_tpm <= 0
+                            or pct is None or not pct.is_finite() or not 0 < pct <= 100):
+                        raise SystemExit("Set min_tpm > 0 and 0 < min_tpm_samples_pct <= 100")
+                    # Use the selected expression cohort, even when Step 3 will run on a subset.
+                    required = math.ceil(pct * len(samples) / 100)
+                    print(f"Selecting neighbors at TPM >= {args.min_tpm} in >= {required} "
+                          f"of {len(samples)} expression samples ({pct}%)", flush=True)
+                    rows = tpm_rows(handle, columns, nrows, ncols, args.min_tpm, required)
+                else:
+                    if args.min_tpm is not None or args.min_tpm_samples_pct is not None:
+                        raise SystemExit("Omit TPM thresholds when supplying expressed_genes")
+                    rows = ((line.rstrip("\r\n"), True) for line in handle)
                 for gid, include in rows:
                     key = stable(gid)
                     if not valid.fullmatch(gid) or key in seen:
@@ -145,7 +162,7 @@ task PrepareFilters {
                         expressed.add(key)
             if not expressed:
                 raise SystemExit("No expressed genes. Check the expression source and thresholds.")
-            return expressed
+            return expressed, samples
 
         def read_targets(path):
             targets = {}
@@ -266,28 +283,35 @@ task PrepareFilters {
         parser = argparse.ArgumentParser()
         for key in ("gtf", "gene-table", "samples", "expression-files"):
             parser.add_argument("--" + key, required=True, type=readable)
-        for key in ("flank-bp", "file-count", "sample-count"):
+        for key in ("flank-bp", "file-count"):
             parser.add_argument("--" + key, required=True, type=int)
+        parser.add_argument("--sample-count", type=int)
         parser.add_argument("--use-tpm", action="store_true")
         parser.add_argument("--min-tpm", type=float)
-        parser.add_argument("--min-tpm-samples", type=int)
+        parser.add_argument("--min-tpm-samples-pct", type=Decimal)
         args = parser.parse_args()
         files = args.expression_files.read_text().splitlines()
         if args.file_count != 1 or len(files) != 1:
             raise SystemExit("Supply exactly one of expressed_genes and gene_tpm")
         source = readable(files[0])
-        samples = args.samples.read_text().splitlines()
-        if (not samples or len(samples) != args.sample_count or len(set(samples)) != len(samples)
-                or any(not valid.fullmatch(s) for s in samples)):
-            raise SystemExit("Invalid or duplicate sample ID in sample_ids")
+        samples = None
+        if args.sample_count is not None:
+            samples = args.samples.read_text().splitlines()
+            if (not samples or len(samples) != args.sample_count or len(set(samples)) != len(samples)
+                    or any(not valid.fullmatch(s) for s in samples)):
+                raise SystemExit("Invalid or duplicate sample ID in sample_ids")
         if args.flank_bp < 0:
             raise SystemExit("flank_bp must be nonnegative")
         targets, by_chrom, digests = read_targets(args.gene_table)
-        expressed = expressed_ids(source, samples, args)
+        expressed, samples = expressed_ids(source, samples, args)
         print("Reading GTF genes and exons on both strands", flush=True)
         kinds, principals, neighbors = annotation(args.gtf, targets, by_chrom, expressed)
         Path("expressed_genes.txt").write_text("".join(g + "\n" for g in sorted(expressed)))
-        manifest = dict(version=1, flank_bp=args.flank_bp, sample_ids=samples, gene_table_sha256=digests)
+        manifest = dict(version=1, flank_bp=args.flank_bp, sample_ids=samples or [], gene_table_sha256=digests)
+        if samples is None:
+            # Only a supplied gene list can have no expression cohort.
+            manifest["sample_scope"] = "unrestricted"
+            print("Using the supplied expressed-gene list without a sample restriction")
         candidates = set()
         with zipfile.ZipFile("torino.filters.zip", "w") as archive:
             def write_plan(name, data):
@@ -300,7 +324,7 @@ task PrepareFilters {
                 candidates.update(gid for gid, row in plan.items() if row["status"] == "candidate")
                 write_plan(chrom + ".json", plan)
         Path("candidate_genes.txt").write_text("".join(g + "\n" for g in targets if g in candidates))
-        print(f"dimensions={len(samples)}_samples,{len(by_chrom)}_chromosomes,{len(targets)}_targets,"
+        print(f"dimensions={len(samples or [])}_samples,{len(by_chrom)}_chromosomes,{len(targets)}_targets,"
               f"{len(expressed)}_expressed_genes,{len(candidates)}_candidates")
         PY
         echo "stage=PrepareFilters completion_time=$(date -u +%FT%TZ) outputs=torino.filters.zip,expressed_genes.txt,candidate_genes.txt"
