@@ -65,7 +65,7 @@ class PrepareFilterTests(unittest.TestCase):
 
     def prepare(self, *, missing=None, fail=False, **overrides):
         args = dict(gtf=GTF, gene_table=GENES, sample_ids=SAMPLES, flank_bp=0,
-                    expression_files=[EXPRESSION], use_tpm=False, min_tpm=None, min_tpm_samples=None)
+                    expression_files=[EXPRESSION], use_tpm=False, min_tpm=None, min_tpm_samples_pct=None)
         args.update(overrides)
         work = Path(tempfile.mkdtemp(dir=self.base))
         paths = {uri: path for uri, path in self.paths.items() if uri != missing}
@@ -106,7 +106,8 @@ class PrepareFilterTests(unittest.TestCase):
     def test_tpm_counts_only_cohort_columns_with_inclusive_cutoffs(self):
         tpm = ("#1.2\n3\t4\nName\tDescription\textra\tNA\t100.10\tB\n"
                "P1\tx\t0\t0\t1.5\t2\nP2\ty\t5\t0\t1.499\t2\nP3\tz\t0\t1.5\t0\t1.5\n")
-        args = dict(use_tpm=True, min_tpm=1.5, min_tpm_samples=2)
+        # 60% of the three selected samples requires two. Counting all four would require three.
+        args = dict(use_tpm=True, min_tpm=1.5, min_tpm_samples_pct=60.0)
         self.paths[EXPRESSION].write_bytes(gzip.compress(tpm.encode()))
         work = self.prepare(**args)
         self.assertEqual((work / "expressed_genes.txt").read_text().splitlines(), ["P1", "P3"])
@@ -115,8 +116,9 @@ class PrepareFilterTests(unittest.TestCase):
         self.paths[EXPRESSION].write_text("P3\nP1\n")
         self.assertEqual((work / "torino.filters.zip").read_bytes(),
                          (self.prepare() / "torino.filters.zip").read_bytes())
-        for override in [dict(min_tpm=None), dict(min_tpm_samples=None), dict(min_tpm=0.0),
-                         dict(min_tpm_samples=4), dict(use_tpm=False)]:
+        for override in [dict(min_tpm=None), dict(min_tpm_samples_pct=None), dict(min_tpm=0.0),
+                         dict(min_tpm_samples_pct=0), dict(min_tpm_samples_pct=-0.1),
+                         dict(min_tpm_samples_pct=100.1), dict(use_tpm=False)]:
             with self.subTest(override=override):
                 self.paths[EXPRESSION].write_text(tpm)
                 self.prepare(fail=True, **{**args, **override})
@@ -125,6 +127,43 @@ class PrepareFilterTests(unittest.TestCase):
             with self.subTest(before=before):
                 self.paths[EXPRESSION].write_text(tpm.replace(before, after))
                 self.prepare(fail=True, **args)
+
+    def test_omitted_ids_use_all_tpm_columns_and_preserve_literal_names(self):
+        input_type = next(d.type for d in self.doc.workflow.inputs if d.name == "sample_ids")
+        self.assertTrue(input_type.optional)
+        ids = ["other", "NA", "001.20", "B"]
+        tpm = ("#1.2\n2\t4\nName\tDescription\tother\tNA\t001.20\tB\n"
+               "P1\tx\t1\t1\t1\t1\nP2\tx\t0\t1\t1\t1\n")
+        self.paths[EXPRESSION].write_bytes(gzip.compress(tpm.encode()))
+        args = dict(use_tpm=True, min_tpm=1.0, min_tpm_samples_pct=100.0)
+        inferred = self.prepare(sample_ids=None, **args)
+        self.assertEqual(self.plan["manifest.json"]["sample_ids"], ids)
+        self.assertEqual((inferred / "expressed_genes.txt").read_text(), "P1\n")
+        explicit = self.prepare(sample_ids=ids, **args)
+        self.assertEqual((inferred / "torino.filters.zip").read_bytes(),
+                         (explicit / "torino.filters.zip").read_bytes())
+        self.prepare(sample_ids=None, fail=True, use_tpm=True, min_tpm=1.0, min_tpm_samples_pct=101.0)
+        self.prepare(sample_ids=[], fail=True, **args)
+        for bad in ("NA", "", "bad/id"):
+            self.paths[EXPRESSION].write_text(tpm.replace("other", bad))
+            self.prepare(sample_ids=None, fail=True, **args)
+
+    def test_tpm_percent_rounds_up_and_includes_exact_boundary(self):
+        self.paths[EXPRESSION].write_text(
+            "#1.2\n3\t4\nName\tDescription\tA\tB\tC\tD\n"
+            "P1\tx\t0\t0\t0\t0\nP2\ty\t1\t0\t0\t0\nP3\tz\t1\t1\t0\t0\n")
+        for pct, expected in [(0.1, ["P2", "P3"]), (25.0, ["P2", "P3"]), (25.01, ["P3"])]:
+            with self.subTest(pct=pct):
+                work = self.prepare(sample_ids=None, use_tpm=True, min_tpm=1.0, min_tpm_samples_pct=pct)
+                self.assertEqual((work / "expressed_genes.txt").read_text().splitlines(), expected)
+        self.prepare(fail=True, min_tpm_samples_pct=3.0)
+
+    def test_omitted_ids_with_gene_list_do_not_restrict_step_three(self):
+        self.prepare(sample_ids=None)
+        self.assertEqual(self.plan["manifest.json"]["sample_ids"], [])
+        self.assertEqual(self.plan["manifest.json"]["sample_scope"], "unrestricted")
+        self.assertEqual(self.plan["chr1.json"]["G1.2"]["mask"], [[65, 136]])
+        self.prepare(sample_ids=None, missing="expression_files")
 
     def test_ensembl_versions_do_not_collapse_par_y(self):
         text = "".join(annotation())

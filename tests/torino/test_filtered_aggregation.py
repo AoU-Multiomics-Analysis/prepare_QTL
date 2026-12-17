@@ -93,7 +93,16 @@ class FilteredAggregationTests(unittest.TestCase):
             tracks=tracks[batch*size:(batch+1)*size], samples_per_batch=size, genes_per_batch=1,
             filter_plans=[PLAN], flank_bp=0), **options)
 
-    def merge(self, size, tracks, minimum=30):
+    def required_samples(self, ids, **options):
+        work = self.run_stage("PlanMatrices", dict(
+            chromosomes=["chr1"], sample_ids=ids, track_names=[s + ".chr1.rows.zip" for s in ids],
+            coverage_summaries=[], bigwig_count=0, reference_count=1, filtering=True, **options))
+        return int((work / "required_samples.txt").read_text())
+
+    def merge(self, size, tracks, pct=95.0):
+        # The planner sees the entire Step 3 sample list before any batches run.
+        required = self.required_samples(self.paths[SAMPLES].read_text().splitlines(),
+                                         samples_per_batch=size, min_samples_pct=pct)
         blocks = []
         for i in range((len(tracks) + size - 1) // size):
             work = self.build(i, size, tracks)
@@ -104,7 +113,7 @@ class FilteredAggregationTests(unittest.TestCase):
             self.paths[uri] = path
             blocks.append(uri)
         self.args = dict(chromosome="chr1", blocks=blocks, gene_index=INDEX, sample_list=SAMPLES,
-                         samples_per_batch=size, genes_per_batch=2, filtering=True, min_samples=minimum)
+                         samples_per_batch=size, genes_per_batch=2, filtering=True, required_samples=required)
         return self.run_stage("MergeGeneMatrices", self.args)
 
     def test_optional_plan_is_resolved_before_scattering(self):
@@ -129,8 +138,8 @@ class FilteredAggregationTests(unittest.TestCase):
                "\nP1\tneighbor" + "\t1"*2 + "\t0"*29 + "\n")
         self.paths[EXPRESSION].write_bytes(gzip.compress(tpm.encode()))
         prep = self.run_stage("PrepareFilters", dict(
-            gene_table=TABLE, gtf=GTF, sample_ids=self.samples, flank_bp=0,
-            expression_files=[EXPRESSION], use_tpm=True, min_tpm=1.0, min_tpm_samples=2))
+            gene_table=TABLE, gtf=GTF, sample_ids=None, flank_bp=0,
+            expression_files=[EXPRESSION], use_tpm=True, min_tpm=1.0, min_tpm_samples_pct=5.0))
         self.paths[PLAN] = prep / "torino.filters.zip"
         for i, uri in enumerate(self.bigwigs):
             row = [0]*600
@@ -147,9 +156,26 @@ class FilteredAggregationTests(unittest.TestCase):
         self.assertEqual([row.split(",")[0] for row in matrix[1:]], self.samples)
         self.assertNotIn(",500", "".join(matrix[1:]))
 
+        # Neither pilot sample expresses P1. The full cohort still defines its mask.
+        self.paths[SAMPLES].write_text("001.2\nNA\n")
+        pilot = self.merge(1, self.bigwigs[1::-1], pct=100.0)
+        pilot_stats = read_table(pilot / "chr1.filter_stats.tsv")["G1.2"]
+        self.assertEqual((pilot_stats["n_eligible"], pilot_stats["filtered_counts"]), ("2", "200"))
+        with tarfile.open(pilot / "chr1.filtered_matrices.tar") as archive:
+            rows = gzip.decompress(archive.extractfile("G1.2.csv.gz").read()).decode().splitlines()
+        self.assertEqual(rows[0], matrix[0])
+        self.assertEqual(rows[1:], [matrix[2], matrix[1]])
+
+    def test_saved_rows_accept_larger_plans_and_unrestricted_gene_lists(self):
+        self.plan(sample_ids=self.samples + ["outside_pilot"])
+        self.build(0, 10, self.zips)
+        self.plan(sample_ids=[], sample_scope="unrestricted")
+        self.build(0, 10, self.zips)
+
     def test_threshold_applies_after_masking_across_all_batches(self):
         for size, inputs in [(12, self.zips), (16, self.bigwigs), (100, self.zips)]:
             work = self.merge(size, inputs)
+            self.assertEqual(self.args["required_samples"], 30)  # ceil(95% of 31)
             for i, uri in enumerate(self.args["blocks"]):
                 with zipfile.ZipFile(self.paths[uri]) as z:
                     self.assertNotIn("LNC.csv.gz", z.namelist())
@@ -197,6 +223,8 @@ class FilteredAggregationTests(unittest.TestCase):
         for missing in [PLAN, "generated", TABLE, SAMPLES, self.zips[0]]:
             self.build(0, 10, self.zips, missing=missing)
         for changes in (dict(flank_bp=10), dict(sample_ids=self.samples[:-1]),
+                        dict(sample_ids=[]), dict(sample_ids=None), dict(sample_ids=self.samples * 2),
+                        dict(sample_ids=self.samples[:-1], sample_scope="unrestricted"),
                         dict(gene_table_sha256={"chr1": "bad"}), dict(version=2)):
             self.plan(**changes)
             self.build(0, 10, self.zips, fail="filter plan")
@@ -214,8 +242,19 @@ class FilteredAggregationTests(unittest.TestCase):
         with tarfile.open(work / "chr1.filtered_matrices.tar") as archive:
             self.assertEqual(archive.getnames(), [])
 
+    def test_default_and_fractional_percentages_use_the_step_three_cohort(self):
+        pct = next(d for d in self.doc.workflow.inputs if d.name == "min_samples_pct")
+        self.assertEqual(pct.expr.literal.json, 3.0)
+        for n, required in [(1, 1), (33, 1), (34, 2), (1000, 30), (1001, 31)]:
+            with self.subTest(n=n):
+                self.assertEqual(self.required_samples([f"P{i}" for i in range(n)]), required)
+        # An exact decimal boundary must not round up to an extra sample.
+        self.assertEqual(self.required_samples([f"P{i}" for i in range(1000)], min_samples_pct=1.1), 11)
+        self.assertEqual(self.required_samples(self.samples, min_samples_pct=100.0), 31)
+
     def test_invalid_cohort_threshold_stops_before_scatter(self):
         args = dict(chromosomes=["chr1"], sample_ids=self.samples, track_names=[Path(t).name for t in self.zips],
                     coverage_summaries=[], bigwig_count=0, reference_count=1, filtering=True)
-        for change in [dict(min_samples=32), dict(min_samples=0), dict(min_counts=0)]:
+        for change in [dict(min_samples_pct=100.1), dict(min_samples_pct=0),
+                       dict(min_samples_pct=-1.0), dict(min_counts=0)]:
             self.run_stage("PlanMatrices", {**args, **change}, fail="min_samples")
