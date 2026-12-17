@@ -12,12 +12,19 @@ class CloudFiles(WDL.StdLib.Base):
         self.paths = {}
 
     def _virtualize_filename(self, filename):
+        # Some Cromwell versions emit a trailing newline even for write_lines([]).
+        if not Path(filename).stat().st_size:
+            Path(filename).write_text("\n")
         uri = "gs://fixture/call-Coverage/" + Path(filename).name
         self.paths[uri] = filename
         return uri
 
 
 def run_task(task, values, paths, work, *, localize_lists=True, missing_list=None, mount=None):
+    # Render omitted literal task defaults as Cromwell does.
+    defaults = {d.name: d.expr.literal.json for d in task.inputs
+                if d.expr is not None and d.expr.literal is not None}
+    values = {**defaults, **values}
     env = WDL.values_from_json(values, task.available_inputs)
     env = WDL.Value.rewrite_env_paths(env, lambda f: str(paths.get(f.value, f.value)))
     stdlib = CloudFiles(work)
@@ -27,8 +34,10 @@ def run_task(task, values, paths, work, *, localize_lists=True, missing_list=Non
                 raise AssertionError("Generated lists must remain File values until localization")
     command = task.command.eval(env, stdlib).value
     if localize_lists:
+        # The list already contains the localized inputs when Cromwell creates it.
+        skip = env[missing_list].json if missing_list else None
         for uri, path in stdlib.paths.items():
-            if missing_list and Path(path).read_text().splitlines() == values[missing_list]:
+            if missing_list and Path(path).read_text().splitlines() == skip:
                 continue
             command = command.replace(uri, path)
     # Local Cromwell invokes the system Bash, which may differ from the one on PATH.

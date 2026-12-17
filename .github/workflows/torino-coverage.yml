@@ -45,7 +45,7 @@ jobs:
           done
           python scripts/check_wdl_file_scope.py workflows/torino
           python scripts/check_wdl_logging.py workflows/torino
-      - name: Check gene selection, 5-prime counts, saved rows and cohort matrices in the pinned task image
+      - name: Check gene selection, coverage, cohort matrices and overlap filtering in the pinned task image
         env:
           TORINO_DOCKER_TEST: '1'
         run: python -m unittest discover -s tests/torino -v

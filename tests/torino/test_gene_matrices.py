@@ -105,7 +105,8 @@ class MatrixTests(unittest.TestCase):
                 return str(work / filename)
 
         output = next(d for d in self.tasks["PlanMatrices"].outputs if d.name == "track_indices")
-        self.indices = output.expr.eval(WDL.Env.Bindings(), Outputs("1.0")).coerce(output.type).json
+        self.batches = output.expr.eval(WDL.Env.Bindings(), Outputs("1.0")).coerce(output.type).json
+        self.indices = [[i for batch in chrom for i in batch] for chrom in self.batches]
         self.assertEqual(self.indices, expected or [[0, 1], [2, 1]])
 
     def build(self, chrom, *, fail=False, missing=None, **overrides):
@@ -122,6 +123,115 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(archive.getnames(), [row["matrix"] for row in rows])
             return {name: gzip.decompress(archive.extractfile(name).read()).decode().splitlines()
                     for name in archive.getnames()}
+
+    def blocks(self, chrom, samples_per_batch, flank=1):
+        batches = self.batches[["chr2", "chr1"].index(chrom)]
+        blocks = []
+        index_uri = f"gs://block-0/{chrom}.genes.tsv"
+        for b, indices in enumerate(batches):
+            work = self.build(chrom, tracks=[self.uris[i] for i in indices], flank_bp=flank,
+                              batch_index=b, samples_per_batch=samples_per_batch)
+            block, = work.glob("*.matrices.zip")
+            uri = f"gs://block-{b}/{block.name}"
+            self.paths[uri] = block
+            blocks.append(uri)
+            if b == 0:
+                self.paths[index_uri] = work / f"{chrom}.genes.tsv"
+        self.assertEqual(len({Path(u).name for u in blocks}), len(blocks))
+        return dict(chromosome=chrom, blocks=blocks, gene_index=index_uri, sample_list=SAMPLES,
+                    samples_per_batch=samples_per_batch, genes_per_batch=2)
+
+    def merge(self, inputs, **options):
+        work = self.run_stage("MergeGeneMatrices", inputs, **options)
+        if not options:
+            self.assertEqual((work / self.paths[inputs["gene_index"]].name).read_bytes(),
+                             self.paths[inputs["gene_index"]].read_bytes())
+        return work
+
+    def test_sample_batches_preserve_order_header_counts_and_partial_last_block(self):
+        # Fixed order differs from both input order and alphabetical order.
+        self.names = ["Z.bw", "05.bw", "NA.bw", "A.bw", "K.1.bw"]
+        self.uris = ["gs://cohort/" + name for name in self.names]
+        self.summaries = []
+        for i, uri in enumerate(self.uris):
+            self.paths[uri] = self.base / self.names[i]
+            track(self.paths[uri], {"chr1": [i] * 10, "chr2": [i] * 3})
+            sample = self.names[i][:-3]
+            summary = f"gs://cohort/{sample}.coverage.tsv"
+            self.paths[summary] = self.base / Path(summary).name
+            self.paths[summary].write_text(HEADER + f"{sample}\t*\t{sample}.bw\t13\t{i*13}\n")
+            self.summaries.append(summary)
+        order = ["NA", "K.1", "Z", "A", "05"]
+        self.plan(sample_ids=order, samples_per_batch=2, expected=[[2, 4, 0, 3, 1]] * 2)
+        self.assertEqual(self.batches, [[[2, 4], [0, 3], [1]]] * 2)
+        for chrom in ["chr2", "chr1"]:
+            direct = self.build(chrom, samples_per_batch=5)
+            merged = self.merge(self.blocks(chrom, 2))
+            self.assertEqual(self.read_matrices(merged, chrom), self.read_matrices(direct, chrom))
+            self.assertEqual((merged / f"{chrom}.genes.tsv").read_bytes(),
+                             (direct / f"{chrom}.genes.tsv").read_bytes())
+        self.assertEqual(self.read_matrices(merged, "chr1")["G1.2.csv.gz"], [
+            "Sample_ID,chr1:0,chr1:1,chr1:2,chr1:3,chr1:4", "NA,2,2,2,2,2",
+            "K.1,4,4,4,4,4", "Z,0,0,0,0,0", "A,3,3,3,3,3", "05,1,1,1,1,1"])
+
+    def test_sample_blocks_from_saved_rows_and_cloud_localization(self):
+        self.sample_coverage(flank=1)
+        self.plan_rows(samples_per_batch=1)
+        args = self.blocks("chr1", 1)
+        merged = self.merge(args)
+        self.assertEqual(self.read_matrices(merged, "chr1"), self.read_matrices(self.build("chr1"), "chr1"))
+        for missing in [SAMPLES, args["gene_index"], *args["blocks"], "generated"]:
+            self.merge(args, missing=missing)
+        a, b = args["blocks"]
+        for blocks in [[a], [a, a], [b, a], [a, b, a]]:
+            self.merge(dict(args, blocks=blocks), fail=True)
+        self.paths[SAMPLES].write_text("A.1\nB\n")
+        self.merge(args, fail=True)
+        self.paths[SAMPLES].write_text("B\nA.1\n")
+        self.paths[args["gene_index"]].write_text("wrong index\n")
+        self.merge(args, fail=True)
+
+    def test_cross_block_chromosome_length_mismatch_even_if_windows_match(self):
+        self.plan(samples_per_batch=1)
+        track(self.paths[self.uris[1]], {"chr1": [0] * 11, "chr2": [0] * 3})
+        self.merge(self.blocks("chr1", 1, flank=0), fail=True)
+
+    def test_block_merge_preserves_literal_symbols_and_detects_damaged_payloads(self):
+        self.plan(samples_per_batch=1)
+        self.paths[GENES].write_text('chr1\t1\t4\tG\t"symbol\t+\n')
+        args = self.blocks("chr1", 1)
+        self.merge(args)
+        path = self.paths[args["blocks"][1]]
+        with zipfile.ZipFile(path) as block:
+            member = block.read("G.csv.gz")
+        damaged = bytearray(path.read_bytes())
+        damaged[damaged.index(member) + len(member) // 2] ^= 1
+        path.write_bytes(damaged)
+        self.merge(args, fail="CRC")
+
+    def test_archive_output_excludes_gene_index_for_dotted_chromosome(self):
+        chrom = "chr1.matrices.alt"
+        task = self.tasks["BuildGeneMatrices"]
+        output = next(d for d in task.outputs if d.name == "archive")
+        for suffix in ("tar", "zip"):
+            work = Path(tempfile.mkdtemp(dir=self.base))
+            archive = f"{chrom}.matrices.tar" if suffix == "tar" else f"{chrom}.batch-1.matrices.zip"
+            for name in (archive, f"{chrom}.genes.tsv"):
+                (work / name).touch()
+            def collect(pattern):
+                return WDL.Value.Array(WDL.Type.File(), [
+                    WDL.Value.File("gs://outputs/" + path.name)
+                    for path in sorted(work.glob(pattern.value))])
+            stdlib = WDL.StdLib.TaskOutputs("1.0")
+            stdlib.glob = WDL.StdLib.StaticFunction(
+                "glob", [WDL.Type.String()], WDL.Type.Array(WDL.Type.File()), collect)
+            result = output.expr.eval(WDL.Env.Bindings(), stdlib)
+            self.assertIsInstance(result, WDL.Value.File)
+            self.assertEqual(result.value, "gs://outputs/" + archive)
+
+    def test_batch_size_must_be_positive(self):
+        for size in [0, -1]:
+            self.plan(samples_per_batch=size, fail="samples_per_batch")
 
     def test_two_chromosomes_across_all_samples(self):
         self.plan(gene_biotypes=["protein_coding"])
@@ -179,10 +289,10 @@ class MatrixTests(unittest.TestCase):
             counts = list(map(int, row.split(",")[1:]))
             self.assertEqual({i: n for i, n in enumerate(counts) if n}, expected)
 
-    def plan_rows(self):
+    def plan_rows(self, **overrides):
         self.names = ["A.1.chr1.rows.zip", "B.chr2.rows.zip", "B.chr1.rows.zip", "A.1.chr2.rows.zip"]
         self.uris = ["gs://cohort/" + name for name in self.names]
-        self.plan(bigwig_count=0, expected=[[1, 3], [2, 0]])
+        self.plan(bigwig_count=0, expected=[[1, 3], [2, 0]], **overrides)
 
     def test_merged_gene_rows_match_bigwigs_byte_for_byte(self):
         self.sample_coverage(flank=1)

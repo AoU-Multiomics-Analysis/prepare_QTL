@@ -41,6 +41,9 @@ workflows:
     primaryDescriptorPath: /workflows/torino/bam_to_bigwig.wdl
     name: torino_bam_to_bigwig
   - subclass: WDL
+    primaryDescriptorPath: /workflows/torino/prepare_filters.wdl
+    name: torino_prepare_filters
+  - subclass: WDL
     primaryDescriptorPath: /workflows/torino/gene_matrices.wdl
     name: torino_gene_matrices
     otherFiles:
