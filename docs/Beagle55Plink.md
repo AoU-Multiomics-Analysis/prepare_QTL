@@ -1,7 +1,8 @@
 # Beagle 5.5
 
 Use [`Beagle55Plink`](../workflows/genotype/beagle55_plink.wdl) to phase one cohort across one or more autosomes in a single Terra submission.
-The workflow reads a tab-separated manifest and processes each chromosome separately.
+Terra requires two files, the PLINK manifest and the Beagle GRCh38 genetic map ZIP.
+The workflow processes each chromosome separately.
 Each chromosome uses all study samples in its PLINK files.
 By default the workflow returns a phased PLINK 2 file set for each chromosome, QC reports and logs.
 
@@ -20,12 +21,15 @@ Both options retain the individual chromosome PLINK files.
 2. Keep the header and one row per requested chromosome. For a pilot, keep only chromosome 22.
 3. Replace the paths with accessible `gs://` paths. Upload the TSV as a file.
 4. Set `Beagle55Plink.manifest` to the TSV path. See the [input example](../examples/genotype/Beagle55Plink.inputs.json).
-5. For the pooled GRCh38 analysis, set `Beagle55Plink.genetic_map_archive` to the uploaded [Beagle GRCh38 map ZIP](https://bochet.gcc.biostat.washington.edu/beagle/genetic_maps/plink.GRCh38.map.zip). Leave the ZIP compressed.
+5. Set `Beagle55Plink.genetic_map_archive` to the uploaded [Beagle GRCh38 map ZIP](https://bochet.gcc.biostat.washington.edu/beagle/genetic_maps/plink.GRCh38.map.zip). Leave the ZIP compressed.
 6. Leave out the reference panel to fill only gaps at study markers. Check the QC report for each chromosome.
 
 If you use a Terra data table, import the [cohort table example](../examples/genotype/Beagle55Plink.terra.tsv) with one row per submission.
 Use `beagle_cohort` as the entity type. Bind `manifest` to `this.manifest` and `genetic_map_archive` to `this.genetic_map_archive`.
 The manifest is a separate file. Its header starts with `chromosome`.
+
+Keep existing four-column manifests. If your previous manifest had a `genetic_map` column, remove it.
+Supply the map ZIP once through `genetic_map_archive`.
 
 ### File columns
 
@@ -41,23 +45,22 @@ Use paths with the matching file extensions. You can reuse a PSAM or a complete 
 PLINK selects the requested chromosome. Use sorted diploid data and unique individual IDs (IIDs).
 The workflow checks sample order within each row. Supply the same cohort for each row if the analysis requires it.
 
-The validation task checks the TSV and selects any requested archive members.
+The validation task checks the TSV and extracts one map per chromosome from the ZIP.
+It stops before the scatter if a requested map is missing, empty or duplicated.
+For example, chromosome 22 uses `no_chr_in_chrom_field/plink.chr22.GRCh38.map`.
+The workflow uses the numeric chromosome label from this map for the VCF and Beagle.
 Cromwell then localizes each PLINK, map and panel file as a typed WDL input.
 The validation task does not open the genotype paths. A valid TSV alone cannot establish access to those files.
 
-### Optional columns
+### Optional reference panel
 
-Append either or both columns. Use `.` for an absent value in a row.
-
-- **`genetic_map`** supplies a plain PLINK map for this chromosome. Omit the archive when you supply individual maps.
-  The four fields are chromosome, marker ID, genetic position in cM and physical position in bp. Omit the header.
-  The VCF uses the map label, such as `22` or `chr22`. The archive option selects the numeric GRCh38 maps by chromosome.
-  **If you omit both map options, Beagle uses 1 cM per Mb.** Supply the archive to reproduce the pooled map setting.
-- **`reference_panel`** supplies a phased `.bref3`, `.vcf`, `.vcf.gz` or `.vcf.bgz` file.
-  Use the same genome build, chromosome label, marker order and alleles as the study.
-  The panel must contain all study markers. The audit fails if Beagle drops a study marker.
-  Panel IDs can replace study IDs in the VCF and PVAR. Match records by position and alleles.
-  With a panel, Beagle can add markers. Set `output_vcf` to `true` for VCF dosage estimates and the `IMP` flag. The PLINK outputs contain hard calls.
+To use a reference panel, append a fifth column named `reference_panel`.
+Supply a phased `.bref3`, `.vcf`, `.vcf.gz` or `.vcf.bgz` file. Use `.` for rows without a panel.
+Use the same genome build, chromosome label, marker order and alleles as the study.
+The panel must contain all study markers. The audit fails if Beagle drops a study marker.
+Panel IDs can replace study IDs in the VCF and PVAR. Match records by position and alleles.
+With a panel, Beagle can add markers. Set `output_vcf` to `true` for VCF dosage estimates and the `IMP` flag.
+The PLINK outputs contain hard calls.
 
 ## Phasing and checks
 
