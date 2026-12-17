@@ -1,0 +1,9 @@
+{
+  "Beagle55.vcf": "gs://example-bucket/genotypes/chr22.vcf.bgz",
+  "Beagle55.genetic_map": "gs://example-bucket/maps/plink.chr22.GRCh38.map",
+  "Beagle55.chromosome": 22,
+  "Beagle55.threads": 8,
+  "Beagle55.memory_gb": 64,
+  "Beagle55.disk_gb": 200,
+  "Beagle55.seed": 41722
+}

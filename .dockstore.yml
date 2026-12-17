@@ -96,6 +96,9 @@ workflows:
   - subclass: WDL 
     primaryDescriptorPath: /workflows/genotype/prepare_VCF.wdl
     name: prepare_VCF
+  - subclass: WDL
+    primaryDescriptorPath: /workflows/genotype/beagle55.wdl
+    name: beagle55
   - subclass: WDL 
     primaryDescriptorPath: /workflows/genotype/calculateGenotypePCs.wdl
     name: calculateGenotypePCs

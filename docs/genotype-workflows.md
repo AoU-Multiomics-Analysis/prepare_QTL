@@ -4,6 +4,65 @@
 
 These WDL workflows prepare or summarize genotype data for downstream QTL analysis.
 
+## Beagle 5.5
+
+[`Beagle55`](../workflows/genotype/beagle55.wdl) phases the cohort together and fills
+missing diploid genotypes at existing sites. It uses [Beagle 5.5, build 27Feb25.75f](https://faculty.washington.edu/browning/beagle/beagle.html)
+with seed 41722. It uses no external reference panel. The
+[`impute=false` option](https://faculty.washington.edu/browning/beagle/beagle_5.5_17Dec24.pdf)
+disables imputation of reference-only markers. Beagle still fills missing GTs
+during phasing. The workflow adds no MAF or MAC filters.
+
+### Terra inputs
+
+Use one row per autosome in a Terra data table. Start with the
+[example inputs](../examples/genotype/beagle55.inputs.json) and replace the example paths.
+
+| Input | Requirement |
+|---|---|
+| `vcf` | One sorted autosome in a plain VCF, gzip VCF or BGZF VCF. Use `.vcf`, `.vcf.gz` or `.vcf.bgz`. Put GT first. Use diploid calls and represent missing genotypes as `./.`. |
+| `genetic_map` | A plain four-column PLINK map for the same chromosome and genome build. Columns are chromosome, marker, cM and base position. Omit the header. |
+| `chromosome` | Integer from 1 to 22. The contig names in the map and VCF must match exactly, including any `chr` prefix. |
+
+For GRCh38, extract the matching text file from the [Beagle genetic map archive](https://bochet.gcc.biostat.washington.edu/beagle/genetic_maps/plink.GRCh38.map.zip).
+Use the version with `chr` for a VCF with `chr22` and the version without it for `22`.
+Upload the selected map to accessible storage. No VCF index or JAR input is required.
+
+The default phase task requests 8 CPUs, 64 GiB RAM and 200 GB SSD. The Java
+heap uses 75% of the requested memory. The audit task requests 2 CPUs, 8 GiB
+RAM and the same disk size. These are starting values. Size the disk for both
+VCFs and check memory use on a representative chromosome before scaling up.
+
+### Outputs and interpretation
+
+| Output | Contents |
+|---|---|
+| `phased_vcf` | BGZF VCF with phased GT hard calls. Use the original VCF for input annotations and the original missingness pattern. |
+| `phased_index` | Tabix index. Localize this file beside the VCF for indexed queries. |
+| `beagle_log` | Beagle version, settings, sample and marker counts, iteration times and completion status. |
+| `qc` | One TSV row with sample and variant counts, observed heterozygotes, filled genotypes, newly assigned ALT carriers and flagged carriers. |
+| `overlaps` | One TSV row per flagged site. The file has only a header if no calls were flagged. |
+
+The audit checks sample order, coordinates, REF and ALT alleles, and all observed
+genotypes. It permits swaps of the two alleles. It rejects partial or haploid
+input genotypes, incomplete phasing, remaining missing calls, and changed
+observed allele pairs. It uses NumPy and pysam from a pinned BioContainer.
+Only Beagle performs phasing. This check cannot measure switch error or
+establish the accuracy of a filled genotype.
+
+The overlap report flags an imputed ALT on the same phased copy as an observed
+ALT when a simple deletion removes a base that the other record changes.
+It checks biallelic SNPs and simple left-anchored deletions. It skips the
+anchor base, insertions, symbolic alleles, multiallelic records and complex
+substitutions in this screen. All records still undergo the genotype check.
+The report counts each sample once per flagged site. Review these sites before
+fine-mapping. The workflow leaves all flagged calls in the output.
+
+The output has no posterior dosage or probability estimates. Use GT allele
+counts if the downstream analysis needs hard calls. The
+[GitHub Actions test](../.github/workflows/beagle55.yml) uses synthetic genotypes
+and runs both rendered task commands in the pinned images. It does not run Terra.
+
 ## `workflows/genotype/prepare_VCF.wdl`
 
 Comprehensive genotype preparation workflow for All of Us (AoU) data starting from a Hail MatrixTable.

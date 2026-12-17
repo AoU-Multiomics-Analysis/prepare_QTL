@@ -772,6 +772,7 @@ workflow_groups:
   - workflows/genotype/calculateAF.wdl
   - workflows/genotype/calculateGenotypePCs.wdl
   - workflows/genotype/prepare_VCF.wdl
+  - workflows/genotype/beagle55.wdl
   - workflows/genotype/calculateGenotypeDosage.wdl
   - workflows/genotype/convertVCF2Plink.wdl
   stages: []
