@@ -19,7 +19,8 @@ A missing call stays missing. The workflow does not phase or impute genotypes.
    The workflow adds the MAC and MAF thresholds automatically. Enter only the base name in the [example inputs](../examples/genotype/PhasedVcfToPlink.inputs.json).
 5. For a Terra data table, import the [example cohort table](../examples/genotype/PhasedVcfToPlink.terra.tsv).
    Use one row per cohort. Bind the three inputs to `this.manifest`, `this.sample_list` and `this.output_prefix`.
-6. Review the pilot QC and disk use before submitting the remaining chromosomes.
+6. For a Requester Pays source bucket, set `PhasedVcfToPlink.billing_project` to an authorized Google Cloud project ID.
+7. Check the pilot log for `source=gcs_stream`. Review the QC and disk use before submitting the remaining chromosomes.
 
 Use the phased output VCFs from your data release. Supply a tab-separated manifest with exactly two columns.
 
@@ -36,22 +37,42 @@ The workflow rejects duplicate sample requests, partial calls, unphased heterozy
 It accepts unphased homozygotes and complete missing calls. It uses GT hard calls and discards full-cohort INFO fields, dosages and other FORMAT fields.
 It assumes upstream variant and genotype QC is complete. It applies no additional FILTER, FT, GQ or depth rules.
 
-## Resources and filtering
+## Read chromosome VCFs from Cloud Storage
 
-Cromwell localizes the **entire source chromosome** to each subset task. Check access and workspace storage quotas.
-The task reads the file sequentially once with HTSlib through pysam. It selects the samples before reading records and needs no tabix index.
+By default, each chromosome task streams its source VCF from Google Cloud Storage (GCS) into pysam.
+It reads the header first, selects the matching samples and processes variants as the bytes arrive.
+The task transfers the entire compressed object. It needs no tabix index or full copy of the source on the task disk.
 The task writes an intermediate compressed VCF containing only retained sites and requested genotypes.
 Cromwell can retain intermediate files in the execution bucket.
 
+The VM service account needs read access to the object.
+The task obtains a short-lived access token from the VM metadata service. Do not supply credentials in the manifest.
+The reader selects one GCS object generation and checks the byte count. It verifies the MD5 checksum when GCS provides one.
+For compressed VCFs, it also checks the final BGZF block to detect truncated input.
+If a transfer stops, the reader can resume at the next byte of that generation. It makes up to four attempts.
+If the reader fails, the task fails even if pysam has processed some records.
+The transfer runs in parallel with one HTSlib decoder. This lets the decoder stop if a pipe closes inside a compressed block.
+
+The workflow uses [Cromwell optional localization](https://cromwell.readthedocs.io/en/latest/optimizations/FileLocalization/) only for the source VCF.
+The manifest, sample list and all downstream inputs still use normal localization.
+If Cromwell supplies a local file, the task reads that file and logs `source=local_file`.
+On a backend that always downloads inputs, set `stream_gcs=false` so the disk request includes the full source VCF.
+This setting also restores the previous download method if the VM cannot access the source directly.
+
+## Resources and filtering
+
 | Optional input | Default | Meaning |
 | --- | --- | --- |
+| `stream_gcs` | `true` | Stream the source VCF. Set to `false` to download it with Cromwell before extraction. |
+| `billing_project` | Empty | Project ID for [Requester Pays](https://cloud.google.com/storage/docs/requester-pays) requests from the streaming reader. |
 | `min_mac` | `1` | Minimum observed minor allele count, at least 1. |
 | `min_maf` | `0.0` | Minimum minor allele frequency, from 0 to 0.5. |
 | `include_thresholds_in_prefix` | `true` | Append `.macX.mafY` to the prefix. Set this to `false` to omit both labels without changing the filters. |
 | `threads` | `4` | Requested CPUs per subset or PLINK task. |
 | `extra_disk_gb` | `100` | Additional local SSD space in GB per chromosome task. Increase for large subsets. |
 
-The subset task requests 16 GiB of RAM and disk for the input sizes plus the extra space.
+The subset task requests 16 GiB of RAM. In streaming mode, it requests disk for the sample list plus `extra_disk_gb`.
+Allow enough space for the compressed subset VCF. With `stream_gcs=false`, the task also reserves space for the full source VCF.
 The PLINK task requests 8 GiB of RAM and disk for twice the subset VCF size, small inputs and extra space.
 Terra can run multiple chromosomes in parallel.
 
@@ -109,5 +130,6 @@ Site counts sum across chromosomes. Separate records at the same position count 
 
 To reconcile `input_sites`, sum the seven exclusion counts and `retained_sites`.
 The two recovery counts describe subsets and must be excluded from that sum.
-The [GitHub Actions smoke test](../.github/workflows/phased-vcf-to-plink.yml) checks localization and re-exports PLINK genotypes to verify phase and missingness.
+The [GitHub Actions smoke test](../.github/workflows/phased-vcf-to-plink.yml) simulates GCS responses, compares streaming and local results, and checks interrupted reads.
+It also checks localization and re-exports PLINK genotypes to verify phase and missingness.
 The complete workflow has not been tested on Terra.
