@@ -9,7 +9,8 @@ A missing call stays missing. The workflow does not phase or impute genotypes.
 
 ## Run on Terra
 
-1. Copy the [example manifest](../examples/genotype/PhasedVcfToPlink.manifest.tsv). Replace the VCF and index paths with accessible `gs://` paths.
+1. Copy the [example manifest](../examples/genotype/PhasedVcfToPlink.manifest.tsv). Replace the paths with accessible `gs://` paths.
+   Remove the `index` column if the indexes are next to the VCFs and use the standard filenames.
    For a pilot, keep the header and the chromosome 22 row.
 2. Prepare a [sample list](../examples/genotype/PhasedVcfToPlink.samples.txt). Use one exact VCF sample ID per line, without a header.
    For an existing PLINK cohort, use its IID column. Preserve leading zeros. The list sets the output sample order.
@@ -20,18 +21,19 @@ A missing call stays missing. The workflow does not phase or impute genotypes.
 5. For a Terra data table, import the [example cohort table](../examples/genotype/PhasedVcfToPlink.terra.tsv).
    Use one row per cohort. Bind the three inputs to `this.manifest`, `this.sample_list` and `this.output_prefix`.
 6. For a Requester Pays source bucket, set `PhasedVcfToPlink.billing_project` to an authorized Google Cloud project ID.
-7. For the indexed pilot, check the subset logs for `source=gcs_range`. Review QC, elapsed time, disk use and cost before you submit the remaining chromosomes.
+7. For the indexed pilot, check the `ValidateInputs` log for `mode=indexed` and the subset logs for `source=gcs_range`.
+   Review QC, elapsed time, disk use and cost before you submit the remaining chromosomes.
 
 ## Choose the manifest format
 
 Supply one tab-separated row per chromosome. Use the column names below in the order shown.
-Include the `index` column for all rows to run regions in parallel. For one extraction task per chromosome, omit the column from the header and all rows.
+Both two-column and three-column manifests now run regions in parallel by default.
 
 | Column | Requirements |
 | --- | --- |
 | `chromosome` | One row per autosome. Use `1` through `22` or `chr1` through `chr22`. The two forms refer to the same chromosome. |
-| `vcf` | Coordinate-sorted, single-chromosome VCF with diploid GT calls. Use `.vcf`, `.vcf.gz` or `.vcf.bgz`. Use BGZF for compressed files. |
-| `index` | Matching `.tbi` or `.csi` file for the exact BGZF-compressed `.vcf.gz` or `.vcf.bgz` object. Rebuild the index if you change or recompress the VCF. |
+| `vcf` | Coordinate-sorted, single-chromosome VCF with diploid GT calls. Streaming requires BGZF compression and a `.vcf.gz` or `.vcf.bgz` suffix. For an uncompressed `.vcf`, set `stream_gcs=false`. |
+| `index` | Optional path to the matching `.tbi` or `.csi` file. Omit this column or leave a cell empty to find the index automatically on GCS. Keep the final tab for an empty cell. |
 
 Supply the full sample list once. Each extraction task checks that list against the original VCF header before it reads variants.
 It skips absent IDs and preserves the requested order for all matching IDs. An ID absent from one chromosome can still appear in another.
@@ -44,12 +46,31 @@ It assumes upstream variant and genotype QC is complete. It applies no additiona
 
 ## Read chromosome VCFs from Cloud Storage
 
-| Manifest | `stream_gcs` | `chunk_size_mb` | Extraction |
+| `stream_gcs` | `chunk_size_mb` | Index check in `ValidateInputs` | Extraction |
 | --- | --- | --- | --- |
-| Three columns | `true` | Positive | Parallel indexed reads within each chromosome |
-| Two columns | `true` | Any valid value | One sequential stream per chromosome |
-| Three columns | `true` | `0` | One sequential stream per chromosome |
-| Either | `false` | Any valid value | Cromwell downloads the entire VCF once per chromosome |
+| `true` | Positive | Required | Parallel indexed reads within each chromosome |
+| `true` | `0` | Required | One sequential stream per chromosome |
+| `false` | Any valid value | Skipped | Cromwell downloads the entire VCF once per chromosome |
+
+### How validation finds indexes
+
+With `stream_gcs=true`, `ValidateInputs` checks each GCS index before any chromosome task starts.
+If the manifest supplies a path, the task checks only that path. Otherwise, for a VCF named `chr22.vcf.gz`, it checks `chr22.vcf.gz.tbi` first.
+It checks `chr22.vcf.gz.csi` only if the first object is absent. The same rule applies to `.vcf.bgz` files.
+
+The task checks [GCS object metadata](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get) for a nonzero size.
+A missing or empty index, a permission error or a persistent connection error stops validation for the entire manifest.
+Check the paths in the error message and the VM service account permissions.
+The workflow uses [Cromwell's volatile setting](https://cromwell.readthedocs.io/en/stable/optimizations/VolatileTasks/) on `ValidateInputs` to repeat the check on each run.
+
+For example, the original two-column chromosome 22 manifest produces this log line when validation finds a TBI index.
+
+```text
+stage=ValidateInputs chromosome=22 index_source=discovered index_type=tbi mode=indexed
+```
+
+For a local test with `stream_gcs=true`, supply the index path explicitly. Automatic discovery applies to GCS objects.
+Use an index built from the exact VCF. Rebuild it if you change or recompress the VCF.
 
 The VM service account needs read access to the VCF and any index.
 The task obtains a short-lived access token from the VM metadata service. Do not supply credentials in the manifest.
@@ -118,7 +139,7 @@ This setting also restores the previous download method if the VM cannot access 
 | --- | --- | --- |
 | `chunk_size_mb` | `10` | Integer region width in millions of bases. Set to `0` to disable region extraction. |
 | `stream_gcs` | `true` | Read from GCS. Set to `false` to disable region extraction and download each VCF once with Cromwell. |
-| `billing_project` | Empty | Project ID for [Requester Pays](https://cloud.google.com/storage/docs/requester-pays) requests from the streaming reader. |
+| `billing_project` | Empty | Project ID for [Requester Pays](https://cloud.google.com/storage/docs/requester-pays) index checks and streaming reads. |
 | `min_mac` | `1` | Minimum observed minor allele count, at least 1. |
 | `min_maf` | `0.0` | Minimum minor allele frequency, from 0 to 0.5. |
 | `include_thresholds_in_prefix` | `true` | Append `.macX.mafY` to the prefix. Set this to `false` to omit both labels without changing the filters. |

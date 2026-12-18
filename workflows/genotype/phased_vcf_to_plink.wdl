@@ -19,6 +19,7 @@ workflow PhasedVcfToPlink {
     input:
       manifest = manifest,
       sample_list = sample_list,
+      stream_gcs = stream_gcs, billing_project = billing_project,
       output_prefix = output_prefix,
       include_thresholds_in_prefix = include_thresholds_in_prefix,
       min_mac = min_mac, min_maf = min_maf,
@@ -38,7 +39,8 @@ workflow PhasedVcfToPlink {
     Int chromosome_length = grch38_lengths[chromosome_index]
     # Keep File inputs separate because Cromwell sets localization policy per input.
     File vcf = row[1]  # !FileCoercion
-    Boolean indexed = length(row) == 3 && stream_gcs && chunk_size_mb > 0
+    # ValidateInputs resolves every streaming index before scheduling any chromosomes.
+    Boolean indexed = stream_gcs && chunk_size_mb > 0
     if (indexed) {
       File index_file = row[2]  # !FileCoercion
       call PrepareRegions {
@@ -113,13 +115,13 @@ workflow PhasedVcfToPlink {
   }
 
   parameter_meta {
-    manifest: "TSV with chromosome and vcf columns. Add the index column for parallel regions."
+    manifest: "TSV with chromosome and vcf columns. Optional index paths override automatic .tbi and .csi lookup."
     sample_list: "One requested ID per line, without a header. Retain matching IDs in this order. Report absent IDs per chromosome."
     output_prefix: "Required base name for PLINK files, logs and reports. With the default filters, RNA.v9 gives RNA.v9.mac1.maf0.chr22.pgen."
     include_thresholds_in_prefix: "Append .macX.mafY using min_mac and min_maf. Set to false to use only the base name."
-    stream_gcs: "Stream GCS chromosome VCFs by default. Set false to have Cromwell download the entire source VCF before extraction."
-    chunk_size_mb: "Width in decimal megabases for indexed BGZF VCFs. Use zero for a single read per chromosome."
-    billing_project: "Optional Google Cloud project ID for streaming from Requester Pays buckets."
+    stream_gcs: "Require an index for every streamed BGZF VCF. Set false for one full download per chromosome without index lookup."
+    chunk_size_mb: "Region width in decimal megabases. Zero requests one sequential read. Streaming still requires an index."
+    billing_project: "Optional Google Cloud project ID for Requester Pays index checks and VCF reads."
     min_mac: "Minimum minor allele count in called subset genotypes. At least 1."
     min_maf: "Minimum minor allele frequency in called subset genotypes, from 0 to 0.5."
     extra_disk_gb: "Additional scratch space per chromosome task, beyond its localized input files."
@@ -130,6 +132,8 @@ task ValidateInputs {
   input {
     File manifest
     File sample_list
+    Boolean stream_gcs
+    String billing_project
     String output_prefix
     Int chunk_size_mb
     Boolean include_thresholds_in_prefix
@@ -139,30 +143,51 @@ task ValidateInputs {
     Int extra_disk_gb
   }
 
+  # A GCS index can change independently of the manifest. Repeat the lookup on each run.
+  meta {
+    volatile: true
+  }
+
   command <<<
     set -euo pipefail
     echo "stage=ValidateInputs start_time=$(date -u +%FT%TZ) dimensions=one_manifest,one_sample_list"
     manifest='~{sub(manifest, "'", "'\"'\"'")}'
     samples='~{sub(sample_list, "'", "'\"'\"'")}'
     output_prefix='~{sub(output_prefix, "'", "'\"'\"'")}'
+    billing='~{sub(billing_project, "'", "'\"'\"'")}'
     for path in "$manifest" "$samples"; do
       if [[ "$path" == *://* || ! -f "$path" || ! -s "$path" || ! -r "$path" ]]; then
         echo "ValidateInputs localization error. Check the manifest and sample list." >&2
         exit 1
       fi
     done
-    python3 - --manifest "$manifest" --samples "$samples" --output-prefix="$output_prefix" \
+    options=(--manifest "$manifest" --samples "$samples" --output-prefix="$output_prefix")
+    if ~{true="true" false="false" stream_gcs}; then
+      options+=(--stream-gcs)
+      if [[ -n "$billing" ]]; then
+        options+=(--billing-project="$billing")
+      fi
+    fi
+    python3 - "${options[@]}" \
       ~{true="--include-thresholds-in-prefix" false="" include_thresholds_in_prefix} \
       --min-mac ~{min_mac} --min-maf ~{min_maf} \
       --chunk-size-mb ~{chunk_size_mb} --threads ~{threads} --extra-disk-gb ~{extra_disk_gb} <<'PY'
     import argparse
+    from contextlib import closing
     from decimal import Decimal
+    from functools import lru_cache
+    import http.client
+    import json
     import re
+    import time
+    from urllib.parse import quote, urlencode
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--samples", required=True)
     parser.add_argument("--output-prefix", required=True)
+    parser.add_argument("--stream-gcs", action="store_true")
+    parser.add_argument("--billing-project")
     parser.add_argument("--include-thresholds-in-prefix", action="store_true")
     parser.add_argument("--min-mac", type=int, required=True)
     parser.add_argument("--min-maf", type=float, required=True)
@@ -188,8 +213,8 @@ task ValidateInputs {
     with open("prefix.txt", "w") as out:
         print(prefix, file=out)
 
-    seen = set()
-    with open(args.manifest, encoding="utf-8-sig") as src, open("rows.tsv", "w") as rows:
+    entries = {}
+    with open(args.manifest, encoding="utf-8-sig") as src:
         header = src.readline().rstrip("\r\n").split("\t")
         if header not in (["chromosome", "vcf"], ["chromosome", "vcf", "index"]):
             raise ValueError("Expected a TSV header with chromosome, vcf and optional index columns.")
@@ -198,20 +223,19 @@ task ValidateInputs {
             if len(fields) != len(header):
                 raise ValueError(f"Manifest line {line_no} does not match its header.")
             chrom = fields[0].removeprefix("chr")
-            if not re.fullmatch(r"[1-9]|1[0-9]|2[0-2]", chrom) or chrom in seen:
+            if not re.fullmatch(r"[1-9]|1[0-9]|2[0-2]", chrom) or chrom in entries:
                 raise ValueError(f"Manifest line {line_no} requires a unique autosome from 1 to 22.")
-            seen.add(chrom)
             path = fields[1]
             if (not re.fullmatch(r"(gs://[^/\s]+|)/[^\x00-\x1f]+", path) or path != path.strip()
                     or not path.endswith((".vcf.gz", ".vcf.bgz", ".vcf"))):
                 raise ValueError(f"Invalid VCF path on manifest line {line_no}.")
-            if len(fields) == 3:
-                index = fields[2]
-                if (not path.endswith((".vcf.gz", ".vcf.bgz")) or index != index.strip()
-                        or not re.fullmatch(r"(gs://[^/\s]+|)/[^\x00-\x1f]+\.(tbi|csi)", index)):
-                    raise ValueError(f"Expected a BGZF VCF and a .tbi or .csi index on manifest line {line_no}.")
-            print(chrom, *fields[1:], sep="\t", file=rows)
-    if not seen:
+            index = fields[2] if len(fields) == 3 else ""
+            if (args.stream_gcs or index) and not path.endswith((".vcf.gz", ".vcf.bgz")):
+                raise ValueError(f"Expected a BGZF VCF for indexed or streaming input on manifest line {line_no}.")
+            if index and (index != index.strip() or not re.fullmatch(r"(gs://[^/\s]+|)/[^\x00-\x1f]+\.(tbi|csi)", index)):
+                raise ValueError(f"Expected a .tbi or .csi index on manifest line {line_no}.")
+            entries[chrom] = (path, index)
+    if not entries:
         raise ValueError("Manifest has no chromosomes.")
 
     ids = set()
@@ -226,7 +250,79 @@ task ValidateInputs {
             print(iid, file=out)
     if not ids:
         raise ValueError("The sample list is empty.")
-    print(f"stage=ValidateInputs dimensions=chromosomes:{len(seen)},samples:{len(ids)}")
+    print(f"stage=ValidateInputs dimensions=chromosomes:{len(entries)},samples:{len(ids)}", flush=True)
+
+    def check_status(response, service):
+        if response.status == 200:
+            return
+        if response.status in (401, 408, 429) or 500 <= response.status < 600:
+            raise ConnectionError(f"{service} HTTP {response.status}")
+        raise RuntimeError(f"{service} HTTP {response.status}. Check task identity, object access and billing_project.")
+
+    @lru_cache(maxsize=1)
+    def access_token():
+        with closing(http.client.HTTPConnection("metadata.google.internal", timeout=10)) as vm:
+            vm.request("GET", "/computeMetadata/v1/instance/service-accounts/default/token",
+                       headers={"Metadata-Flavor": "Google"})
+            with closing(vm.getresponse()) as response:
+                check_status(response, "VM metadata")
+                return json.load(response)["access_token"]
+
+    def index_exists(uri):
+        # Query only object metadata. Cromwell localizes the selected File in PrepareRegions.
+        bucket, name = uri.removeprefix("gs://").split("/", 1)
+        query = {"fields": "size"}
+        if args.billing_project:
+            query["userProject"] = args.billing_project
+        path = f"/storage/v1/b/{quote(bucket, safe='')}/o/{quote(name, safe='')}?{urlencode(query)}"
+        for attempt in range(4):
+            try:
+                with closing(http.client.HTTPSConnection("storage.googleapis.com", timeout=30)) as gcs:
+                    gcs.request("GET", path, headers={"Authorization": "Bearer " + access_token()})
+                    with closing(gcs.getresponse()) as response:
+                        if response.status == 404:
+                            return False
+                        check_status(response, f"GCS index {uri}")
+                        if int(json.load(response)["size"]) <= 0:
+                            raise ValueError(f"Empty GCS index {uri}.")
+                        return True
+            except (OSError, http.client.HTTPException) as error:
+                access_token.cache_clear()
+                if attempt == 3:
+                    raise RuntimeError(f"Index lookup failed for {uri} after four attempts.") from error
+                print(f"stage=ValidateInputs index_lookup_retry={attempt+1}", flush=True)
+                time.sleep(2 ** attempt)
+
+    def resolve_index(chrom, path, index):
+        if not path.startswith("gs://"):
+            # A manifest path is not a localized input in this task.
+            if not index:
+                raise ValueError(f"Supply an explicit index for local chr{chrom} or set stream_gcs=false.")
+            return index
+        if index and not index.startswith("gs://"):
+            raise ValueError(f"Expected a gs:// index for the GCS VCF on chr{chrom}.")
+        candidates = [index] if index else [path + ".tbi", path + ".csi"]
+        for uri in candidates:
+            if index_exists(uri):
+                return uri
+        raise ValueError(f"No index found for chr{chrom}. Checked {' and '.join(candidates)}. "
+                         "Supply a matching index or set stream_gcs=false to download the full VCF.")
+
+    resolved = []
+    for chrom, (path, index) in entries.items():
+        if args.stream_gcs:
+            source = "manifest" if index else "discovered"
+            index = resolve_index(chrom, path, index)
+            mode = "indexed" if args.chunk_size_mb else "sequential"
+            print(f"stage=ValidateInputs chromosome={chrom} index_source={source} "
+                  f"index_type={index.rsplit('.', 1)[1]} mode={mode}", flush=True)
+            resolved.append([chrom, path, index])
+        else:
+            print(f"stage=ValidateInputs chromosome={chrom} mode=localized", flush=True)
+            resolved.append([chrom, path])
+    with open("rows.tsv", "w") as rows:
+        for fields in resolved:
+            print(*fields, sep="\t", file=rows)
     PY
     echo "stage=ValidateInputs outputs=rows.tsv,samples.txt,prefix.txt completion_time=$(date -u +%FT%TZ)"
   >>>

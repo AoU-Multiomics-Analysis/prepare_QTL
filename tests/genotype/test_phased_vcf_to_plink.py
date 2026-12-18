@@ -20,7 +20,9 @@ SMOKE = os.getenv("PHASED_VCF_SMOKE_TEST", "")
 PREFIX = "RNA.v9_A-1"
 RESOURCES = dict(threads=2, extra_disk_gb=50)
 DEFAULTS = dict(min_mac=1, min_maf=0.0, **RESOURCES)
-VALIDATION = dict(chunk_size_mb=10, output_prefix=PREFIX, include_thresholds_in_prefix=True, **DEFAULTS)
+# Keep unrelated validation tests offline. The discovery test enables streaming with mock GCS.
+VALIDATION = dict(chunk_size_mb=10, output_prefix=PREFIX, include_thresholds_in_prefix=True,
+                  stream_gcs=False, billing_project="", **DEFAULTS)
 
 
 def mock_gcs():
@@ -31,7 +33,7 @@ def mock_gcs():
     from io import BytesIO
     import json
     from pathlib import Path
-    from urllib.parse import parse_qs, urlsplit
+    from urllib.parse import parse_qs, quote, unquote, urlsplit
 
     case = Path.cwd().name
 
@@ -48,13 +50,34 @@ def mock_gcs():
 
     def getresponse(self):
         if self.host == "metadata.google.internal":
+            assert case not in ("index_disabled", "index_bad_ids")
             assert self.url.path == "/computeMetadata/v1/instance/service-accounts/default/token"
             assert self.sent["metadata-flavor"] == "Google"
             return response(b'{"access_token":"fake-test-token","expires_in":3600}')
         assert isinstance(self, http.client.HTTPSConnection) and self.host == "storage.googleapis.com"
         assert self.sent["authorization"] == "Bearer fake-test-token"
-        assert self.url.path.endswith("/b/source-bucket/o/dir%27%20%24%28touch%20BAD%29%2Fchr22.vcf.bgz")
         query = parse_qs(self.url.query)
+        if case.startswith("index_"):
+            expected = {"fields": ["size"]}
+            if case == "index_mixed":
+                expected["userProject"] = ["test-project"]
+            assert query == expected, query
+            prefix, bucket, sep, name = self.url.path.rsplit("/", 3)
+            assert prefix == "/storage/v1/b" and sep == "o" and name == quote(unquote(name), safe="")
+            uri = f"gs://{bucket}/{unquote(name)}"
+            with open("probes.txt", "a") as f:
+                print(uri, file=f)
+            if case == "index_denied":
+                return response(b"forbidden", 403)
+            if case == "index_retry" and not Path("retried").exists():
+                Path("retried").touch()
+                return response(b"unavailable", 503)
+            if case == "index_empty":
+                return response(b'{"size":"0"}')
+            if uri.endswith(("chr22.vcf.gz.tbi", "chr2.vcf.bgz.csi", "custom.csi")):
+                return response(b'{"size":"256"}')
+            return response(b"missing", 404)
+        assert self.url.path.endswith("/b/source-bucket/o/dir%27%20%24%28touch%20BAD%29%2Fchr22.vcf.bgz")
         bill = case == "resume" or case.startswith("range_")
         assert query.get("userProject") == (["test-project"] if bill else None)
         if case == "denied":
@@ -213,6 +236,7 @@ class PhasedVcfTests(unittest.TestCase):
                 check_scope(child)
 
         check_scope(wf)
+        self.assertEqual(str(self.tasks["ValidateInputs"].meta["volatile"]).lower(), "true")
         self.assertEqual(wf.name, "PhasedVcfToPlink")
         self.assertEqual({d.name for d in wf.inputs if not d.expr}, {"manifest", "sample_list", "output_prefix"})
         self.assertEqual({d.name: str(d.type) for d in wf.outputs},
@@ -246,7 +270,8 @@ class PhasedVcfTests(unittest.TestCase):
                 if isinstance(block, (WDL.Tree.Scatter, WDL.Tree.Conditional)):
                     calls.update({c.name: c for c in block.body if isinstance(c, WDL.Tree.Call)})
             calls.update({c.name: c for c in self.workflow.body if isinstance(c, WDL.Tree.Call)})
-            for key in ("output_prefix", "include_thresholds_in_prefix", "min_mac", "min_maf"):
+            for key in ("output_prefix", "include_thresholds_in_prefix", "min_mac", "min_maf",
+                        "stream_gcs", "billing_project"):
                 self.assertEqual(str(calls["ValidateInputs"].inputs[key]), key)
             for name in ("MakePlink", "CollectQc"):
                 self.assertEqual(str(calls[name].inputs["output_prefix"]), "ValidateInputs.file_prefix")
@@ -256,15 +281,11 @@ class PhasedVcfTests(unittest.TestCase):
             self.assertEqual(str(calls["SubsetPhasedVcf"].inputs["index_file"]), "part_index")
             self.assertEqual(str(calls["GatherRegions"].inputs["vcfs"]), "SubsetPhasedVcf.subset_vcf")
             self.assertEqual(str(calls["PrepareRegions"].inputs["index_file"]), "index_file")
-            self.assertTrue(all(row[2] == row[1] + ".tbi" for row in rows))
+            self.assertTrue(all(len(row) == 2 for row in rows))  # Download mode discards unused indexes.
             use_index, = [d for d in scatter.body if isinstance(d, WDL.Tree.Decl) and d.name == "indexed"]
-            for stream, width, row, expected in [
-                (True, 10, rows[0], True), (False, 10, rows[0], False),
-                (True, 0, rows[0], False), (True, 10, rows[0][:2], False),
-            ]:
+            for stream, width, expected in [(True, 10, True), (False, 10, False), (True, 0, False)]:
                 env = WDL.Env.Bindings().bind("stream_gcs", WDL.Value.Boolean(stream))
                 env = env.bind("chunk_size_mb", WDL.Value.Int(width))
-                env = env.bind("row", WDL.Value.from_json(WDL.Type.Array(WDL.Type.String()), row))
                 self.assertIs(use_index.expr.eval(env, WDL.StdLib.Base("1.0")).value, expected)
             self.assertEqual(str(qc.inputs["selected_lists"]), selected)
             self.assertEqual(str(qc.inputs["sample_list"]), "ValidateInputs.samples")
@@ -275,6 +296,62 @@ class PhasedVcfTests(unittest.TestCase):
                 value = vcf.expr.eval(env, WDL.StdLib.Base("1.0")).coerce(vcf.type)
                 self.assertEqual(value.value, row[1])
                 self.assertTrue(value.value.startswith("gs://"))
+
+    def test_validate_gcs_indexes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "mock").mkdir()
+            (root / "mock/sitecustomize.py").write_text(inspect.getsource(mock_gcs) + "\nmock_gcs()\n")
+
+            def check(case, tsv, probes, *, rows=None, errors=(), ids="A\n", **settings):
+                work = root / ("index_" + case)
+                work.mkdir()
+                manifest, samples = work / "manifest.tsv", work / "ids.txt"
+                manifest.write_text(tsv)
+                samples.write_text(ids)
+                result = self.run_task("ValidateInputs", root, work, manifest=manifest, sample_list=samples,
+                                       **{**VALIDATION, "stream_gcs": True, **settings})
+                logs = result.stdout + result.stderr
+                self.assertNotIn("fake-test-token", logs)
+                probe_file = work / "probes.txt"
+                self.assertEqual(probe_file.read_text().splitlines() if probe_file.exists() else [], probes, logs)
+                if errors:
+                    self.assertNotEqual(result.returncode, 0, logs)
+                    self.assertNotIn("completion_time=", logs)
+                    self.assertFalse((work / "rows.tsv").exists())
+                    for error in errors:
+                        self.assertIn(error, logs)
+                else:
+                    self.assertEqual(result.returncode, 0, logs)
+                    self.assertEqual((work / "rows.tsv").read_text().splitlines(), rows)
+                    return logs
+
+            vcf = "gs://source-bucket/dir' $(touch BAD)/chr22.vcf.gz"
+            second = "gs://source-bucket/chr2.vcf.bgz"
+            custom = "gs://index-bucket/other/custom.csi"
+            two = f"chromosome\tvcf\nchr22\t{vcf}\n"
+            three = f"chromosome\tvcf\tindex\n22\t{vcf}\t"
+            logs = check("auto", two, [vcf + ".tbi"], rows=[f"22\t{vcf}\t{vcf}.tbi"])
+            self.assertIn("chromosome=22 index_source=discovered index_type=tbi mode=indexed", logs)
+            check("retry", two, [vcf + ".tbi"] * 2, rows=[f"22\t{vcf}\t{vcf}.tbi"])
+            check("mixed", three + f"{custom}\n2\t{second}\t\n", [custom, second + ".tbi", second + ".csi"],
+                  billing_project="test-project", rows=[f"22\t{vcf}\t{custom}", f"2\t{second}\t{second}.csi"])
+            check("disabled", two, [], stream_gcs=False, rows=[f"22\t{vcf}"])
+            check("disabled_mixed", three + f"{custom}\n2\t{second}\t\n", [], stream_gcs=False,
+                  rows=[f"22\t{vcf}", f"2\t{second}"])
+            check("bad_ids", two, [], ids="A\nA\n", errors=["Duplicate sample"])
+            check("denied", two, [vcf + ".tbi"], errors=["HTTP 403"])
+            check("empty", two, [vcf + ".tbi"], errors=["index"])
+            missing = "gs://source-bucket/absent.vcf.gz"
+            candidates = [missing + ".tbi", missing + ".csi"]
+            check("missing", two.replace(vcf, missing), candidates, errors=candidates)
+            check("missing_second", two + f"2\t{missing}\n", [vcf + ".tbi", *candidates],
+                  errors=["chr2", *candidates])
+            check("zero_width", two.replace(vcf, missing), candidates, errors=candidates, chunk_size_mb=0)
+            # An explicit path is authoritative, even when a conventional TBI exists.
+            check("explicit_missing", three + candidates[0] + "\n", [candidates[0]], errors=[candidates[0]])
+            check("uncompressed", two.replace(vcf, "gs://source-bucket/chr22.vcf"), [], errors=["BGZF"])
+            check("local", two.replace(vcf, "/data/chr22.vcf.gz"), [], errors=["index"])
 
     def test_streaming_contract(self):
         wf = self.workflow
