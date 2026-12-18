@@ -69,6 +69,7 @@ workflow TorinoGeneMatrices {
                 input:
                     chromosome = chromosome,
                     tracks = selected_track,
+                    bigwig_profile = PlanMatrices.bigwig_profile,
                     sample_list = PlanMatrices.sample_list,
                     batch_index = b,
                     samples_per_batch = samples_per_batch,
@@ -124,17 +125,18 @@ workflow TorinoGeneMatrices {
         Array[File] batch_filter_stats = flatten(MergeGeneMatrices.batch_stats)
         Array[File] fit_archives = flatten(FactorizeGenes.fits)
         File sample_order = PlanMatrices.sample_list
+        Array[File] coverage_settings = MergeGeneMatrices.coverage_settings
         Array[File] filter_stats = MergeGeneMatrices.stats
         Array[File] excluded_genes = MergeGeneMatrices.excluded
         Array[File] masked_regions = MergeGeneMatrices.masked
     }
 
     parameter_meta {
-        manifest: "Terra sample TSV in matrix row order. Include an entity ID or sample_id and the Step 2 gene_rows column. Omit gene_rows to use bigwig and summary."
+        manifest: "Terra TSV with an entity ID or sample_id and Step 2 gene_rows. Alternatively supply summary with bigwig (pooled) or strand_bigwigs (paired tracks)."
         gene_table: "Use the existing genes.tsv from TorinoPrepareGenes. Use the same table as the row archives and filter plan."
         chromosomes: "Omit to process all chromosomes in gene table order. Supply unique names from the table in the desired output order to select a subset."
         filter_plan: "Use TorinoPrepareFilters.filter_plan with the same gene table and flank. Step 3 may use a subset of the expression cohort."
-        min_counts: "Positive minimum number of 5-prime ends per gene in one sample after masking."
+        min_counts: "Positive minimum per gene and sample after masking. Use the number of 5′ ends for five_prime or the sum of per-base depths for depth."
         min_samples_pct: "Percentage of manifest samples that must reach min_counts. Enter 3 for 3%. The required count rounds up across all batches."
         samples_per_batch: "Maximum number of samples per chromosome batch."
         genes_per_batch: "Maximum number of CSVs to stage at once inside a build or merge task."
@@ -225,10 +227,10 @@ task ReadManifest {
                 ids = [key for key in ("v9_samples_id", "sample_id") if key in header]
             if len(ids) != 1:
                 fail("supply one Terra entity ID column, v9_samples_id or sample_id")
-            field = "gene_rows" if "gene_rows" in header else "bigwig"
-            if field == "bigwig" and not {"bigwig", "summary"}.issubset(header):
-                fail("supply gene_rows or both bigwig and summary")
-            print(f"Reading {field} in {ids[0]} order", flush=True)
+            use_rows = "gene_rows" in header
+            if not use_rows and ("summary" not in header or not {"bigwig", "strand_bigwigs"}.intersection(header)):
+                fail("supply gene_rows or a bigwig/strand_bigwigs column with summary")
+            print(f"Reading {'gene rows' if use_rows else 'bigWigs'} in {ids[0]} order", flush=True)
             for row in reader:
                 line = reader.line_num
                 if None in row or None in row.values():
@@ -238,6 +240,12 @@ task ReadManifest {
                     fail(f"row {line}: invalid or duplicate sample ID")
                 samples.add(sample)
                 print(sample, file=order)
+                field = "gene_rows"
+                if not use_rows:
+                    fields = [k for k in ("bigwig", "strand_bigwigs") if row.get(k) not in (None, "", "[]")]
+                    if len(fields) != 1:
+                        fail(f"row {line}: supply exactly one of bigwig or strand_bigwigs")
+                    field = fields[0]
                 for uri in files(row[field], field, line):
                     name = uri.rsplit("/", 1)[-1]
                     suffix = name[len(sample):]
@@ -245,7 +253,7 @@ task ReadManifest {
                     if not name.startswith(sample) or not re.fullmatch(pattern, suffix):
                         fail(f"row {line}: {field} filename does not match {sample}")
                     tracks.append(f"{uri}\t{name}\n")
-                if field == "bigwig":
+                if field != "gene_rows":
                     summary, = files(row["summary"], "summary", line)
                     if summary.rsplit("/", 1)[-1] != sample + ".coverage.tsv":
                         fail(f"row {line}: summary filename does not match {sample}")
@@ -353,30 +361,49 @@ task PlanMatrices {
         def coverage_owners(paths, samples):
             expected = set(samples)
             owners = {}
+            profiles = set()
+            old_header = ["sample_id", "chromosome", "filename", "bases", "read_ends"]
+            new_header = old_header[:4] + ["counts", "coverage_mode", "strandedness",
+                                           "remove_secondary", "remove_supplementary", "strand"]
             for path in paths:
                 with path.open(newline="") as handle:
                     reader = csv.reader(handle, delimiter="\t")
-                    if next(reader, None) != ["sample_id", "chromosome", "filename", "bases", "read_ends"]:
+                    header = next(reader, None)
+                    if header not in (old_header, new_header):
                         raise SystemExit(f"Invalid coverage summary header in {path.name}")
                     owner = None
                     for row in reader:
-                        if len(row) != 5:
+                        if len(row) != len(header):
                             raise SystemExit(f"Invalid coverage summary row in {path.name}")
-                        sample, scope, name, _, _ = row
+                        sample, scope, name = row[:3]
                         if owner is None:
                             owner = sample
                         if sample != owner or sample not in expected:
                             raise SystemExit(f"Coverage summary {path.name} has unexpected sample {sample}")
-                        filename = sample + ".bw" if scope == "*" else f"{sample}.{scope}.bw"
+                        if header == old_header:
+                            profiles.add("five_prime:unstranded:false:false")
+                            filename = sample + ".bw" if scope == "*" else f"{sample}.{scope}.bw"
+                            strand = "."
+                        else:
+                            mode, library, secondary, supplementary, strand = row[5:]
+                            if (scope != "*" or mode not in ("five_prime", "depth")
+                                    or library not in ("unstranded", "rf", "fr")
+                                    or any(x not in ("true", "false") for x in (secondary, supplementary))
+                                    or strand not in ((".",) if library == "unstranded" else ("+", "-"))):
+                                raise SystemExit(f"Invalid coverage settings in {path.name}")
+                            profiles.add(":".join(row[5:9]))
+                            filename = sample + {".": "", "+": ".plus", "-": ".minus"}[strand] + ".bw"
                         if not scope or name != filename:
                             raise SystemExit(f"Coverage summary {path.name} has inconsistent filename {name}")
                         if name in owners:
                             raise SystemExit(f"Duplicate coverage summary entry for {name}")
-                        owners[name] = (sample, scope)
+                        owners[name] = (sample, scope, strand)
                     if owner is None:
                         raise SystemExit(f"Empty coverage summary {path.name}")
                     expected.remove(owner)
-            return owners
+            if len(profiles) != 1:
+                raise SystemExit("Mixed coverage settings in bigWig summaries")
+            return owners, profiles.pop()
 
         parser = argparse.ArgumentParser()
         parser.add_argument("--genes-per-archive", type=int, required=True)
@@ -412,7 +439,7 @@ task PlanMatrices {
         if args.min_counts < 1 or not pct.is_finite() or not 0 < pct <= 100:
             raise SystemExit("Set min_counts > 0 and 0 < min_samples_pct <= 100")
         required_samples = math.ceil(pct * len(samples) / 100)
-        print(f"Require >= {args.min_counts} ends after masking in >= {required_samples} "
+        print(f"Require >= {args.min_counts} counts after masking in >= {required_samples} "
               f"of {len(samples)} matrix samples ({pct}%)", flush=True)
         chroms = select_chromosomes(args.gene_table, args.chromosomes, args.chromosome_count)
         print("Selected chromosomes: " + ", ".join(chroms), flush=True)
@@ -423,7 +450,7 @@ task PlanMatrices {
                 raise SystemExit("Supply one File per sample in coverage_summaries when using bigwigs")
             if len(set(paths)) != len(paths):
                 raise SystemExit("Duplicate coverage summary file")
-            owners = coverage_owners([readable(p) for p in paths], samples)
+            owners, profile = coverage_owners([readable(p) for p in paths], samples)
             lookup = {}
             for i, name in enumerate(tracks):
                 if name not in owners:
@@ -433,18 +460,22 @@ task PlanMatrices {
             if args.summary_count:
                 raise SystemExit("Omit coverage_summaries when using gene_rows")
             lookup = {name: i for i, name in enumerate(tracks)}
+            profile = "rows"
 
+        Path("bigwig_profile.txt").write_text(profile + "\n")
+        strands = ["+", "-"] if args.bigwig_count and profile.split(":")[1] != "unstranded" else ["."]
         indices = []
         for chrom in chroms:
             row = []
             for sample in samples:
-                candidates = ([(sample, "*"), (sample, chrom)] if args.bigwig_count
-                              else [f"{sample}.{chrom}.rows.zip"])
-                matches = [lookup[key] for key in candidates if key in lookup]
-                if len(matches) != 1:
-                    raise SystemExit(f"Expected one track for {sample} on {chrom}, found {len(matches)}")
-                row.append(matches[0])
-            step = args.samples_per_batch
+                for strand in strands:
+                    candidates = ([(sample, "*", strand), (sample, chrom, strand)] if args.bigwig_count
+                                  else [f"{sample}.{chrom}.rows.zip"])
+                    matches = [lookup[key] for key in candidates if key in lookup]
+                    if len(matches) != 1:
+                        raise SystemExit(f"Expected one track for {sample} on {chrom} strand {strand}, found {len(matches)}")
+                    row.append(matches[0])
+            step = args.samples_per_batch * len(strands)
             indices.append([row[n:n + step] for n in range(0, len(row), step)])
 
         Path("samples.txt").write_text("\n".join(samples) + "\n")
@@ -456,11 +487,12 @@ task PlanMatrices {
         print(f"dimensions={len(samples)}_samples,{len(chroms)}_chromosomes,{len(tracks)}_files")
         print(f"Planned {len(indices[0])} sample batches per chromosome")
         PY
-        echo "stage=PlanMatrices completion_time=$(date -u +%FT%TZ) outputs=samples.txt,chromosomes.txt,required_samples.txt,indices.json"
+        echo "stage=PlanMatrices completion_time=$(date -u +%FT%TZ) outputs=samples.txt,chromosomes.txt,required_samples.txt,indices.json,bigwig_profile.txt"
     >>>
 
     output {
         File sample_list = "samples.txt"
+        String bigwig_profile = read_string("bigwig_profile.txt")
         Array[String] selected_chromosomes = read_lines("chromosomes.txt")
         Int required_samples = read_int("required_samples.txt")
         Array[Array[Array[Int]]] track_indices = read_json("indices.json")
@@ -478,6 +510,7 @@ task BuildGeneMatrices {
     input {
         String chromosome
         Array[File] tracks
+        String bigwig_profile = "five_prime:unstranded:false:false"
         File sample_list
         Int batch_index = 0
         Int samples_per_batch = 100
@@ -497,6 +530,7 @@ task BuildGeneMatrices {
         python3 - \
             --chromosome '~{sub(chromosome, "'", "'\"'\"'")}' \
             --tracks '~{write_lines(tracks)}' \
+            --bigwig-profile '~{sub(bigwig_profile, "'", "'\"'\"'")}' \
             --filter-plan '~{sub(filter_plan, "'", "'\"'\"'")}' \
             --min-counts ~{min_counts} \
             --sample-list '~{sub(sample_list, "'", "'\"'\"'")}' \
@@ -540,10 +574,14 @@ task BuildGeneMatrices {
             with zipfile.ZipFile(path) as z:
                 if len(z.filelist) != len(expected) or set(z.namelist()) != expected:
                     raise SystemExit(f"Missing, unexpected or duplicate gene rows in {path.name}")
-                version, owner, ref, size, padding, signature = z.read("metadata.tsv").decode().rstrip("\n").split("\t")
-                if (version, owner, ref, padding, signature) != ("v1", sample, chrom, str(flank), digest):
+                version, owner, ref, size, padding, signature, *settings = z.read("metadata.tsv").decode().rstrip("\n").split("\t")
+                if (owner, ref, padding, signature) != (sample, chrom, str(flank), digest):
                     raise SystemExit(f"Sample, chromosome, gene table or flank mismatch in {path.name}")
-                return int(size)
+                if version == "v1" and not settings:
+                    return int(size), "five_prime:unstranded:false:false"
+                if version != "v2" or len(settings) != 4:
+                    raise SystemExit(f"Invalid coverage metadata in {path.name}")
+                return int(size), ":".join(settings)
 
         def saved_row(z, sample, gid, width):
             row = z.read(gid + ".csv")
@@ -557,7 +595,9 @@ task BuildGeneMatrices {
         def load_plan(path, chrom, cohort, flank, digest, selected):
             with zipfile.ZipFile(path) as z:
                 manifest = json.loads(z.read("manifest.json"))
-                if (manifest["version"] != 1 or manifest["flank_bp"] != flank
+                stranded = manifest.get("stranded", False)
+                if (type(stranded) is not bool or manifest["version"] != (2 if stranded else 1)
+                        or manifest["flank_bp"] != flank
                         or manifest["gene_table_sha256"].get(chrom) != digest):
                     raise SystemExit(f"Incompatible filter plan for {chrom}. Check flank and gene table.")
                 ids = manifest.get("sample_ids")
@@ -572,7 +612,7 @@ task BuildGeneMatrices {
                 rules = json.loads(z.read(chrom + ".json"))
             if set(rules) != {row[0] for row in selected}:
                 raise SystemExit(f"Missing or extra genes in filter plan for {chrom}")
-            return rules
+            return rules, stranded
 
         def retained_spans(rule, left, right, end_with_flank):
             # The plan uses genomic coordinates. Only the track knows the chromosome end.
@@ -609,6 +649,7 @@ task BuildGeneMatrices {
         parser = argparse.ArgumentParser()
         parser.add_argument("--chromosome", required=True)
         parser.add_argument("--tracks", type=readable, required=True)
+        parser.add_argument("--bigwig-profile", required=True)
         parser.add_argument("--filter-plan", type=readable, required=True)
         parser.add_argument("--min-counts", type=int, required=True)
         parser.add_argument("--sample-list", type=readable, required=True)
@@ -631,7 +672,9 @@ task BuildGeneMatrices {
         if args.min_counts < 1:
             raise SystemExit("min_counts must be positive")
         paths = [readable(line) for line in args.tracks.read_text().splitlines()]
-        if not samples or len(paths) != len(samples) or len(set(cohort)) != len(cohort):
+        use_rows = bool(paths) and paths[0].name.endswith(".rows.zip")
+        per_sample = 1 if use_rows or ":unstranded:" in args.bigwig_profile else 2
+        if not samples or len(paths) != per_sample * len(samples) or len(set(cohort)) != len(cohort):
             raise SystemExit("Expected one coverage file per unique sample ID")
         print(f"{chrom}: samples {first_sample + 1}-{first_sample + len(samples)} of {len(cohort)}", flush=True)
         selected = []
@@ -651,24 +694,42 @@ task BuildGeneMatrices {
             raise SystemExit(f"No genes on {chrom}")
 
         # Keep the full gene table for ZIP validation, even for excluded targets.
-        rules = load_plan(args.filter_plan, chrom, cohort, args.flank_bp, digest.hexdigest(), selected)
-        print(f"Applying masks before counting samples with >= {args.min_counts} read ends", flush=True)
-        use_rows = paths[0].name.endswith(".rows.zip")
+        rules, stranded = load_plan(args.filter_plan, chrom, cohort, args.flank_bp, digest.hexdigest(), selected)
+        print(f"Applying masks before counting samples with >= {args.min_counts} counts", flush=True)
         print("Checking gene row archives" if use_rows else "Checking bigWigs", flush=True)
         length = None
-        for sample, path in zip(samples, paths):
-            if use_rows and path.name == f"{sample}.{chrom}.rows.zip":
-                size = check_archive(path, sample, chrom, args.flank_bp, digest.hexdigest(), expected)
-            elif not use_rows and path.name in (sample + ".bw", f"{sample}.{chrom}.bw"):
+        profile = None
+        sources = {}
+        for i, path in enumerate(paths):
+            sample = samples[i // per_sample]
+            side = ("+", "-")[i % 2] if per_sample == 2 else "."
+            if use_rows:
+                if path.name != f"{sample}.{chrom}.rows.zip":
+                    raise SystemExit(f"Unexpected track for {sample} on {chrom}: {path.name}")
+                size, settings = check_archive(path, sample, chrom, args.flank_bp, digest.hexdigest(), expected)
+            else:
+                settings = args.bigwig_profile
+                names = (sample + ".bw", f"{sample}.{chrom}.bw")
+                if per_sample == 2:
+                    names = (sample + (".plus.bw" if side == "+" else ".minus.bw"),)
+                if path.name not in names:
+                    raise SystemExit(f"Unexpected track for {sample} on {chrom}: {path.name}")
                 with pyBigWig.open(str(path)) as bw:
-                    if path.name == f"{sample}.{chrom}.bw" and set(bw.chroms()) != {chrom}:
+                    if per_sample == 1 and path.name == f"{sample}.{chrom}.bw" and set(bw.chroms()) != {chrom}:
                         raise SystemExit(f"Expected only {chrom} in split track {path.name}")
                     size = bw.chroms(chrom)
-            else:
-                raise SystemExit(f"Unexpected track for {sample} on {chrom}: {path.name}")
+            if not re.fullmatch(r"(five_prime|depth):(unstranded|rf|fr):(true|false):(true|false)", settings):
+                raise SystemExit(f"Invalid coverage settings in {path.name}")
+            if profile is not None and profile != settings:
+                raise SystemExit(f"Mixed coverage settings in sample batch at {path.name}")
+            profile = settings
+            if stranded != (settings.split(":")[1] != "unstranded"):
+                raise SystemExit(f"Strand setting mismatch for {path.name}. Check stranded in TorinoPrepareFilters.")
+            sources.setdefault(sample, {})[side] = path
             if not size or size < 1 or (length is not None and size != length):
                 raise SystemExit(f"Missing or inconsistent {chrom} length in {path.name}")
             length = size
+        print(f"coverage_profile={profile}", flush=True)
 
         genes = []
         spans = {}
@@ -702,7 +763,7 @@ task BuildGeneMatrices {
                 with tempfile.TemporaryDirectory(dir=".") as tmp:
                     with ExitStack() as stack:
                         writers = []
-                        for gid, _, _, _, _, left, right in batch:
+                        for gid, _, strand, _, _, left, right in batch:
                             path = Path(tmp) / (gid + ".csv.gz")
                             out = stack.enter_context(gzip.GzipFile(path, "wb", compresslevel=1, mtime=0))
                             if args.batch_index == 0:
@@ -711,10 +772,13 @@ task BuildGeneMatrices {
                                     for first in range(lo, hi, 16384):
                                         out.write("".join(f",{label}:{p}" for p in range(first, min(first+16384, hi))).encode())
                                 out.write(b"\n")
-                            writers.append((out, gid, left, right))
-                        for sample, path in zip(samples, paths):
-                            with (zipfile.ZipFile(path) if use_rows else pyBigWig.open(str(path))) as source:
-                                for out, gid, left, right in writers:
+                            writers.append((out, gid, strand if per_sample == 2 else ".", left, right))
+                        for sample, files in sources.items():
+                            with ExitStack() as opened:
+                                handles = {k: opened.enter_context(zipfile.ZipFile(p) if use_rows else pyBigWig.open(str(p)))
+                                           for k, p in files.items()}
+                                for out, gid, side, left, right in writers:
+                                    source = handles[side]
                                     row = (saved_row(source, sample, gid, right - left) if use_rows else
                                            bigwig_row(source, sample, chrom, left, right))
                                     row = apply_mask(row, sample, left, spans[gid], rules[gid]["mask"],
@@ -728,7 +792,7 @@ task BuildGeneMatrices {
                         print(gid, symbol, chrom, strand, start, end, left, right, width,
                               len(cohort), name, sep="\t", file=index)
             # Report counts for the final merge. Never drop a gene on a batch-local sample count.
-            report = dict(min_counts=args.min_counts, rules=rules, counts=totals)
+            report = dict(min_counts=args.min_counts, rules=rules, counts=totals, coverage_profile=profile)
             archive.writestr("filter.json", json.dumps(report, separators=(",", ":")),
                              compress_type=zipfile.ZIP_DEFLATED)
             index.flush()
@@ -845,6 +909,7 @@ task MergeGeneMatrices {
 
         reference = None
         rules = None
+        profile = None
         totals = {gid: [0, 0, 0] for gid in rows}
         for b, path in enumerate(blocks):
             with zipfile.ZipFile(path) as block:
@@ -858,6 +923,9 @@ task MergeGeneMatrices {
                         or digest != signature or batch != str(b) or ids != samples[b*step:(b+1)*step]):
                     raise SystemExit(f"Incompatible or out-of-order sample block {b} on {chrom}")
                 report = json.loads(block.read("filter.json"))
+                if profile is not None and report["coverage_profile"] != profile:
+                    raise SystemExit(f"Mixed coverage settings in sample block {b} on {chrom}")
+                profile = report["coverage_profile"]
                 if rules is None:
                     rules = report["rules"]
                     if {gid for gid, r in rules.items() if r["status"] == "candidate"} != set(rows):
@@ -874,7 +942,12 @@ task MergeGeneMatrices {
                         totals[gid][i] += value
         print(f"dimensions={chrom},{len(blocks)}_blocks,{len(samples)}_samples,{len(names)}_genes", flush=True)
 
-        print(f"Keeping genes with >= {args.min_counts} ends in >= {args.required_samples} "
+        print(f"coverage_profile={profile}")
+        with open(chrom + ".coverage_settings.tsv", "w") as settings:
+            print("chromosome", "coverage_mode", "strandedness", "remove_secondary",
+                  "remove_supplementary", "min_counts", sep="\t", file=settings)
+            print(chrom, *profile.split(":"), args.min_counts, sep="\t", file=settings)
+        print(f"Keeping genes with >= {args.min_counts} counts in >= {args.required_samples} "
               f"of {len(samples)} samples after masking")
         kept = {}
         stats_header = ("gene_id", "status", "exon_basis", "masked_bases", "reference_bases",
@@ -948,6 +1021,7 @@ task MergeGeneMatrices {
         Array[File] archives = glob("*.filtered_matrices.tar")
         Array[File] indexes = glob("*.filtered.genes.tsv")
         Array[File] batch_stats = glob("*.batch_stats.tsv")
+        File coverage_settings = "~{chromosome}.coverage_settings.tsv"
         File stats = "~{chromosome}.filter_stats.tsv"
         File excluded = "~{chromosome}.excluded_genes.tsv"
         File masked = "~{chromosome}.masked_regions.bed.gz"

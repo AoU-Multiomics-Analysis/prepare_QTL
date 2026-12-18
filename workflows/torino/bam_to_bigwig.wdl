@@ -6,6 +6,10 @@ workflow TorinoBamToBigWig {
         String sample_id
         File bam
         File gene_table
+        String coverage_mode = "five_prime"
+        String strandedness = "unstranded"
+        Boolean remove_secondary = false
+        Boolean remove_supplementary = false
         Int flank_bp = 50
         Int memory_gb = 8
         Int extra_disk_gb = 30
@@ -17,6 +21,10 @@ workflow TorinoBamToBigWig {
             sample_id = sample_id,
             bam = bam,
             gene_table = gene_table,
+            coverage_mode = coverage_mode,
+            strandedness = strandedness,
+            remove_secondary = remove_secondary,
+            remove_supplementary = remove_supplementary,
             flank_bp = flank_bp,
             memory_gb = memory_gb,
             extra_disk_gb = extra_disk_gb,
@@ -24,7 +32,8 @@ workflow TorinoBamToBigWig {
     }
 
     output {
-        File bigwig = CountReadEnds.bigwig
+        File? bigwig = CountReadEnds.bigwig
+        Array[File] strand_bigwigs = CountReadEnds.strand_bigwigs
         Array[File] gene_rows = CountReadEnds.gene_rows
         File summary = CountReadEnds.summary
     }
@@ -32,7 +41,11 @@ workflow TorinoBamToBigWig {
     parameter_meta {
         sample_id: "Unique sample identifier for the output filenames."
         bam: "Coordinate-sorted RNA-seq BAM for one sample. No index is required."
-        gene_table: "Use the same genes.tsv for all samples. Each chromosome in the table gets a gene-row ZIP. The bigWig covers all BAM references."
+        gene_table: "Use the same genes.tsv for all samples. Each chromosome in the table gets a gene-row ZIP. Each bigWig covers all BAM references."
+        coverage_mode: "five_prime counts one aligned 5′ end per read. depth counts each covered reference base, skipping introns and deletions."
+        strandedness: "unstranded pools both strands. For paired reads, use rf if read 1 is antisense, or fr if read 1 is sense. Set stranded=true in TorinoPrepareFilters for rf or fr."
+        remove_secondary: "Exclude secondary alignments (SAM flag 0x100)."
+        remove_supplementary: "Exclude supplementary alignments (SAM flag 0x800). Independent of remove_secondary."
         flank_bp: "Bases on each side of each gene. Use the same value in TorinoGeneMatrices."
         extra_disk_gb: "Workspace for the temporary bedGraph and output files, in addition to the BAM size."
     }
@@ -43,6 +56,10 @@ task CountReadEnds {
         String sample_id
         File bam
         File gene_table
+        String coverage_mode = "five_prime"
+        String strandedness = "unstranded"
+        Boolean remove_secondary = false
+        Boolean remove_supplementary = false
         Int flank_bp
         Int memory_gb
         Int extra_disk_gb
@@ -67,9 +84,26 @@ task CountReadEnds {
             exit 1
         fi
 
+        mode='~{sub(coverage_mode, "'", "'\"'\"'")}'
+        library='~{sub(strandedness, "'", "'\"'\"'")}'
+        secondary=~{true="true" false="false" remove_secondary}
+        supplementary=~{true="true" false="false" remove_supplementary}
+        case "$mode" in
+            five_prime) option=-5 ;;
+            depth) option=-split ;;
+            *) echo "Invalid coverage_mode. Use five_prime or depth." >&2; exit 1 ;;
+        esac
+        case "$library" in
+            unstranded|rf|fr) ;;
+            *) echo "Invalid strandedness. Use unstranded, rf or fr." >&2; exit 1 ;;
+        esac
+        exclude=4  # unmapped
+        if "$secondary"; then exclude=$((exclude | 256)); fi
+        if "$supplementary"; then exclude=$((exclude | 2048)); fi
+        echo "coverage_mode=$mode strandedness=$library remove_secondary=$secondary remove_supplementary=$supplementary"
         echo "Checking BAM header and gene table"
         samtools quickcheck -v "$bam"
-        mkdir tracks rows windows
+        mkdir tracks strands rows windows
         python3 - --bam "$bam" --gene-table "$table" --flank-bp ~{flank_bp} <<'PY'
         import argparse
         import hashlib
@@ -112,10 +146,10 @@ task CountReadEnds {
             with open(f"windows/{chrom}.tsv", "w") as out:
                 print(hashlib.sha256("".join(lines).encode()).hexdigest(), args.flank_bp, sep="\t", file=out)
                 for line in lines:
-                    _, start, end, gid, *_ = line.split("\t")
+                    _, start, end, gid, _, strand = line.rstrip("\n").split("\t")
                     left = max(0, int(start) - args.flank_bp)
                     right = min(sizes[chrom], int(end) + args.flank_bp)
-                    print(gid, left, right, sep="\t", file=out)
+                    print(gid, left, right, strand, sep="\t", file=out)
         print(f"Selected {len(seen)} genes for {len(by_chrom)} chromosomes")
         PY
 
@@ -145,29 +179,65 @@ task CountReadEnds {
                 parts[chrom].unlink()
         PY
 
-        echo "Counting 5-prime alignment ends with BEDTools and ordering bedGraph blocks by reference name"
-        # BEDTools can return success after a BAM read error. With pipefail,
-        # samtools makes a decode error fatal without filtering any alignments.
-        samtools view -u "$bam" | bedtools genomecov -5 -bga -ibam stdin |
-            python3 order_bedgraph.py > all.bedGraph
-
-        echo "Converting bedGraph to bigWig and checking coverage"
-        bedGraphToBigWig all.bedGraph chrom.sizes "tracks/$sample.bw"
-        python3 - --sample-id "$sample" <<'PY'
+        make_track() {
+            local name="$1"
+            shift
+            # samtools and pipefail make BAM decode errors fatal.
+            samtools view -u -F "$exclude" "$@" "$bam" |
+                bedtools genomecov "$option" -bga -ibam stdin |
+                python3 order_bedgraph.py > all.bedGraph
+            echo "Converting bedGraph to bigWig $name"
+            bedGraphToBigWig all.bedGraph chrom.sizes "$name"
+        }
+        if [[ "$mode" == five_prime ]]; then
+            echo "Counting 5-prime alignment ends"
+        else
+            echo "Counting aligned bases with split coverage"
+        fi
+        if [[ "$library" == unstranded ]]; then
+            make_track "tracks/$sample.bw"
+        else
+            # Require exactly one mate ID on each retained alignment. An
+            # unmapped mate is OK if the mapped read has a valid mate ID.
+            invalid=$(samtools view -c -F "$exclude" -e '!(flag & 1) || (flag & 192) == 0 || (flag & 192) == 192' "$bam")
+            if [[ "$invalid" != 0 ]]; then
+                echo "Stranded counts require paired reads with one mate ID. Invalid alignments: $invalid" >&2
+                exit 1
+            fi
+            # Select by the mapped read's mate ID and alignment direction.
+            # BEDTools -du fails to flip read 2 if its mate is unmapped.
+            # Filtering leaves each original 5′ coordinate intact.
+            reverse_first='((flag & 64) && (flag & 16)) || ((flag & 128) && !(flag & 16))'
+            if [[ "$library" == rf ]]; then
+                plus="$reverse_first"
+                minus="!($reverse_first)"
+            else
+                plus="!($reverse_first)"
+                minus="$reverse_first"
+            fi
+            make_track "strands/$sample.plus.bw" -e "$plus"
+            make_track "strands/$sample.minus.bw" -e "$minus"
+        fi
+        python3 - --sample-id "$sample" --mode "$mode" --library "$library" \
+            --remove-secondary "$secondary" --remove-supplementary "$supplementary" <<'PY'
         import argparse
+        from contextlib import ExitStack
         from pathlib import Path
         import zipfile
         import pyBigWig
 
-        def save_rows(bw, sample, chrom, length, windows):
+        def save_rows(tracks, sample, chrom, length, windows):
             print(f"Extracting gene rows for {sample} on {chrom}", flush=True)
             path = f"rows/{sample}.{chrom}.rows.zip"
             with windows.open() as genes, zipfile.ZipFile(path, "w") as archive:
                 digest, flank = next(genes).strip().split("\t")
-                meta = f"v1\t{sample}\t{chrom}\t{length}\t{flank}\t{digest}\n"
-                archive.writestr(zipfile.ZipInfo("metadata.tsv"), meta)
+                meta = ["v1" if legacy else "v2", sample, chrom, str(length), flank, digest]
+                if not legacy:
+                    meta.extend(profile)
+                archive.writestr(zipfile.ZipInfo("metadata.tsv"), "\t".join(meta) + "\n")
                 for line in genes:
-                    gid, left, right = line.split("\t")
+                    gid, left, right, strand = line.rstrip("\n").split("\t")
+                    bw = tracks["." if "." in tracks else strand]
                     start, end = int(left), int(right)
                     row = bytearray(sample.encode())
                     cursor = start
@@ -185,25 +255,44 @@ task CountReadEnds {
 
         parser = argparse.ArgumentParser()
         parser.add_argument("--sample-id", required=True)
+        parser.add_argument("--mode", required=True)
+        parser.add_argument("--library", required=True)
+        parser.add_argument("--remove-secondary", required=True)
+        parser.add_argument("--remove-supplementary", required=True)
         args = parser.parse_args()
+        profile = [args.mode, args.library, args.remove_secondary, args.remove_supplementary]
+        legacy = profile == ["five_prime", "unstranded", "false", "false"]
         with open("chrom.sizes") as handle:
             sizes = {name: int(size) for name, size in map(str.split, handle)}
-        name = args.sample_id + ".bw"
-        with pyBigWig.open("tracks/" + name) as bw:
-            header = bw.header()
-            if bw.chroms() != sizes or header["nBasesCovered"] != sum(sizes.values()):
-                raise SystemExit(f"Incomplete bigWig coverage in {name}")
+        files = {".": Path("tracks", args.sample_id + ".bw")}
+        if args.library != "unstranded":
+            files = {"+": Path("strands", args.sample_id + ".plus.bw"),
+                     "-": Path("strands", args.sample_id + ".minus.bw")}
+        with ExitStack() as stack, open(args.sample_id + ".coverage.tsv", "w") as out:
+            columns = ["sample_id", "chromosome", "filename", "bases", "read_ends" if legacy else "counts"]
+            if not legacy:
+                columns.extend(["coverage_mode", "strandedness", "remove_secondary", "remove_supplementary", "strand"])
+            print(*columns, sep="\t", file=out)
+            tracks = {}
+            for strand, path in files.items():
+                bw = stack.enter_context(pyBigWig.open(str(path)))
+                header = bw.header()
+                if bw.chroms() != sizes or header["nBasesCovered"] != sum(sizes.values()):
+                    raise SystemExit(f"Incomplete bigWig coverage in {path.name}")
+                tracks[strand] = bw
+                row = [args.sample_id, "*", path.name, header["nBasesCovered"], header["sumData"]]
+                if not legacy:
+                    row.extend(profile + [strand])
+                print(*row, sep="\t", file=out)
             for windows in sorted(Path("windows").glob("*.tsv")):
-                save_rows(bw, args.sample_id, windows.stem, sizes[windows.stem], windows)
-        with open(args.sample_id + ".coverage.tsv", "w") as out:
-            print("sample_id", "chromosome", "filename", "bases", "read_ends", sep="\t", file=out)
-            print(args.sample_id, "*", name, header["nBasesCovered"], header["sumData"], sep="\t", file=out)
+                save_rows(tracks, args.sample_id, windows.stem, sizes[windows.stem], windows)
         PY
-        echo "stage=CountReadEnds completion_time=$(date -u +%FT%TZ) outputs=tracks/$sample.bw,rows/*.rows.zip,$sample.coverage.tsv"
+        echo "stage=CountReadEnds completion_time=$(date -u +%FT%TZ) outputs=tracks/*.bw,strands/*.bw,rows/*.rows.zip,$sample.coverage.tsv"
     >>>
 
     output {
-        File bigwig = "tracks/~{sample_id}.bw"
+        File? bigwig = "tracks/~{sample_id}.bw"
+        Array[File] strand_bigwigs = glob("strands/*.bw")
         Array[File] gene_rows = glob("rows/*.rows.zip")
         File summary = "~{sample_id}.coverage.tsv"
     }

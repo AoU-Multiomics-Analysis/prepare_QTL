@@ -13,7 +13,7 @@ implementation modules.
 | `expression/` | RNA-SeQC aggregation and expression-QTL preparation. |
 | `proteomics/` | Olink normalization and protein-QTL preparation. |
 | `splicing/` | Splicing-QTL preparation. |
-| `torino/` | Gene selection, sample 5′ read counts, cohort filter plans, batched matrices and Torino factorization. |
+| `torino/` | Gene selection, 5′ read counts or depth, strand-aware cohort filter plans, batched matrices and Torino factorization. |
 | `methylation/` | Per-sample processing, cohort aggregation, connectivity analysis, annotation, and methylation-QTL outputs. |
 | `phenotype_pc_qtl/` | Genetic association scan of existing phenotype PCs using an external tensorQTL image. |
 | `genotype/` | VCF preparation, PLINK conversion, genotype PCs, allele frequencies, and dosage extraction. |
@@ -36,7 +36,7 @@ The independent `common/ExportRegenie.wdl` helper can export an existing BED.
 | Proteomics | `proteomics/normalize_pQTL.wdl`, `proteomics/prepare_pQTL.wdl` | Normalize Olink data and prepare protein QTL phenotypes. |
 | Splicing | `splicing/prepare_sQTL.wdl` | Prepare splice QTL phenotypes. |
 | Torino | [`torino/prepare_genes.wdl`](torino/prepare_genes.wdl) | Select gene spans from a GTF once for the cohort. See the [Terra guide](torino/README.md). |
-| Torino | [`torino/bam_to_bigwig.wdl`](torino/bam_to_bigwig.wdl) | Use one sample BAM and the shared gene table to write one genome-wide bigWig and a gene-row ZIP for each chromosome in the table. |
+| Torino | [`torino/bam_to_bigwig.wdl`](torino/bam_to_bigwig.wdl) | Use one sample BAM and the shared gene table to write a pooled bigWig or two transcript-strand bigWigs and a gene-row ZIP for each chromosome in the table. |
 | Torino | [`torino/prepare_filters.wdl`](torino/prepare_filters.wdl) | Prepare candidate genes and position masks once per cohort. Use the Step 1 gene table, the full GTF and the RNA-SeQC 2 gene TPM matrix. |
 | Torino | [`torino/gene_matrices.wdl`](torino/gene_matrices.wdl) | Supply the Terra manifest, Step 1 gene table, Step 2b `filter_plan`, `min_counts` and `min_samples_pct`. Write up to `genes_per_archive` retained genes per TAR. Set `factorization_k` and `factorization_image` to fit one batch per job. |
 | Torino | [`torino/factorization.wdl`](torino/factorization.wdl) | Fit each retained gene in one Step 3 batch archive. Select genes with `gene_ids` or omit it to fit all genes. See the task logs for time per gene. |
