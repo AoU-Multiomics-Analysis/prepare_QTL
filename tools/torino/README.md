@@ -1,10 +1,10 @@
 # Torino factorization pilot
 
-The [Step 4 task](../../workflows/torino/factorization.wdl) reads one filtered chromosome archive from Step 3. It fits each selected gene once across all eligible samples. It does not require genotypes or junctions.
+The [Step 4 task](../../workflows/torino/factorization.wdl) reads one filtered matrix archive from Step 3. It fits each selected gene once across all eligible samples. It does not require genotypes or junctions.
 
 ## Inputs
 
-Use the chromosome archive, gene index, filter statistics and sample order from the same Step 3 run. Give the exact versioned gene ID from the index. Repeat `--gene-id` to select more genes from that chromosome. For the CLI, use `--all-genes` to fit all retained genes. In WDL, omit `gene_ids` for the same behavior.
+Use a matrix archive, its matching gene index and `batch_filter_stats` file, and the shared sample order from Step 3. Give the exact versioned gene ID from the index. Repeat `--gene-id` to select more genes from that archive. For the CLI, use `--all-genes` to fit all retained genes. In WDL, omit `gene_ids` for the same behavior.
 
 Set `--min-counts` to the Step 3 value. The script checks the number of eligible samples and the total count after masking. The Step 3 files do not record the threshold itself. A different threshold can give the same eligible count.
 
@@ -14,7 +14,7 @@ Choose `--k` and `--seed` explicitly. The example uses two factors and seed 1 fo
 python3 tools/torino/factorize.py \
   --matrix-archive chr1.filtered_matrices.tar \
   --gene-index chr1.filtered.genes.tsv \
-  --filter-stats chr1.filter_stats.tsv \
+  --filter-stats chr1.batch_stats.tsv \
   --sample-order samples.txt \
   --gene-id G.2 --min-counts 100 --k 2 --seed 1 \
   --out-dir pilot-fits
@@ -62,10 +62,10 @@ python3 tests/torino/smoke_factorization.py
 TORINO_HOME="$PWD/tools/torino" Rscript --vanilla tests/torino/smoke_binning.R
 ```
 
-The smoke test uses the Step 3 WDL task commands and the [Torino 0.2.0 solver](https://github.com/cfbuenabadn/torino/tree/b9b430a44bd5f3beb0cd6441b9325e9ef3b88ca2) on synthetic data. It checks three sample batches, a masked interval, exact IDs and a sample below the threshold. The image build also tests a 60,007-position matrix with a gap and a partial final bin. The local test used Python 3.11 and R 4.3.1. The R script also uses optparse, dplyr, tibble and readr. See [tested package versions](pilot-packages.tsv) for the upstream pins. The dependency `smashrgen` needs the package named `mr.ash`.
+The smoke test uses the Step 3 WDL task commands and the [Torino 0.2.0 solver](https://github.com/cfbuenabadn/torino/tree/b9b430a44bd5f3beb0cd6441b9325e9ef3b88ca2) on synthetic data. It checks one fit job from two gene archives, three sample batches, a mask, exact IDs and a sample below the threshold. The image build also tests a 60,007-position matrix with a gap and a partial final bin. The local test used Python 3.11 and R 4.3.1. The R script also uses optparse, dplyr, tibble and readr. See [tested package versions](pilot-packages.tsv) for the upstream pins. The dependency `smashrgen` needs the package named `mr.ash`.
 
 ## Scope
 
 Use selected, short genes for the pilot. Long genes can require substantial memory even after binning. Measure memory before choosing larger genes or the number of genes per job. Keep all eligible samples together for each gene.
 
-See the [Terra guide](../../workflows/torino/README.md#step-4-fit-torino-factors-for-one-chromosome) for input selection, timing logs and task imports. The model fit does not assign transcript structures or test QTL associations.
+See the [Terra guide](../../workflows/torino/README.md#step-4-fit-torino-factors-for-one-saved-archive) for input selection, timing logs and task imports. The model fit does not assign transcript structures or test QTL associations.

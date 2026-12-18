@@ -8,8 +8,6 @@ import subprocess
 import tarfile
 from unittest.mock import patch
 
-import WDL
-
 import numpy as np
 
 from torino_test_support import run_task
@@ -22,11 +20,14 @@ def smoke(image):
     case = FilteredAggregationTests()
     case.setUp()
     try:
-        # Fit one versioned gene. Mask two positions, leaving 126 columns.
-        case.paths[TABLE].write_text("chr1\t0\t128\tG.2\tG\t+\n")
+        # Two output batches. Fit the first and check that it needs no other matrix.
+        case.paths[TABLE].write_text("chr1\t0\t128\tG.2\tG\t+\nchr1\t128\t256\tH.1\tH\t+\n")
         case.digest = hashlib.sha256(case.paths[TABLE].read_bytes()).hexdigest()
-        case.rules = {"G.2": dict(status="candidate", reference_bases=126,
-                                  overlap_bases=0, mask=[[63, 65]])}
+        case.rules = {
+            gid: dict(status="candidate", reference_bases=126,
+                      overlap_bases=0, mask=[[start + 63, start + 65]])
+            for gid, start in [("G.2", 0), ("H.1", 128)]
+        }
         case.plan()
         rng = np.random.default_rng(110)
         a = np.repeat([17, 2, 6], 42)
@@ -35,30 +36,33 @@ def smoke(image):
             x = rng.poisson(w * a + (1 - w) * a[::-1]).tolist()
             if i == 4:
                 x = [0] * 126
-            track(case.paths[uri], {"chr1": x[:63] + [500, 500] + x[63:]})
-        step3 = case.merge(12, case.bigwigs)
+            track(case.paths[uri], {"chr1": (x[:63] + [500, 500] + x[63:]) * 2})
+        step3 = case.merge(12, case.bigwigs, genes_per_archive=1)
         work = case.base / "fit"
         work.mkdir()
-        task, = WDL.load(str(ROOT / "workflows/torino/factorization.wdl")).tasks
-        files = {"matrix_archive": step3 / "chr1.filtered_matrices.tar",
-                 "gene_index": step3 / "chr1.filtered.genes.tsv",
-                 "filter_stats": step3 / "chr1.filter_stats.tsv",
+        call = case.doc.workflow.get_node("call-FactorizeGenes")
+        batch = "chr1.batch-000001."
+        files = {"matrix_archive": step3 / (batch + "filtered_matrices.tar"),
+                 "gene_index": step3 / (batch + "filtered.genes.tsv"),
+                 "filter_stats": step3 / (batch + "batch_stats.tsv"),
                  "sample_order": case.paths[SAMPLES]}
         inputs = {name: "gs://fixture/step3/" + path.name for name, path in files.items()}
         paths = {inputs[name]: path for name, path in files.items()}
-        inputs.update(min_counts=100, k=2, seed=1, gene_ids=["G.2"], docker_image=image or "local:test")
+        inputs.update(min_counts=100, k=2, seed=1, gene_ids=None,
+                      output_prefix=batch, docker_image=image or "local:test")
         with patch.dict(os.environ, TORINO_DOCKER_TEST="1" if image else "0",
                         TORINO_HOME=str(ROOT / "tools/torino")):
-            run = run_task(task, inputs, paths, work, mount=case.base)
+            run = run_task(call.callee, inputs, paths, work, mount=case.base)
         print(run.stdout, run.stderr, flush=True)
         assert run.returncode == 0
         timing, = [line for line in run.stderr.splitlines() if "solver_seconds=" in line]
         fields = dict(item.split("=", 1) for item in timing.split())
         assert fields["gene_id"] == "G.2" and fields["n_eligible"] == "30"
+        assert fields["bin_width"] == "1" and fields["n_bins"] == "126"
         assert 0 <= float(fields["solver_seconds"]) <= float(fields["gene_seconds"])
         out = work / "checked"
         out.mkdir()
-        with tarfile.open(work / "fits.tar") as archive:
+        with tarfile.open(work / (batch + "fits.tar")) as archive:
             members = [m for m in archive if m.isfile()]
             assert sorted(Path(m.name).name for m in members) == ["G.2.rds", "G.2.usage.tsv"]
             for member in members:
@@ -85,7 +89,7 @@ def smoke(image):
                     identical(fit$samples, obj$sample_order[-5]), obj$min_counts == 100L,
                     obj$seed == 1L, obj$k == 2L)
         """], check=True, cwd=out)
-        print("Passed. Three Step 3 batches, 31 samples, 30 eligible, 126 retained positions, K=2.")
+        print("Passed. Three sample batches, two matrix archives, one fit job, 31 samples, 30 eligible, 126 retained positions, K=2.")
     finally:
         case.doCleanups()
 

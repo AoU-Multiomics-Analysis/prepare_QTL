@@ -24,6 +24,7 @@ GENES = "gs://plan/genes.tsv"
 SAMPLES = "gs://plan/samples.txt"
 MANIFEST = "gs://cohort/v9_samples.tsv"
 PLAN = "gs://plan/torino.filters.zip"
+IMAGE = "ghcr.io/aou-multiomics-analysis/prepare_qtl@sha256:" + "a" * 64
 HEADER = "sample_id\tchromosome\tfilename\tbases\tread_ends\n"
 ANNOTATION = """## GTF
 chr1\tGT\tgene\t8\t10\t.\t-\t.\tgene_id "G2"; gene_name "SAME"; gene_biotype "protein_coding";
@@ -98,7 +99,7 @@ class MatrixTests(unittest.TestCase):
             self.prepare(gene_biotypes)
         values = dict(gene_table=GENES, chromosomes=None, sample_ids=["B", "A.1"],
                       track_names=self.names, bigwig_count=len(self.names),
-                      min_counts=1, min_samples_pct=20.0)
+                      min_counts=1, min_samples_pct=20.0, factorization_k=None)
         values.update(overrides)
         values.setdefault("coverage_summaries", self.summaries if values["bigwig_count"] else [])
         work = self.run_stage("PlanMatrices", values, fail=fail, missing=missing)
@@ -263,16 +264,81 @@ class MatrixTests(unittest.TestCase):
         chrom = "chr1.matrices.alt"
         env = WDL.Env.Bindings().bind("chromosome", WDL.Value.String(chrom))
         env = env.bind("batch_index", WDL.Value.Int(1))
-        expected = {"BuildGeneMatrices": f"{chrom}.batch-1.matrices.zip",
-                    "MergeGeneMatrices": f"{chrom}.filtered_matrices.tar"}
-        for task, name in expected.items():
-            output = next(d for d in self.tasks[task].outputs if d.name == "archive")
-            self.assertEqual(str(output.type), "File")
-            self.assertEqual(output.expr.eval(env, WDL.StdLib.TaskOutputs("1.0")).value, name)
+        stdlib = WDL.StdLib.TaskOutputs("1.0")
+        output = next(d for d in self.tasks["BuildGeneMatrices"].outputs if d.name == "archive")
+        self.assertEqual(str(output.type), "File")
+        self.assertEqual(output.expr.eval(env, stdlib).value, f"{chrom}.batch-1.matrices.zip")
+
+        # Discover actual cloud files with the declared output globs.
+        def discover(pattern):
+            return WDL.Value.Array(WDL.Type.File(), [
+                WDL.Value.File("gs://merge/glob/" + p.name) for p in sorted(self.base.glob(pattern.value))])
+
+        stdlib.glob = WDL.StdLib.StaticFunction(
+            "glob", [WDL.Type.String()], WDL.Type.Array(WDL.Type.File()), discover)
+        outputs = {d.name: d for d in self.tasks["MergeGeneMatrices"].outputs}
+        suffixes = dict(archives="filtered_matrices.tar", indexes="filtered.genes.tsv", batch_stats="batch_stats.tsv")
+        prefixes = [f"{chrom}.batch-{i:06d}" for i in (1, 2)]
+        (self.base / f"{chrom}.filter_stats.tsv").touch()
+        for prefix in reversed(prefixes):
+            for suffix in suffixes.values():
+                (self.base / f"{prefix}.{suffix}").touch()
+        for field, suffix in suffixes.items():
+            self.assertEqual(str(outputs[field].type), "Array[File]")
+            self.assertEqual(outputs[field].expr.eval(env, stdlib).json,
+                             [f"gs://merge/glob/{prefix}.{suffix}" for prefix in prefixes])
+
+    def test_factorization_scatter_resolves_missing_rank_before_the_scatter(self):
+        workflow = self.doc.workflow
+        call = workflow.get_node("call-FactorizeGenes")
+        stdlib = WDL.StdLib.Base("1.0")
+        # Cromwell treats an omitted optional input in a nested scatter as required.
+        # Only the workflow-level declaration can read factorization_k here.
+        rank = workflow.get_node("decl-fit_k")
+        env = WDL.Env.Bindings().bind("factorization_k", WDL.Value.Null())
+        self.assertEqual(rank.expr.eval(env, stdlib).value, 0)
+        image = workflow.get_node("decl-fit_image")
+        self.assertEqual(image.expr.eval(env.bind("factorization_image", WDL.Value.Null()), stdlib).value, "")
+        ref = image.expr.eval(env.bind("factorization_image", WDL.Value.String(IMAGE)), stdlib)
+        self.assertEqual(ref.value, IMAGE)
+        env = WDL.Env.Bindings().bind("min_counts", WDL.Value.Int(71)).bind("fit_image", ref)
+        env = env.bind("PlanMatrices.sample_list", WDL.Value.File(SAMPLES))
+        files = {}
+        for field, source, suffix in [
+            ("matrix_archive", "archives", "filtered_matrices.tar"),
+            ("gene_index", "indexes", "filtered.genes.tsv"),
+            ("filter_stats", "batch_stats", "batch_stats.tsv"),
+        ]:
+            files[field] = [f"gs://merge/chr21.batch-{i:06d}.{suffix}" for i in (1, 2)]
+            env = env.bind("MergeGeneMatrices." + source,
+                           WDL.Value.Array(WDL.Type.File(), [WDL.Value.File(x) for x in files[field]]))
+        self.assertEqual(call.parent.expr.eval(env.bind("fit_k", WDL.Value.Int(0)), stdlib).json, [])
+        env = env.bind("fit_k", WDL.Value.Int(3))
+        self.assertEqual(call.parent.expr.eval(env, stdlib).json, [0, 1])
+        for i in (0, 1):
+            job = env.bind(call.parent.variable, WDL.Value.Int(i))
+            for name, expected in files.items():
+                value = call.inputs[name].eval(job, stdlib)
+                self.assertIsInstance(value, WDL.Value.File)
+                self.assertEqual(value.value, expected[i])
+            for name, expected in dict(sample_order=SAMPLES, k=3, min_counts=71, docker_image=IMAGE,
+                                       output_prefix=f"chr21.batch-{i + 1:06d}.").items():
+                self.assertEqual(call.inputs[name].eval(job, stdlib).json, expected)
+
+    def test_require_image_digest_only_when_fitting(self):
+        self.plan()
+        for image in ["", "torino:latest", IMAGE[:-1], IMAGE + "'$(touch INJECTED)"]:
+            self.plan(factorization_k=2, factorization_image=image, fail="factorization_image")
+        self.plan(factorization_k=2, factorization_image=IMAGE)
 
     def test_batch_size_must_be_positive(self):
+        self.plan(genes_per_archive=1, factorization_k=2, factorization_image=IMAGE)
+        blocks = self.blocks("chr1", 100)
         for size in [0, -1]:
             self.plan(samples_per_batch=size, fail="samples_per_batch")
+            self.plan(genes_per_archive=size, fail="genes_per_archive")
+            self.plan(factorization_k=size, fail="factorization_k")
+            self.merge(dict(blocks, genes_per_archive=size), fail="genes_per_archive")
 
     def test_two_chromosomes_across_all_samples(self):
         self.plan(gene_biotypes=["protein_coding"])
@@ -319,9 +385,12 @@ class MatrixTests(unittest.TestCase):
 
     def test_required_workflow_inputs_and_optional_chromosomes(self):
         workflow = self.doc.workflow
-        self.assertFalse(self.doc.imports)
+        self.assertEqual([i.uri for i in self.doc.imports], ["factorization.wdl"])
         types = {d.name: str(d.type) for d in workflow.inputs}
         self.assertEqual(types["chromosomes"], "Array[String]?")
+        self.assertEqual(types["factorization_k"], "Int?")
+        self.assertEqual(types["factorization_image"], "String?")
+        self.assertEqual(next(d.expr.literal.value for d in workflow.inputs if d.name == "genes_per_archive"), 50)
         required = {d.name: str(d.type) for d in workflow.inputs if not d.type.optional and d.expr is None}
         self.assertEqual(required, dict(gene_table="File", manifest="File", filter_plan="File",
                                         min_counts="Int", min_samples_pct="Float"))

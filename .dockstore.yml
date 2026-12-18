@@ -46,6 +46,8 @@ workflows:
   - subclass: WDL
     primaryDescriptorPath: /workflows/torino/gene_matrices.wdl
     name: torino_gene_matrices
+    otherFiles:
+      - /workflows/torino/factorization.wdl
   - subclass: WDL
     primaryDescriptorPath: /workflows/torino/factorization.wdl
     name: torino_factorization
