@@ -124,6 +124,9 @@ class PhasedVcfTests(unittest.TestCase):
     def run_task(self, name, root, work, *, bad_list=False, **kwargs):
         task = self.tasks[name]
         paths = {}
+        if name in ("PrepareRegions", "SubsetPhasedVcf"):
+            lengths = {2: 242193529, 3: 198295559, 22: 50818468}
+            kwargs.setdefault("chromosome_length", lengths[kwargs["chromosome"]])
         if name == "SubsetPhasedVcf":
             kwargs = {"stream_vcf": None, "vcf": None, "billing_project": "", "index_file": None,
                       "chunk_index": 0, "chunk_count": 1, "chunk_size_mb": 10, **kwargs}
@@ -478,8 +481,41 @@ class PhasedVcfTests(unittest.TestCase):
                         self.assertEqual([canonical.get(g, g) for g in calls], gt.split())
 
     @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
+    def test_window_progress_every_five_percent(self):
+        import pysam
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            samples = root / "ids.txt"
+            samples.write_text("S1\nS2\n")
+            src = root / "dense.vcf"
+            # Two sites in every 5% interval. Only the first passes the filters.
+            self.write_vcf(src, [
+                f"22 {20000000 + i * 250000} . A G . PASS . GT {'0|1' if i % 2 else '0|0'} 0|0 0|0"
+                for i in range(1, 41)
+            ])
+            vcf = Path(pysam.tabix_index(str(src), preset="vcf"))
+            result = self.run_task("SubsetPhasedVcf", root, root, chromosome=22, chunk_index=2,
+                                   chunk_count=6, stream_vcf=vcf, index_file=Path(str(vcf) + ".tbi"),
+                                   sample_list=samples, **DEFAULTS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            updates = [line.split(" time=")[0] for line in result.stdout.splitlines() if "progress=" in line]
+            self.assertEqual(updates, [
+                f"stage=SubsetPhasedVcf window=chr22:20000001-30000000 part=3/6 progress={5*i}% "
+                f"processed_sites={2*i} retained_sites={i}" for i in range(21)
+            ])
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
     def test_indexed_regions_match_whole_chromosome(self):
         import pysam
+
+        def check_progress(stdout, window, part, percentages, processed, retained):
+            events = [dict(token.split("=", 1) for token in line.split() if "=" in token)
+                      for line in stdout.splitlines() if "progress=" in line]
+            self.assertEqual([e["progress"] for e in events], [f"{p}%" for p in percentages])
+            self.assertEqual({(e["window"], e["part"]) for e in events}, {(window, part)})
+            for event, seen, kept in [(events[0], 0, 0), (events[-1], processed, retained)]:
+                self.assertEqual((int(event["processed_sites"]), int(event["retained_sites"])), (seen, kept))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -493,6 +529,8 @@ class PhasedVcfTests(unittest.TestCase):
                 "22 20000001 . A G,C . PASS . GT:DS 2|0:0,1 0|2:0,1 1|1:2,0",
                 "22 20000001 . A T . PASS . GT 1|0 .|. 0|1",
                 "22 30000001 . G C . PASS . GT 1|1 1|1 0|1",
+                "22 30500001 . G C . PASS . GT 1|1 1|1 0|1",
+                "22 30999999 . G C . PASS . GT 1|1 1|1 0|1",
                 "22 50700000 . G T . PASS . GT 0|1 0|1 0|1",
             ])
             vcf = Path(pysam.tabix_index(str(src), preset="vcf"))
@@ -502,6 +540,7 @@ class PhasedVcfTests(unittest.TestCase):
             result = self.run_task("SubsetPhasedVcf", root, whole, chromosome=22, vcf=vcf,
                                    sample_list=samples, **DEFAULTS)
             self.assertEqual(result.returncode, 0, result.stderr)
+            check_progress(result.stdout, "chr22:1-50818468", "1/1", [0, 35, 55, 60, 95, 100], 8, 5)
             plan = dict(chromosome=22, chunk_size_mb=10, stream_vcf=vcf, index_file=index, remote=False)
             result = self.run_task("PrepareRegions", root, root, **plan)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -519,9 +558,19 @@ class PhasedVcfTests(unittest.TestCase):
             self.assertIn("Expected a tabix TBI or CSI index", result.stderr)
             inputs = dict(chromosome=22, chunk_count=count, index_file=root / "source.index",
                           stream_vcf=vcf, sample_list=samples, **DEFAULTS)
-            for i in range(count):
+            # The fourth window contains only filtered records. The last spans just 818,468 bases.
+            expected = [
+                ("chr22:1-10000000", [0, 100], 0, 0),
+                ("chr22:10000001-20000000", [0, 95, 100], 2, 2),
+                ("chr22:20000001-30000000", [0, 100], 2, 2),
+                ("chr22:30000001-40000000", [0, 5, 100], 3, 0),
+                ("chr22:40000001-50000000", [0, 100], 0, 0),
+                ("chr22:50000001-50818468", [0, 85, 100], 1, 1),
+            ]
+            for i, (window, percentages, processed, retained) in enumerate(expected):
                 result = self.run_task("SubsetPhasedVcf", root, root, chunk_index=i, **inputs)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                check_progress(result.stdout, window, f"{i+1}/{count}", percentages, processed, retained)
 
             def parts(ext):
                 return [root / f"chr22.part{i}.{ext}" for i in range(count)]
@@ -656,6 +705,7 @@ class PhasedVcfTests(unittest.TestCase):
                         self.assertIn(failures[case], logs)
                         self.assertNotEqual(result.returncode, 0, logs)
                         self.assertNotIn("completion_time=", result.stdout)
+                        self.assertNotIn("progress=100%", result.stdout)
                         continue
                     self.assertEqual(result.returncode, 0, logs)
                     if case == "resume":
@@ -725,6 +775,7 @@ class PhasedVcfTests(unittest.TestCase):
                                            sample_list=samples, **DEFAULTS)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(reason, result.stderr)
+                    self.assertNotIn("progress=100%", result.stdout)
 
     @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
     def test_collect_qc(self):

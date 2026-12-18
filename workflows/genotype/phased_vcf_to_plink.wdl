@@ -25,8 +25,17 @@ workflow PhasedVcfToPlink {
       threads = threads, extra_disk_gb = extra_disk_gb, chunk_size_mb = chunk_size_mb
   }
 
+  # GRCh38 primary autosomes in chromosome order. Use the same lengths for planning and progress.
+  Array[Int] grch38_lengths = [
+    248956422, 242193529, 198295559, 190214555, 181538259, 170805979,
+    159345973, 145138636, 138394717, 133797422, 135086622, 133275309,
+    114364328, 107043718, 101991189, 90338345, 83257441, 80373285,
+    58617616, 64444167, 46709983, 50818468
+  ]
   scatter (row in ValidateInputs.rows) {
     Int chromosome = row[0]
+    Int chromosome_index = chromosome - 1
+    Int chromosome_length = grch38_lengths[chromosome_index]
     # Keep File inputs separate because Cromwell sets localization policy per input.
     File vcf = row[1]  # !FileCoercion
     Boolean indexed = length(row) == 3 && stream_gcs && chunk_size_mb > 0
@@ -34,7 +43,7 @@ workflow PhasedVcfToPlink {
       File index_file = row[2]  # !FileCoercion
       call PrepareRegions {
         input:
-          chromosome = chromosome, chunk_size_mb = chunk_size_mb,
+          chromosome = chromosome, chromosome_length = chromosome_length, chunk_size_mb = chunk_size_mb,
           remote = sub(row[1], "^gs://", "") != row[1],
           stream_vcf = vcf, index_file = index_file
       }
@@ -56,6 +65,7 @@ workflow PhasedVcfToPlink {
       }
       call SubsetPhasedVcf {
         input:
+          chromosome_length = chromosome_length,
           chromosome = chromosome, stream_vcf = for_streaming, vcf = for_localization,
           index_file = part_index, chunk_index = part,
           chunk_count = chunk_count, chunk_size_mb = chunk_size_mb,
@@ -238,6 +248,7 @@ task ValidateInputs {
 task PrepareRegions {
   input {
     Int chromosome
+    Int chromosome_length
     Int chunk_size_mb
     Boolean remote
     File stream_vcf
@@ -266,24 +277,19 @@ task PrepareRegions {
       echo "PrepareRegions localization error. Check the VCF." >&2
       exit 1
     fi
-    python3 - --chromosome ~{chromosome} --chunk-size-mb ~{chunk_size_mb} --index "$index" <<'PY'
+    python3 - --chromosome-length ~{chromosome_length} --chunk-size-mb ~{chunk_size_mb} --index "$index" <<'PY'
     import argparse
     import gzip
     from pathlib import Path
     import shutil
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--chromosome", type=int, required=True)
+    parser.add_argument("--chromosome-length", type=int, required=True)
     parser.add_argument("--chunk-size-mb", type=int, required=True)
     parser.add_argument("--index", required=True)
     args = parser.parse_args()
-    # GRCh38 primary assembly lengths set the job count. The final query has no upper bound.
-    lengths = (248956422, 242193529, 198295559, 190214555, 181538259, 170805979,
-               159345973, 145138636, 138394717, 133797422, 135086622, 133275309,
-               114364328, 107043718, 101991189, 90338345, 83257441, 80373285,
-               58617616, 64444167, 46709983, 50818468)
     width = args.chunk_size_mb * 1000000
-    count = (lengths[args.chromosome - 1] + width - 1) // width
+    count = (args.chromosome_length + width - 1) // width
     with gzip.open(args.index, "rb") as f:
         if f.read(4) not in (b"TBI\x01", b"CSI\x01"):
             raise ValueError("Expected a tabix TBI or CSI index.")
@@ -313,6 +319,7 @@ task PrepareRegions {
 task SubsetPhasedVcf {
   input {
     Int chromosome
+    Int chromosome_length
     File? stream_vcf
     File? vcf
     File? index_file
@@ -578,12 +585,14 @@ task SubsetPhasedVcf {
     import re
     import sys
     from contextlib import nullcontext
+    from time import gmtime, strftime
     import numpy as np
     import pysam
     from gcs_reader import indexed_url
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromosome", type=int, required=True)
+    parser.add_argument("--chromosome-length", type=int, required=True)
     parser.add_argument("--vcf", required=True)
     parser.add_argument("--index")
     parser.add_argument("--billing-project")
@@ -604,6 +613,14 @@ task SubsetPhasedVcf {
         stem += f".part{args.chunk_index}"
     elif args.chunk_count != 1 or args.chunk_index != 0:
         raise ValueError("Refusing to scatter a sequential VCF without an index.")
+    width = args.chunk_size_mb * 1000000
+    start = args.chunk_index * width
+    # Keep the last query open-ended. Use the GRCh38 end only to measure progress.
+    stop = start + width if args.chunk_index + 1 < args.chunk_count else None
+    end = stop if stop is not None else args.chromosome_length
+    span = end - start
+    if span <= 0:
+        raise ValueError("Expected a positive window length.")
     requested = Path(args.samples).read_text().splitlines()
     if not requested or len(set(requested)) != len(requested):
         raise ValueError("Expected a nonempty list of unique sample IDs.")
@@ -649,6 +666,24 @@ task SubsetPhasedVcf {
                   all_missing=0, monomorphic=0, two_alts_no_ref=0, remaining_multiallelic=0,
                   recovered_biallelic=0, non_sequence=0, below_mac=0, below_maf=0,
                   retained_sites=0, retained_recovered=0, missing_gt_retained=0)
+
+    def progress(percent):
+        return (f"stage=SubsetPhasedVcf window={prefix}:{start+1}-{end} "
+                f"part={args.chunk_index+1}/{args.chunk_count} progress={percent}% "
+                f"processed_sites={counts['input_sites']} retained_sites={counts['retained_sites']} "
+                f"time={strftime('%Y-%m-%dT%H:%M:%SZ', gmtime())}")
+
+    def track_progress(records):
+        last = 0
+        for record in records:
+            yield record
+            # Log after processing, including records removed by any filter.
+            # Skip missed milestones in sparse regions and reserve 100% for successful completion.
+            percent = min(95, 5 * ((record.pos - start) * 20 // span))
+            if percent > last:
+                print(progress(percent), flush=True)
+                last = percent
+
     def region(src):
         # Beagle files can lack ##contig declarations. Use the actual tabix contig name.
         if src.index is None or list(src.index) not in ([chrom], [prefix]):
@@ -656,15 +691,13 @@ task SubsetPhasedVcf {
         name = next(iter(src.index))
         if name not in src.header.contigs:
             src.header.contigs.add(name)
-        width = args.chunk_size_mb * 1000000
-        start = args.chunk_index * width
-        stop = start + width if args.chunk_index + 1 < args.chunk_count else None
         print(f"stage=SubsetPhasedVcf region={name} start0={start} stop0={stop}", flush=True)
         for record in src.fetch(name, start, stop):
             # Tabix returns overlapping records. Assign a spanning indel by its start only.
             if record.start >= start and (stop is None or record.start < stop):
                 yield record
 
+    print(progress(0), flush=True)
     source = nullcontext((args.vcf, 0))
     if args.index and args.vcf.startswith("gs://"):
         source = indexed_url(args.vcf, args.billing_project)
@@ -699,7 +732,7 @@ task SubsetPhasedVcf {
             out.flush()  # place regional data on a new BGZF block for GatherRegions
         previous, contig = 0, None
         used = set()
-        for rec in (region(src) if args.index else src):
+        for rec in track_progress(region(src) if args.index else src):
             pos = rec.pos
             contig = contig or rec.chrom
             if rec.chrom != contig or contig not in (chrom, prefix) or pos < previous or pos < 1:
@@ -708,8 +741,6 @@ task SubsetPhasedVcf {
                 used.clear()
                 previous = pos
             counts["input_sites"] += 1
-            if counts["input_sites"] % 1000000 == 0:
-                print("stage=SubsetPhasedVcf processed_sites=", counts["input_sites"], flush=True)
             alts = rec.alts or ()
             multi = len(alts) > 1
             original = "original_multiallelic" if multi else "original_biallelic"
@@ -771,8 +802,11 @@ task SubsetPhasedVcf {
     print("stage=SubsetPhasedVcf", counts)
     if not args.index and not counts["retained_sites"]:
         raise ValueError(f"No eligible biallelic sites for {prefix}. Check the samples and thresholds.")
+    # The sequential GCS reader can still fail its checksum after the last record.
+    Path("progress_complete.txt").write_text(progress(100) + "\n")
     PY
     args=(--chromosome ~{chromosome} --samples "$samples" --min-mac ~{min_mac} --min-maf ~{min_maf} --threads ~{threads}
+          --chromosome-length ~{chromosome_length}
           --chunk-index ~{chunk_index} --chunk-count ~{chunk_count} --chunk-size-mb ~{chunk_size_mb})
     stem=chr~{chromosome}
     if [[ "$remote" == gs://* && -z "$index" ]]; then
@@ -799,6 +833,7 @@ task SubsetPhasedVcf {
       fi
       python3 subset.py --vcf "$vcf" "${args[@]}"
     fi
+    cat progress_complete.txt
     echo "stage=SubsetPhasedVcf outputs=$stem.subset.vcf.gz,$stem.qc.tsv,$stem.selected.txt completion_time=$(date -u +%FT%TZ)"
   >>>
 
