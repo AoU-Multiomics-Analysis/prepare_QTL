@@ -57,7 +57,7 @@ jobs:
       - name: Render cloud file inputs with Cromwell
         run: |
           java -Dscala.usejavacp=true -cp "$RUNNER_TEMP/womtool-87.jar" scala.tools.nsc.MainGenericRunner tests/genotype/test_phased_vcf_wom_render.scala .
-      - name: Subset synthetic phased genotypes and check PLINK 2 and QC outputs in the pinned images
+      - name: Compare simulated GCS streams and local VCFs and verify PLINK 2 and QC outputs
         env:
           PHASED_VCF_SMOKE_TEST: docker
         run: python tests/genotype/test_phased_vcf_to_plink.py -v

@@ -2,12 +2,14 @@
 
 import csv
 import gzip
+import inspect
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import WDL
 
@@ -19,6 +21,69 @@ PREFIX = "RNA.v9_A-1"
 RESOURCES = dict(threads=2, extra_disk_gb=50)
 DEFAULTS = dict(min_mac=1, min_maf=0.0, **RESOURCES)
 VALIDATION = dict(output_prefix=PREFIX, include_thresholds_in_prefix=True, **DEFAULTS)
+
+
+def mock_gcs():
+    """Installed via sitecustomize in the test subprocess only. Never contact GCS."""
+    from base64 import b64encode
+    import hashlib
+    import http.client
+    from io import BytesIO
+    import json
+    from pathlib import Path
+    from urllib.parse import parse_qs, urlsplit
+
+    case = Path.cwd().name
+
+    def request(self, method, url, body=None, headers=None, **kwargs):
+        assert method == "GET"
+        self.url = urlsplit(url)
+        self.sent = {k.lower(): v for k, v in headers.items()}
+
+    def response(data, status=200, **headers):
+        r = BytesIO(data)
+        r.status = status
+        r.getheader = {"Content-Length": str(len(data)), **headers}.get
+        return r
+
+    def getresponse(self):
+        if self.host == "metadata.google.internal":
+            assert self.url.path == "/computeMetadata/v1/instance/service-accounts/default/token"
+            assert self.sent["metadata-flavor"] == "Google"
+            return response(b'{"access_token":"fake-test-token","expires_in":3600}')
+        assert isinstance(self, http.client.HTTPSConnection) and self.host == "storage.googleapis.com"
+        assert self.sent["authorization"] == "Bearer fake-test-token"
+        assert self.url.path.endswith("/b/source-bucket/o/dir%27%20%24%28touch%20BAD%29%2Fchr22.vcf.bgz")
+        query = parse_qs(self.url.query)
+        assert query.get("userProject") == (["test-project"] if case == "resume" else None)
+        if case == "denied":
+            return response(b"forbidden", 403)
+        data = Path("../original.vcf.bgz").read_bytes()
+        if case == "missing_eof":
+            # The stored object is incomplete even though its size and checksum match.
+            data = data[:-28]
+        if "alt" not in query:
+            metadata = {"size": str(len(data)), "generation": "123"}
+            if case != "composite":
+                digest = hashlib.md5(b"broken" if case == "checksum" else data).digest()
+                metadata["md5Hash"] = b64encode(digest).decode()
+            return response(json.dumps(metadata).encode())
+        assert query["alt"] == ["media"] and query["generation"] == ["123"]
+        assert self.sent["accept-encoding"] == "gzip"
+        if case in ("resume", "wrong_range"):
+            cut = len(data) // 2
+            if "range" not in self.sent:
+                return response(data[:cut], **{"Content-Length": str(len(data))})
+            assert self.sent["range"] == f"bytes={cut}-"
+            Path("resumed").touch()
+            if case == "wrong_range":
+                return response(data[cut:], 206, **{"Content-Range": f"bytes 0-{len(data)-1}/{len(data)}"})
+            return response(data[cut:], 206, **{"Content-Range": f"bytes {cut}-{len(data)-1}/{len(data)}"})
+        return response(data)
+
+    # Exercise the real HTTP client constructors, pipe and VCF parser with no network.
+    http.client.HTTPConnection.request = request
+    http.client.HTTPConnection.getresponse = getresponse
 
 
 class PhasedVcfTests(unittest.TestCase):
@@ -34,13 +99,15 @@ class PhasedVcfTests(unittest.TestCase):
             if os.getenv("GITHUB_ACTIONS") != "true":
                 raise RuntimeError("Run container smoke tests on GitHub Actions only.")
             image = self.tasks[name].runtime["docker"].literal.value
-            args = ["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+            args = ["docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
                     "--entrypoint", "/bin/bash", "-v", f"{root}:{root}", "-w", str(work), image, "-c", cmd]
         return subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=240)
 
     def run_task(self, name, root, work, *, bad_list=False, **kwargs):
         task = self.tasks[name]
         paths = {}
+        if name == "SubsetPhasedVcf":
+            kwargs = {"stream_vcf": None, "vcf": None, "billing_project": "", **kwargs}
 
         def file_uri(p):
             uri = "gs://fixture/" + str(len(paths))
@@ -65,6 +132,9 @@ class PhasedVcfTests(unittest.TestCase):
         stdlib = Lists("1.0", write_dir=str(work))
         cmd = task.command.eval(env, stdlib).value
         self.assertNotIn("gs://fixture/", cmd)
+        if (root / "mock" / "sitecustomize.py").exists():
+            cmd = ('export PYTHONPATH="$PWD/../mock"\n'
+                   'python3 -c "from sitecustomize import mock_gcs" || exit 1\n' + cmd)
         result = self.run_command(name, root, work, cmd)
         self.assertFalse(list(root.rglob("BAD")))
         if result.returncode == 0:
@@ -166,6 +236,43 @@ class PhasedVcfTests(unittest.TestCase):
                 self.assertEqual(value.value, row[1])
                 self.assertTrue(value.value.startswith("gs://"))
 
+    def test_streaming_contract(self):
+        wf = self.workflow
+        self.assertIs(wf.available_inputs["stream_gcs"].expr.literal.value, True)
+        self.assertEqual(wf.available_inputs["billing_project"].expr.literal.value, "")
+        task = self.tasks["SubsetPhasedVcf"]
+        self.assertEqual({k for k, meta in task.parameter_meta.items()
+                          if isinstance(meta, dict) and meta.get("localization_optional")}, {"stream_vcf"})
+        scatter, = [node for node in wf.body if isinstance(node, WDL.Tree.Scatter)]
+        call, = [node for node in scatter.body if isinstance(node, WDL.Tree.Call) and node.name == task.name]
+        self.assertEqual(str(call.inputs["billing_project"]), "billing_project")
+        self.assertEqual(str(call.inputs["sample_list"]), "ValidateInputs.samples")
+
+        class Disk(WDL.StdLib.Base):
+            def _devirtualize_filename(self, filename):
+                return filename
+
+        # Evaluate the scatter branches. Only the localized path needs space for the full input.
+        lib = Disk("1.0")
+        for stream, active, expected in [(True, "stream_vcf", 51), (False, "vcf", 251)]:
+            env = WDL.Env.Bindings().bind("stream_gcs", WDL.Value.Boolean(stream))
+            env = env.bind("vcf", WDL.Value.File("gs://source-bucket/chr22.vcf.bgz"))
+            for node in scatter.body:
+                if isinstance(node, WDL.Tree.Conditional):
+                    for decl in node.body:
+                        val = decl.expr.eval(env, lib) if node.expr.eval(env, lib).value else WDL.Value.Null()
+                        env = env.bind(decl.name, val)
+            runtime = WDL.Env.Bindings().bind("extra_disk_gb", WDL.Value.Int(50))
+            runtime = runtime.bind("sample_list", WDL.Value.File("samples"))
+            for name in ("stream_vcf", "vcf"):
+                self.assertEqual(str(task.available_inputs[name].type), "File?")
+                value = call.inputs[name].eval(env, lib)
+                self.assertIsInstance(value, WDL.Value.File if name == active else WDL.Value.Null)
+                runtime = runtime.bind(name, value)
+            sizes = {"samples": 50, "gs://source-bucket/chr22.vcf.bgz": 200_000_000_000}
+            with patch("os.path.getsize", side_effect=sizes.__getitem__):
+                self.assertEqual(task.runtime["disks"].eval(runtime, lib).value, f"local-disk {expected} SSD")
+
     def test_invalid_inputs(self):
         valid = "chromosome\tvcf\n22\tgs://fixture/chr22.vcf.bgz\n"
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,6 +323,12 @@ class PhasedVcfTests(unittest.TestCase):
                             r = self.run_task(name, root, root, **{**args, key: "gs://unlocalized/file"})
                             self.assertNotEqual(r.returncode, 0)
                             self.assertIn("localization error", r.stderr)
+            for bad in [{}, dict(stream_vcf=good, vcf=good), dict(stream_vcf="https://bad/chr22.vcf.gz")]:
+                with self.subTest(bad=bad):
+                    r = self.run_task("SubsetPhasedVcf", root, root, chromosome=22,
+                                      **{**DEFAULTS, "sample_list": good, **bad})
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertRegex(r.stderr, "localization error|exactly one")
             report = root / "qc.tsv"
             report.write_text("chromosome\trequested_samples\tselected_samples\tdropped_samples\n22\t1\t1\t0\n")
             qc = dict(reports=[report], selected_lists=[good], sample_list=good, output_prefix=PREFIX)
@@ -323,6 +436,57 @@ class PhasedVcfTests(unittest.TestCase):
             "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(sample_ids) + "\n"
         )
         path.write_text(header + "".join("\t".join(row.split()) + "\n" for row in rows))
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
+    def test_gcs_stream(self):
+        import pysam
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "mock").mkdir()
+            (root / "mock/sitecustomize.py").write_text(inspect.getsource(mock_gcs) + "\nmock_gcs()\n")
+            src = root / "original.vcf"
+            self.write_vcf(src, ["22 100 . A C,G . PASS . GT 0|2 2|0 0|1",
+                                 "22 200 . C G . PASS . GT 1|0 .|. 1|1"])
+            compressed = root / "original.vcf.bgz"
+            with pysam.BGZFile(str(compressed), "wb") as f:
+                f.write(src.read_bytes())
+            samples = root / "sample ' $(touch BAD).txt"
+            samples.write_text("S2\nabsent\nS1\n")
+            uri = "gs://source-bucket/dir' $(touch BAD)/chr22.vcf.bgz"
+            failures = {"denied": "HTTP 403", "checksum": "checksum mismatch", "wrong_range": "incorrect byte range",
+                        "missing_eof": "Missing BGZF EOF marker", "invalid": "localization error",
+                        "remote_ids": "localization error"}
+            for case in ["local", "fallback", "resume", "composite", *failures]:
+                with self.subTest(case=case):
+                    work = root / case
+                    work.mkdir()
+                    inputs = dict(stream_vcf=uri, billing_project="test-project" if case == "resume" else "")
+                    if case == "local":
+                        inputs = dict(vcf=compressed)
+                    if case == "fallback":
+                        inputs = dict(stream_vcf=compressed)
+                    if case == "invalid":
+                        inputs = dict(stream_vcf="gs:///chr22.vcf.bgz")
+                    result = self.run_task("SubsetPhasedVcf", root, work, chromosome=22,
+                                           sample_list="gs://unlocalized/samples" if case == "remote_ids" else samples,
+                                           **DEFAULTS, **inputs)
+                    logs = result.stdout + result.stderr
+                    self.assertNotIn("fake-test-token", logs)
+                    if case in failures:
+                        # The checksum case delivers a valid VCF before the producer reports failure.
+                        self.assertIn(failures[case], logs)
+                        self.assertNotEqual(result.returncode, 0, logs)
+                        self.assertNotIn("completion_time=", result.stdout)
+                        continue
+                    self.assertEqual(result.returncode, 0, logs)
+                    if case == "resume":
+                        self.assertTrue((work / "resumed").exists(), logs)
+                    if case == "local":
+                        self.assertEqual((work / "chr22.selected.txt").read_text(), "S2\nS1\n")
+                        continue
+                    for filename in ("chr22.subset.vcf.gz", "chr22.selected.txt", "chr22.qc.tsv"):
+                        self.assertEqual((work / filename).read_bytes(), (root / "local" / filename).read_bytes())
 
     @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
     def test_format_and_multi_digit_indices(self):

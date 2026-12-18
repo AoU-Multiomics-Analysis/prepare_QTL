@@ -7,6 +7,7 @@ import scala.concurrent.Future
 import scala.sys.process._
 import wom.WomFileMapper
 import wom.callable.CommandTaskDefinition
+import wom.callable.MetaValueElement.{MetaValueElementBoolean, MetaValueElementObject}
 import wom.expression.EmptyIoFunctionSet
 import wom.types._
 import wom.values._
@@ -19,21 +20,39 @@ object PhasedVcfWomRender extends App {
   val tasks = bundle.allCallables.values.collect { case t: CommandTaskDefinition => t }
   val requiredFiles = Map(
     "ValidateInputs" -> Set("manifest", "sample_list"),
-    "SubsetPhasedVcf" -> Set("vcf", "sample_list"),
+    "SubsetPhasedVcf" -> Set("sample_list"),
     "MakePlink" -> Set("vcf", "sample_list", "qc")
   )
   assert(tasks.map(_.name).toSet == requiredFiles.keySet + "CollectQc", "Unexpected workflow tasks")
 
-  for (task <- tasks) {
+  // Test a remote source, a backend-localized stream input and explicit localization.
+  val subsetCases = Seq(("stream_vcf", true), ("stream_vcf", false), ("vcf", false))
+  for {
+    task <- tasks
+    (vcfInput, remote) <- if (task.name == "SubsetPhasedVcf") subsetCases else Seq(("", false))
+  } {
+    val optionalLocalization = task.inputs.collect {
+      case i if i.parameterMeta.exists {
+        case MetaValueElementObject(fields) => fields.get("localization_optional").contains(MetaValueElementBoolean(true))
+        case _ => false
+      } => i.name
+    }.toSet
+    val expectedOptional = if (task.name == "SubsetPhasedVcf") Set("stream_vcf") else Set.empty[String]
+    assert(optionalLocalization == expectedOptional, s"Check localization_optional in ${task.name}")
+    def inputUri(name: String): String =
+      if (expectedOptional(name)) "gs://bucket/path/chr22.vcf.bgz" else "gs://bucket/" + name
     val prefix = if (task.name == "ValidateInputs") "RNA.v9" else "RNA.v9.mac22.maf0.01"
     val paths = mutable.Map.empty[String, String]
     val expectedLists = mutable.Map.empty[String, Vector[String]]
     val generatedLists = mutable.Map.empty[String, Vector[String]]
     def fixture(name: String, typ: WomType): WomValue = typ match {
       case WomSingleFileType =>
-        val uri = "gs://bucket/" + name
-        paths(uri) = "/localized/'quoted' \"double\" $(echo bad) `echo bad`; &/" + name
+        val uri = inputUri(name)
+        paths(uri) = if (remote && optionalLocalization(name)) uri
+                     else "/localized/'quoted' \"double\" $(echo bad) `echo bad`; &/" + name
         WomSingleFile(uri)
+      case o: WomOptionalType if o.memberType == WomSingleFileType && task.name == "SubsetPhasedVcf" =>
+        WomOptionalValue(o.memberType, Option.when(name == vcfInput)(fixture(name, o.memberType)))
       case a: WomArrayType if a.memberType == WomSingleFileType =>
         // Manifest order can differ from sorted chromosome order.
         val members = Vector(22, 3).map(chr => fixture(s"chr$chr.$name", a.memberType))
@@ -42,6 +61,7 @@ object PhasedVcfWomRender extends App {
       case WomIntegerType => WomInteger(22)
       case WomFloatType => WomFloat(0.01)
       case WomStringType if name == "output_prefix" => WomString(prefix)
+      case WomStringType if name == "billing_project" => WomString(if (remote) "test-project" else "")
       case WomBooleanType if name == "include_thresholds_in_prefix" => WomBoolean(true)
       case other => sys.error(s"Unexpected input $name of type $other")
     }
@@ -50,7 +70,8 @@ object PhasedVcfWomRender extends App {
       assert(expectedLists.keySet == Set("reports", "selected_lists"), "CollectQc requires two File arrays")
       assert(paths.contains("gs://bucket/sample_list"), "Missing requested sample list")
     } else {
-      assert(paths.keySet == requiredFiles(task.name).map("gs://bucket/" + _), s"Check File inputs for ${task.name}")
+      val expectedFiles = requiredFiles(task.name) ++ Option.when(vcfInput.nonEmpty)(vcfInput)
+      assert(paths.keySet == expectedFiles.map(inputUri), s"Check File inputs for ${task.name}")
     }
     def localize(v: WomValue): WomValue = WomFileMapper.mapWomFiles(f =>
       WomSingleFile(paths.getOrElse(f.value, f.value)))(v).get
@@ -65,8 +86,12 @@ object PhasedVcfWomRender extends App {
     }
     val command = task.instantiateCommand(inputs, io, localize)
       .toEither.fold(errors => sys.error(errors.toString), _.commandString)
-    assert(paths.nonEmpty && !paths.keys.exists(command.contains(_)), s"Check localization in ${task.name}")
-    if (task.name != "SubsetPhasedVcf") {
+    for ((uri, path) <- paths if uri != path) {
+      assert(!command.contains(uri), s"Check localization of $uri in ${task.name}")
+    }
+    if (remote) {
+      assert(command.contains("test-project"), "Missing billing project for the GCS reader")
+    } else if (task.name != "SubsetPhasedVcf") {
       assert(command.contains(prefix), s"Missing output prefix in ${task.name}")
     }
     assert(generatedLists.size == expectedLists.size, s"Check task-local file lists in ${task.name}")
@@ -79,6 +104,7 @@ object PhasedVcfWomRender extends App {
       assert(command.contains(quoted), s"Missing or incorrectly quoted path for $uri in ${task.name}")
     }
     assert(Process(Seq("bash", "-n", "-c", command)).! == 0, s"Invalid Bash in ${task.name}")
-    println(s"Cromwell 87 rendered ${task.name} (files=${paths.size}, lists=${generatedLists.size})")
+    val mode = if (vcfInput.isEmpty) "" else s" via $vcfInput (remote=$remote)"
+    println(s"Cromwell 87 rendered ${task.name}$mode (files=${paths.size}, lists=${generatedLists.size})")
   }
 }
