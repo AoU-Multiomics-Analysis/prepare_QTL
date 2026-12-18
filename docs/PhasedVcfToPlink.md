@@ -57,6 +57,22 @@ The workflow uses [Cromwell optional localization](https://cromwell.readthedocs.
 Cromwell copies the manifest, sample list, index and downstream inputs to the tasks that need them.
 It can retain intermediate files in the execution bucket.
 
+### Monitor extraction progress
+
+In Terra, open the `stdout` log for a `SubsetPhasedVcf` task. Search for `progress=`.
+Each task reports progress in 5% steps. For example, this task has reached halfway through the third window on chromosome 22.
+
+```text
+stage=SubsetPhasedVcf window=chr22:20000001-30000000 part=3/6 progress=50% processed_sites=32000 retained_sites=21400 time=2026-12-18T22:30:00Z
+```
+
+The percentage measures genomic distance from the start of the window. Variant density can change, so the percentage does not predict the time remaining.
+The last window uses the GRCh38 chromosome end. A sequential read treats the whole chromosome as one window.
+`processed_sites` counts all records examined in the window. `retained_sites` counts records that passed the filters.
+
+If a gap spans several steps, the task reports only the latest step. Empty windows go from 0% directly to 100%.
+The task reports 100% after the reader and extraction finish successfully. The gather and PLINK tasks have their own logs.
+
 ### Indexed reads
 
 `PrepareRegions` checks the index and the backend's handling of optional localization before the region tasks start.

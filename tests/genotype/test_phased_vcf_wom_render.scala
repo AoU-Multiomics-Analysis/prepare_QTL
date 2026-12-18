@@ -79,6 +79,7 @@ object PhasedVcfWomRender extends App {
         val members = labels.map(label => fixture(s"$label.$name", a.memberType))
         expectedLists(name) = members.map(m => paths(m.valueString))
         WomArray(a, members)
+      case WomIntegerType if name == "chromosome_length" => WomInteger(50818468)
       case WomIntegerType if name == "chunk_size_mb" => WomInteger(10)
       case WomIntegerType if name == "chunk_index" => WomInteger(if (mode.indexed) 2 else 0)
       case WomIntegerType if name == "chunk_count" => WomInteger(if (mode.indexed) 6 else 1)
@@ -112,6 +113,9 @@ object PhasedVcfWomRender extends App {
       .toEither.fold(errors => sys.error(errors.toString), _.commandString)
     for ((uri, path) <- paths if uri != path) {
       assert(!command.contains(uri), s"Check localization of $uri in ${task.name}")
+    }
+    if (task.name == "SubsetPhasedVcf" || task.name == "PrepareRegions") {
+      assert(command.contains("--chromosome-length 50818468"), "Check the GRCh38 length for chr22")
     }
     if (task.name == "SubsetPhasedVcf") {
       assert(command.contains("test-project") == mode.remote, "Check billing project for the GCS reader")
