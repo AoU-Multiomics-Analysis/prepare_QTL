@@ -1,0 +1,2 @@
+entity:phased_cohort_id	manifest	sample_list
+example	gs://example-bucket/genotypes/PhasedVcfToPlink.manifest.tsv	gs://example-bucket/genotypes/PhasedVcfToPlink.samples.txt

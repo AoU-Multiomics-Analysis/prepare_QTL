@@ -775,6 +775,7 @@ workflow_groups:
   - prepare_mqtl__prepare_methylation_data
 - paths:
   - workflows/genotype/beagle55_plink.wdl
+  - workflows/genotype/phased_vcf_to_plink.wdl
   - workflows/genotype/calculateAF.wdl
   - workflows/genotype/calculateGenotypePCs.wdl
   - workflows/genotype/prepare_VCF.wdl

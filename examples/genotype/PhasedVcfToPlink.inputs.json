@@ -1,0 +1,4 @@
+{
+  "PhasedVcfToPlink.manifest": "gs://example-bucket/genotypes/PhasedVcfToPlink.manifest.tsv",
+  "PhasedVcfToPlink.sample_list": "gs://example-bucket/genotypes/PhasedVcfToPlink.samples.txt"
+}

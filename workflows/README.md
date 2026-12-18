@@ -46,6 +46,7 @@ The independent `common/ExportRegenie.wdl` helper can export an existing BED.
 | Methylation | `methylation/merge_methylation.wdl` | Legacy source-BED manifest/shard entry point. |
 | Phenotype PC scan | `phenotype_pc_qtl/phenotype_pc_qtl.wdl` | Test phenotype PCs against genotypes while adjusting for remaining covariates. |
 | Trans-QTL regions | `genotype/trans_ld_regions.wdl` | Define ancestry-specific LD regions, combine boundaries, and enforce a minimum width of 2 Mb. |
+| [Phased VCF to PLINK 2](../docs/PhasedVcfToPlink.md) | `genotype/phased_vcf_to_plink.wdl` | Select samples from phased VCFs. Keep sites that are biallelic in the cohort and report QC across chromosomes. |
 | [BEAGLE 5.5](../docs/Beagle55Plink.md) | `genotype/beagle55_plink.wdl` | Phase PLINK genotypes with a chromosome manifest and the GRCh38 map ZIP. Optionally merge PLINK files or return indexed VCFs. |
 | Genotypes | `genotype/prepare_VCF.wdl`, `genotype/convertVCF2Plink.wdl`, `genotype/calculateGenotypePCs.wdl`, `genotype/calculateAF.wdl`, `genotype/calculateGenotypeDosage.wdl` | Genotype preparation and derived outputs. |
 

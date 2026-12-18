@@ -1,0 +1,87 @@
+# Subset phased VCFs for QTL analysis
+
+[PhasedVcfToPlink](../workflows/genotype/phased_vcf_to_plink.wdl) reads one phased VCF per autosome.
+It selects the requested participants before counting alleles. It returns one phased PLINK 2 file set per chromosome and a single QC report.
+
+For example, a full-cohort record can have REF `A` and ALT `C,G`. If the selected samples carry only `A` and `G`, the output has REF `A` and ALT `G`.
+The genotype `0|2` becomes `0|1`, and `2|0` becomes `1|0`.
+A missing call stays missing. The workflow does not phase or impute genotypes.
+
+## Run on Terra
+
+1. Copy the [example manifest](../examples/genotype/PhasedVcfToPlink.manifest.tsv). Replace the VCF paths with accessible `gs://` paths.
+   For a pilot, keep the header and the chromosome 22 row.
+2. Prepare a [sample list](../examples/genotype/PhasedVcfToPlink.samples.txt). Use one exact VCF sample ID per line, without a header.
+   For an existing PLINK cohort, use its IID column. Preserve leading zeros. The list sets the output sample order.
+3. Upload the two files. Set `PhasedVcfToPlink.manifest` and `PhasedVcfToPlink.sample_list` to their respective paths.
+   See the [example inputs](../examples/genotype/PhasedVcfToPlink.inputs.json).
+4. For a Terra data table, import the [example cohort table](../examples/genotype/PhasedVcfToPlink.terra.tsv).
+   Use one row per cohort. Bind the two inputs to `this.manifest` and `this.sample_list`.
+5. Review the pilot QC and disk use before submitting the remaining chromosomes.
+
+Use the phased output VCFs from your data release. Supply a tab-separated manifest with exactly two columns.
+
+| Column | Requirements |
+| --- | --- |
+| `chromosome` | One row per autosome. Use `1` through `22` or `chr1` through `chr22`. The two forms refer to the same chromosome. |
+| `vcf` | Coordinate-sorted, single-chromosome VCF with diploid GT calls. Use `.vcf`, `.vcf.gz` or `.vcf.bgz`. Use BGZF for compressed files. |
+
+Every requested sample must occur in each VCF. The workflow rejects duplicate sample requests, partial calls, unphased heterozygotes and chromosome mismatches.
+It accepts unphased homozygotes and complete missing calls. It uses GT hard calls and discards full-cohort INFO fields, dosages and other FORMAT fields.
+It assumes upstream variant and genotype QC is complete. It applies no additional FILTER, FT, GQ or depth rules.
+
+## Resources and filtering
+
+Cromwell localizes the **entire source chromosome** to each subset task. Check access and workspace storage quotas.
+The task reads the file sequentially once with HTSlib through pysam. It selects the samples before reading records and needs no tabix index.
+The task writes an intermediate compressed VCF containing only retained sites and requested genotypes.
+Cromwell can retain intermediate files in the execution bucket.
+
+| Optional input | Default | Meaning |
+| --- | --- | --- |
+| `min_mac` | `1` | Minimum observed minor allele count, at least 1. |
+| `min_maf` | `0.0` | Minimum minor allele frequency, from 0 to 0.5. |
+| `threads` | `4` | Requested CPUs per subset or PLINK task. |
+| `extra_disk_gb` | `100` | Additional local SSD space in GB per chromosome task. Increase for large subsets. |
+
+The subset task requests 16 GiB of RAM and disk for the input sizes plus the extra space.
+The PLINK task requests 8 GiB of RAM and disk for twice the subset VCF size, small inputs and extra space.
+Terra can run multiple chromosomes in parallel.
+
+Both cutoffs are inclusive. For each eligible record the workflow uses the smaller of the observed REF and ALT counts as MAC.
+MAF is MAC divided by the number of called alleles. Fully missing genotypes contribute to neither count.
+The workflow keeps both SNPs and sequence indels. It keeps the original REF and the single observed ALT.
+It does not split records with multiple observed ALTs or assign a new REF.
+
+## Outputs
+
+The arrays `chromosomes`, `pgen`, `pvar`, `psam` and `plink_log` use manifest order.
+For example, chromosome 22 produces `chr22.pgen`, `chr22.pvar`, `chr22.psam` and `chr22.log`.
+Variant IDs use the retained alleles, for example `chr22:100_A_G`.
+The workflow fails if two retained records have the same ID or a chromosome has no eligible records.
+It checks the sample order, variant count, chromosome label and alleles after PLINK conversion.
+
+The `qc_report` output is `phased_vcf.qc.tsv`. It has one row per chromosome and a `TOTAL` row.
+Counts refer to VCF records. Separate records at the same position count separately.
+The total counts samples once. If the input sample counts differ, the total for `input_samples` is `NA`.
+
+| Column | Meaning |
+| --- | --- |
+| `input_samples`, `selected_samples` | Number of source and requested participants. |
+| `input_sites` | All input records on the chromosome. |
+| `original_no_alt`, `original_biallelic`, `original_multiallelic` | Source records with zero, one or multiple listed ALT alleles. |
+| `all_missing` | No called genotypes in the selected samples. |
+| `monomorphic` | One observed allele, including sites fixed for an ALT. |
+| `two_alts_no_ref` | Two observed ALTs and no observed REF. |
+| `remaining_multiallelic` | Three or more observed alleles. |
+| `recovered_biallelic` | Originally multiallelic records with REF and one observed ALT before sequence and frequency checks. |
+| `non_sequence` | Excluded REF/ALT pairs with a symbolic or non-ACGTN allele, a spanning deletion marker or identical alleles. |
+| `below_mac`, `below_maf` | Records excluded by each threshold. The MAC check runs first. |
+| `retained_sites` | Records in the final PVAR. |
+| `retained_recovered` | Retained sites that were multiallelic in the source. |
+| `missing_gt_retained` | Missing participant genotypes across retained records. |
+
+To reconcile `input_sites`, sum the seven exclusion counts and `retained_sites`.
+The two recovery counts describe subsets and must be excluded from that sum.
+The [GitHub Actions smoke test](../.github/workflows/phased-vcf-to-plink.yml) checks localization and re-exports PLINK genotypes to verify phase and missingness.
+The complete workflow has not been tested on Terra.

@@ -1,0 +1,330 @@
+"""Regression and synthetic task tests for PhasedVcfToPlink."""
+
+import csv
+import gzip
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import WDL
+
+ROOT = Path(__file__).resolve().parents[2]
+WDL_FILE = ROOT / "workflows/genotype/phased_vcf_to_plink.wdl"
+EXAMPLES = ROOT / "examples/genotype"
+SMOKE = os.getenv("PHASED_VCF_SMOKE_TEST", "")
+RESOURCES = dict(threads=2, extra_disk_gb=50)
+DEFAULTS = dict(min_mac=1, min_maf=0.0, **RESOURCES)
+
+
+class PhasedVcfTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        doc = WDL.load(str(WDL_FILE))
+        cls.workflow = doc.workflow
+        cls.tasks = {task.name: task for task in doc.tasks}
+
+    def run_command(self, name, root, work, cmd):
+        args = ["bash", "-c", cmd]
+        if SMOKE == "docker":
+            if os.getenv("GITHUB_ACTIONS") != "true":
+                raise RuntimeError("Run container smoke tests on GitHub Actions only.")
+            image = self.tasks[name].runtime["docker"].literal.value
+            args = ["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+                    "--entrypoint", "/bin/bash", "-v", f"{root}:{root}", "-w", str(work), image, "-c", cmd]
+        return subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=240)
+
+    def run_task(self, name, root, work, *, bad_list=False, **kwargs):
+        task = self.tasks[name]
+        paths = {}
+
+        def file_uri(p):
+            uri = "gs://fixture/" + str(len(paths))
+            paths[uri] = str(p)
+            return uri
+
+        values = {}
+        for key, value in kwargs.items():
+            if isinstance(value, Path):
+                values[key] = file_uri(value)
+            elif isinstance(value, list):
+                values[key] = [file_uri(p) for p in value]
+            else:
+                values[key] = value
+        env = WDL.values_from_json(values, task.available_inputs, task.required_inputs)
+        env = WDL.Value.rewrite_env_paths(env, lambda f: paths.get(f.value, f.value))
+
+        class Lists(WDL.StdLib.Base):
+            def _virtualize_filename(self, filename):
+                return "gs://unlocalized/generated" if bad_list else filename
+
+        cmd = task.command.eval(env, Lists("1.0", write_dir=str(work))).value
+        self.assertNotIn("gs://fixture/", cmd)
+        result = self.run_command(name, root, work, cmd)
+        self.assertFalse(list(root.rglob("BAD")))
+        return result
+
+    def test_contract(self):
+        wf = self.workflow
+
+        def check_scope(node):
+            if isinstance(node, WDL.Expr.Apply):
+                self.assertFalse(node.function_name.startswith("write_"), node.pos)
+            for child in node.children:
+                check_scope(child)
+
+        check_scope(wf)
+        self.assertEqual(wf.name, "PhasedVcfToPlink")
+        self.assertEqual({d.name for d in wf.inputs if not d.expr}, {"manifest", "sample_list"})
+        self.assertEqual({d.name: str(d.type) for d in wf.outputs},
+                         dict(chromosomes="Array[Int]", qc_report="File", **{
+                             name: "Array[File]" for name in ("pgen", "pvar", "psam", "plink_log")}))
+        inputs = json.loads((EXAMPLES / "PhasedVcfToPlink.inputs.json").read_text())
+        WDL.values_from_json(inputs, wf.available_inputs, wf.required_inputs, namespace=wf.name)
+        for task in self.tasks.values():
+            self.assertFalse(task.postinputs)
+            self.assertRegex(task.runtime["docker"].literal.value, r"@sha256:[0-9a-f]{64}$")
+
+    def test_manifest_and_cloud_file_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = root / "example ' $(touch BAD) .tsv"
+            samples = root / "ids ' & spaces.txt"
+            manifest.write_bytes((EXAMPLES / "PhasedVcfToPlink.manifest.tsv").read_bytes())
+            samples.write_bytes((EXAMPLES / "PhasedVcfToPlink.samples.txt").read_bytes())
+            result = self.run_task("ValidateInputs", root, root, manifest=manifest, sample_list=samples, **DEFAULTS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "samples.txt").read_text(), samples.read_text())
+            with (root / "rows.tsv").open() as f:
+                rows = list(csv.reader(f, delimiter="\t"))
+            self.assertEqual([r[0] for r in rows], ["22", "2"])
+            scatter, = [node for node in self.workflow.body if isinstance(node, WDL.Tree.Scatter)]
+            vcf, = [d for d in scatter.body if isinstance(d, WDL.Tree.Decl) and d.name == "vcf"]
+            self.assertIsInstance(vcf.type, WDL.Type.File)
+            for row in rows:
+                env = WDL.Env.Bindings().bind("row", WDL.Value.from_json(WDL.Type.Array(WDL.Type.String()), row))
+                value = vcf.expr.eval(env, WDL.StdLib.Base("1.0")).coerce(vcf.type)
+                self.assertEqual(value.value, row[1])
+                self.assertTrue(value.value.startswith("gs://"))
+
+    def test_invalid_inputs(self):
+        valid = "chromosome\tvcf\n22\tgs://fixture/chr22.vcf.bgz\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = root / "input.tsv"
+            samples = root / "ids.txt"
+            for tsv, ids, settings, reason in [
+                ("chromosome\tvcf\n", "A", {}, "no chromosomes"),
+                (valid.replace("chromosome", "chrom"), "A", {}, "header"),
+                (valid + "chr22\tgs://fixture/22.vcf\n", "A", {}, "unique autosome"),
+                (valid.replace("22", "X"), "A", {}, "unique autosome"),
+                (valid.replace("gs://fixture/", ""), "A", {}, "VCF path"),
+                (valid, "A\nA\n", {}, "Duplicate sample"),
+                (valid, "A B\n", {}, "one sample ID"),
+                (valid, "A", {"min_maf": 0.51}, "min_maf"),
+                (valid, "A", {"min_mac": 0}, "min_mac"),
+                (valid, "A", {"threads": 0}, "positive"),
+            ]:
+                with self.subTest(reason=reason):
+                    manifest.write_text(tsv)
+                    samples.write_text(ids)
+                    r = self.run_task("ValidateInputs", root, root, manifest=manifest, sample_list=samples,
+                                      **{**DEFAULTS, **settings})
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn(reason, r.stderr)
+
+    def test_localization_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            good = root / "input"
+            good.write_text("test\n")
+            for name, args in [
+                ("ValidateInputs", dict(manifest=good, sample_list=good, **DEFAULTS)),
+                ("SubsetPhasedVcf", dict(chromosome=22, vcf=good, sample_list=good, **DEFAULTS)),
+                ("MakePlink", dict(chromosome=22, vcf=good, qc=good, sample_list=good, **RESOURCES)),
+            ]:
+                for key, value in args.items():
+                    if isinstance(value, Path):
+                        with self.subTest(name=name, key=key):
+                            r = self.run_task(name, root, root, **{**args, key: "gs://unlocalized/file"})
+                            self.assertNotEqual(r.returncode, 0)
+                            self.assertIn("localization error", r.stderr)
+            for paths, bad in [([good], True), (["gs://unlocalized/file"], False), ([root / "absent"], False)]:
+                r = self.run_task("CollectQc", root, root, reports=paths, bad_list=bad)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("localization error", r.stderr)
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Run in CI or with PHASED_VCF_SMOKE_TEST=native")
+    def test_phased_plink_round_trip(self):
+        import pysam
+
+        # VCF order is A, extra, B, 0008, Z. AC and AN describe all five samples.
+        records = [
+            (101, "A", "C,G", "1,2", 8, "0|2 0|1 .|. 2|0 0|0"),  # Recover the second ALT.
+            (102, "A", "T", "7", 10, "1|1 0|0 1|1 1|1 1|0"),    # Rare REF.
+            (103, "G", "GA,T", "5,1", 10, "0|0 2|1 0|1 1|0 1|1"),
+            (104, "C", "G", "2", 10, "0|0 1|1 0|0 0|0 0|0"),    # Fixed REF.
+            (105, "A", "C,G", "1,8", 10, "2|2 0|1 2|2 2|2 2|2"),  # Fixed second ALT.
+            (106, "C", "G", "2", 2, ".|. 1|1 .|. .|. .|."),
+            (107, "G", "A,T", "2,4", 10, "0|1 0|0 1|2 2|0 2|2"),  # Three alleles.
+            (108, "C", "A,T", "4,4", 10, "1|2 0|0 1|1 2|1 2|2"),  # Two ALTs, no REF.
+            (109, "A", "G,T", "2,2", 10, "1|0 2|2 0|0 0|0 0|1"),  # MAC 2, MAF 0.25.
+            (110, "T", "A", "2", 4, ".|. 0|1 .|. 1|0 .|."),     # MAC 1, MAF 0.5.
+        ]
+        # Expected phased calls in sample list order. Homozygotes have no phase ambiguity.
+        expected = {
+            101: ("A", "G", "0|0 1|0 0|1 .|."),
+            102: ("A", "T", "1|0 1|1 1|1 1|1"),
+            103: ("G", "GA", "1|1 1|0 0|0 0|1"),
+            109: ("A", "G", "0|1 0|0 1|0 0|0"),
+            110: ("T", "A", ".|. 1|0 .|. .|."),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sample_list = root / "sample IDs.txt"
+            sample_list.write_text("Z\n0008\nA\nB\n")
+            vcf = root / "chr22.vcf.bgz"
+            with pysam.BGZFile(str(vcf), "wb") as stream:
+                stream.write(
+                    b"##fileformat=VCFv4.2\n##contig=<ID=chr22>\n"
+                    b'##INFO=<ID=AC,Number=A,Type=Integer,Description="Count">\n'
+                    b'##INFO=<ID=AN,Number=1,Type=Integer,Description="Allele number">\n'
+                    b'##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+                    b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\textra\tB\t0008\tZ\n")
+                for pos, ref, alt, ac, an, calls in records:
+                    row = ["chr22", str(pos), f"rs{pos}", ref, alt, ".", "PASS", f"AC={ac};AN={an}", "GT"]
+                    stream.write(("\t".join(row + calls.split()) + "\n").encode())
+
+            common = dict(chromosome=22, sample_list=sample_list, threads=2, extra_disk_gb=50)
+            for mac, maf, positions in [(1, 0.0, list(expected)), (2, 0.30, [101, 103])]:
+                with self.subTest(min_mac=mac, min_maf=maf):
+                    subset, plink = root / f"subset{mac}", root / f"plink{mac}"
+                    subset.mkdir()
+                    plink.mkdir()
+                    result = self.run_task("SubsetPhasedVcf", root, subset, **common, vcf=vcf,
+                                           min_mac=mac, min_maf=maf)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    qc = subset / "chr22.qc.tsv"
+                    with qc.open() as stream:
+                        counts, = csv.DictReader(stream, delimiter="\t")
+                    wanted = dict(input_samples=5, selected_samples=4, input_sites=10,
+                                  original_biallelic=4, original_multiallelic=6, all_missing=1,
+                                  monomorphic=2, two_alts_no_ref=1, remaining_multiallelic=1,
+                                  recovered_biallelic=3, retained_sites=len(positions), non_sequence=0,
+                                  retained_recovered=3 if mac == 1 else 2,
+                                  below_mac=0 if mac == 1 else 2, below_maf=0 if mac == 1 else 1,
+                                  missing_gt_retained=4 if mac == 1 else 1)
+                    self.assertEqual({k: int(counts[k]) for k in wanted}, wanted)
+                    result = self.run_task("MakePlink", root, plink, **common,
+                                           vcf=subset / "chr22.subset.vcf.gz", qc=qc)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    result = self.run_command("MakePlink", root, plink,
+                                              "plink2 --pfile chr22 --export vcf id-paste=iid --out verify")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    rows = [line.split() for line in (plink / "verify.vcf").read_text().splitlines()
+                            if not line.startswith("##")]
+                    self.assertEqual(rows[0][9:], sample_list.read_text().splitlines())
+                    self.assertEqual([int(row[1]) for row in rows[1:]], positions)
+                    for row, pos in zip(rows[1:], positions, strict=True):
+                        ref, alt, gt = expected[pos]
+                        self.assertEqual(row[2:5], [f"chr22:{pos}_{ref}_{alt}", ref, alt])
+                        calls = [s.split(":")[0] for s in row[9:]]
+                        canonical = {"0/0": "0|0", "1/1": "1|1", "./.": ".|."}
+                        self.assertEqual([canonical.get(g, g) for g in calls], gt.split())
+
+    def write_vcf(self, path, rows):
+        header = (
+            "##fileformat=VCFv4.2\n##contig=<ID=22>\n##contig=<ID=2>\n"
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+            '##FORMAT=<ID=DS,Number=A,Type=Float,Description="Dosage">\n'
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tdrop\n"
+        )
+        path.write_text(header + "".join("\t".join(row.split()) + "\n" for row in rows))
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
+    def test_format_and_multi_digit_indices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "vcf ' $(touch BAD).vcf"
+            samples = root / "s ' $(touch BAD).txt"
+            samples.write_text("S2\nS1\n")
+            self.write_vcf(src, [
+                "22 100 . A C,G,T,AA,AC,AG,AT,CA,CG,CT . PASS . GT 0|10 10|0 1/2",
+                "22 101 . A C,G . PASS . GT:DS 0|2:2,0 2|2:0,0 1/2:0,0",
+                "22 102 . A *,C . PASS . GT 0|2 2|0 0|1",
+                "22 103 . A *,C . PASS . GT 0|1 1|0 0|2",
+                "22 104 . A . . PASS . GT 0|0 0|0 0|0",
+                "22 105 . A C,T . PASS . GT:DS 2|0:0,1 ./.:.,. 1|2:1,1",
+            ])
+            result = self.run_task("SubsetPhasedVcf", root, root, chromosome=22, vcf=src,
+                                   sample_list=samples, **DEFAULTS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with gzip.open(root / "chr22.subset.vcf.gz", "rt") as stream:
+                rows = [r.split() for r in stream if not r.startswith("#")]
+            self.assertEqual([(r[4], *r[8:]) for r in rows],
+                             [("CT", "GT", "1|0", "0|1"), ("G", "GT", "1|1", "0|1"),
+                              ("C", "GT", "1|0", "0|1"), ("T", "GT", ".|.", "1|0")])
+            with (root / "chr22.qc.tsv").open() as f:
+                row, = csv.DictReader(f, delimiter="\t")
+            self.assertEqual([row[k] for k in ["original_no_alt", "non_sequence", "retained_recovered"]],
+                             ["1", "1", "4"])
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
+    def test_invalid_chromosome_genotypes_and_missing_samples(self):
+        good = "22 101 . G A . PASS . GT 1|0 0|0 0|0"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = root / "study.vcf"
+            samples = root / "ids.txt"
+            for ids, records, reason in [
+                ("S1\nS3", [good], "absent"),
+                ("S1", [good.replace("22 ", "2 ")], "sorted"),
+                ("S1", [good, good.replace("101", "99")], "sorted"),
+                ("S1", [good.replace("1|0", "0/1")], "Unphased"),
+                ("S1", [good.replace("1|0", ".|1")], "diploid"),
+                ("S1", [good, good.replace("G A ", "G A,C ")], "Duplicate retained"),
+                ("S2", [good], "No eligible"),
+            ]:
+                with self.subTest(reason=reason):
+                    samples.write_text(ids + "\n")
+                    self.write_vcf(src, records)
+                    result = self.run_task("SubsetPhasedVcf", root, root, chromosome=22, vcf=src,
+                                           sample_list=samples, **DEFAULTS)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(reason, result.stderr)
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
+    def test_collect_qc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sample_list = root / "samples.txt"
+            sample_list.write_text("S1\nS2\n")
+            reports = []
+            for c in (22, 2):
+                work = root / f"input ' $(touch BAD) {c}"
+                work.mkdir()
+                vcf = work / "variants.vcf"
+                self.write_vcf(vcf, [f"{c} 1 . A C . PASS . GT 0|1 0|0 0|0",
+                                     f"{c} 2 . A C,T . PASS . GT 0|2 0|0 0|1"])
+                result = self.run_task("SubsetPhasedVcf", root, work, chromosome=c, sample_list=sample_list,
+                                       vcf=vcf, **DEFAULTS)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                reports.append(work / f"chr{c}.qc.tsv")
+            result = self.run_task("CollectQc", root, root, reports=reports)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with (root / "phased_vcf.qc.tsv").open() as f:
+                rows = list(csv.DictReader(f, delimiter="\t"))
+            self.assertEqual([r["chromosome"] for r in rows], ["22", "2", "TOTAL"])
+            self.assertEqual([rows[-1][k] for k in ("selected_samples", "input_sites", "retained_sites",
+                                                    "retained_recovered")], ["2", "4", "4", "2"])
+            broken = reports[0].read_text().replace("\n22\t3\t2\t1\t0.0\t2\t", "\n22\t3\t2\t1\t0.0\t3\t")
+            reports[0].write_text(broken)
+            result = self.run_task("CollectQc", root, root, reports=reports)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("QC categories", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
