@@ -1,7 +1,7 @@
 # Subset phased VCFs for QTL analysis
 
 [PhasedVcfToPlink](../workflows/genotype/phased_vcf_to_plink.wdl) reads one phased VCF per autosome.
-It selects the requested participants before counting alleles. It returns one phased PLINK 2 file set per chromosome and a single QC report.
+It selects participants before counting alleles. It returns one phased PLINK 2 file set per chromosome, a QC report and a table of absent IDs.
 
 For example, a full-cohort record can have REF `A` and ALT `C,G`. If the selected samples carry only `A` and `G`, the output has REF `A` and ALT `G`.
 The genotype `0|2` becomes `0|1`, and `2|0` becomes `1|0`.
@@ -14,10 +14,12 @@ A missing call stays missing. The workflow does not phase or impute genotypes.
 2. Prepare a [sample list](../examples/genotype/PhasedVcfToPlink.samples.txt). Use one exact VCF sample ID per line, without a header.
    For an existing PLINK cohort, use its IID column. Preserve leading zeros. The list sets the output sample order.
 3. Upload the two files. Set `PhasedVcfToPlink.manifest` and `PhasedVcfToPlink.sample_list` to their respective paths.
-   See the [example inputs](../examples/genotype/PhasedVcfToPlink.inputs.json).
-4. For a Terra data table, import the [example cohort table](../examples/genotype/PhasedVcfToPlink.terra.tsv).
-   Use one row per cohort. Bind the two inputs to `this.manifest` and `this.sample_list`.
-5. Review the pilot QC and disk use before submitting the remaining chromosomes.
+4. Set the required `PhasedVcfToPlink.output_prefix` to a cohort name such as `RNA.v9`.
+   Use 1 to 128 characters. Start with an ASCII letter or digit. You can also use periods, underscores and hyphens after the first character.
+   The workflow adds the MAC and MAF thresholds automatically. Enter only the base name in the [example inputs](../examples/genotype/PhasedVcfToPlink.inputs.json).
+5. For a Terra data table, import the [example cohort table](../examples/genotype/PhasedVcfToPlink.terra.tsv).
+   Use one row per cohort. Bind the three inputs to `this.manifest`, `this.sample_list` and `this.output_prefix`.
+6. Review the pilot QC and disk use before submitting the remaining chromosomes.
 
 Use the phased output VCFs from your data release. Supply a tab-separated manifest with exactly two columns.
 
@@ -26,7 +28,11 @@ Use the phased output VCFs from your data release. Supply a tab-separated manife
 | `chromosome` | One row per autosome. Use `1` through `22` or `chr1` through `chr22`. The two forms refer to the same chromosome. |
 | `vcf` | Coordinate-sorted, single-chromosome VCF with diploid GT calls. Use `.vcf`, `.vcf.gz` or `.vcf.bgz`. Use BGZF for compressed files. |
 
-Every requested sample must occur in each VCF. The workflow rejects duplicate sample requests, partial calls, unphased heterozygotes and chromosome mismatches.
+Supply the full sample list once. Each chromosome task checks that list against the original VCF header before it reads variants.
+It skips absent IDs and preserves the requested order for all matching IDs. An ID absent from one chromosome can still appear in another.
+Check each PSAM file before combining results across chromosomes. The task stops if no requested IDs match its VCF.
+
+The workflow rejects duplicate sample requests, partial calls, unphased heterozygotes and chromosome mismatches.
 It accepts unphased homozygotes and complete missing calls. It uses GT hard calls and discards full-cohort INFO fields, dosages and other FORMAT fields.
 It assumes upstream variant and genotype QC is complete. It applies no additional FILTER, FT, GQ or depth rules.
 
@@ -41,6 +47,7 @@ Cromwell can retain intermediate files in the execution bucket.
 | --- | --- | --- |
 | `min_mac` | `1` | Minimum observed minor allele count, at least 1. |
 | `min_maf` | `0.0` | Minimum minor allele frequency, from 0 to 0.5. |
+| `include_thresholds_in_prefix` | `true` | Append `.macX.mafY` to the prefix. Set this to `false` to omit both labels without changing the filters. |
 | `threads` | `4` | Requested CPUs per subset or PLINK task. |
 | `extra_disk_gb` | `100` | Additional local SSD space in GB per chromosome task. Increase for large subsets. |
 
@@ -55,19 +62,38 @@ It does not split records with multiple observed ALTs or assign a new REF.
 
 ## Outputs
 
+The workflow uses the same prefix for PLINK files, logs and both reports.
+For example, set `output_prefix` to `RNA.v9`.
+
+| `min_mac` | `min_maf` | `include_thresholds_in_prefix` | Chromosome 22 PGEN file |
+| --- | --- | --- | --- |
+| `1` | `0.0` | `true` | `RNA.v9.mac1.maf0.chr22.pgen` |
+| `5` | `0.01` | `true` | `RNA.v9.mac5.maf0.01.chr22.pgen` |
+| `5` | `0.01` | `false` | `RNA.v9.chr22.pgen` |
+
 The arrays `chromosomes`, `pgen`, `pvar`, `psam` and `plink_log` use manifest order.
-For example, chromosome 22 produces `chr22.pgen`, `chr22.pvar`, `chr22.psam` and `chr22.log`.
-Variant IDs use the retained alleles, for example `chr22:100_A_G`.
+The `.pvar`, `.psam` and `.log` files share the same name as the `.pgen` file up to the extension.
+The prefix changes filenames only. Variant IDs use the retained alleles, for example `chr22:100_A_G`.
 The workflow fails if two retained records have the same ID or a chromosome has no eligible records.
 It checks the sample order, variant count, chromosome label and alleles after PLINK conversion.
 
-The `qc_report` output is `phased_vcf.qc.tsv`. It has one row per chromosome and a `TOTAL` row.
-Counts refer to VCF records. Separate records at the same position count separately.
-The total counts samples once. If the input sample counts differ, the total for `input_samples` is `NA`.
+With the default settings, `dropped_samples` is `RNA.v9.mac1.maf0.phased_vcf.dropped_samples.tsv`. It has one row per absent ID and chromosome.
+The columns are `chromosome` and `sample_id`. Rows follow manifest order and then sample list order.
+An ID missing from two chromosomes appears twice. If all IDs match, the file contains just the header.
+Treat this file as participant data. A missing genotype alone does not remove a sample.
+
+With the default settings, `qc_report` is `RNA.v9.mac1.maf0.phased_vcf.qc.tsv`. It has one row per chromosome and a `TOTAL` row.
+In the total row, `selected_samples` counts IDs present in every VCF.
+The `dropped_samples` column counts distinct requested IDs absent from at least one VCF.
+If input sample counts differ, the total for `input_samples` is `NA`.
+Site counts sum across chromosomes. Separate records at the same position count separately.
 
 | Column | Meaning |
 | --- | --- |
-| `input_samples`, `selected_samples` | Number of source and requested participants. |
+| `input_samples` | Samples in the original VCF header. |
+| `requested_samples` | IDs in the input list. |
+| `selected_samples` | Requested IDs present in this VCF. |
+| `dropped_samples` | Requested IDs absent from this VCF. |
 | `input_sites` | All input records on the chromosome. |
 | `original_no_alt`, `original_biallelic`, `original_multiallelic` | Source records with zero, one or multiple listed ALT alleles. |
 | `all_missing` | No called genotypes in the selected samples. |

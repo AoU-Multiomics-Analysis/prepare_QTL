@@ -4,8 +4,10 @@ workflow PhasedVcfToPlink {
   input {
     File manifest
     File sample_list
+    String output_prefix
     Int min_mac = 1
     Float min_maf = 0.0
+    Boolean include_thresholds_in_prefix = true
     Int threads = 4
     Int extra_disk_gb = 100
   }
@@ -14,6 +16,8 @@ workflow PhasedVcfToPlink {
     input:
       manifest = manifest,
       sample_list = sample_list,
+      output_prefix = output_prefix,
+      include_thresholds_in_prefix = include_thresholds_in_prefix,
       min_mac = min_mac, min_maf = min_maf,
       threads = threads, extra_disk_gb = extra_disk_gb
   }
@@ -33,13 +37,18 @@ workflow PhasedVcfToPlink {
     call MakePlink {
       input:
         chromosome = chromosome, vcf = SubsetPhasedVcf.subset_vcf,
-        sample_list = ValidateInputs.samples, qc = SubsetPhasedVcf.qc,
+        sample_list = SubsetPhasedVcf.selected_samples, qc = SubsetPhasedVcf.qc,
+        output_prefix = ValidateInputs.file_prefix,
         threads = threads, extra_disk_gb = extra_disk_gb
     }
   }
 
   call CollectQc {
-    input: reports = MakePlink.report
+    input:
+      reports = MakePlink.report,
+      selected_lists = SubsetPhasedVcf.selected_samples,
+      output_prefix = ValidateInputs.file_prefix,
+      sample_list = ValidateInputs.samples
   }
 
   output {
@@ -49,11 +58,14 @@ workflow PhasedVcfToPlink {
     Array[File] psam = MakePlink.psam
     Array[File] plink_log = MakePlink.log
     File qc_report = CollectQc.qc_report
+    File dropped_samples = CollectQc.dropped_samples
   }
 
   parameter_meta {
     manifest: "TSV with chromosome and vcf columns. One phased multi-sample VCF per autosome."
-    sample_list: "One exact VCF sample ID per line, without a header. Order controls PSAM order."
+    sample_list: "One requested ID per line, without a header. Retain matching IDs in this order. Report absent IDs per chromosome."
+    output_prefix: "Required base name for PLINK files, logs and reports. With the default filters, RNA.v9 gives RNA.v9.mac1.maf0.chr22.pgen."
+    include_thresholds_in_prefix: "Append .macX.mafY using min_mac and min_maf. Set to false to use only the base name."
     min_mac: "Minimum minor allele count in called subset genotypes. At least 1."
     min_maf: "Minimum minor allele frequency in called subset genotypes, from 0 to 0.5."
     extra_disk_gb: "Additional scratch space per chromosome task, beyond its localized input files."
@@ -64,6 +76,8 @@ task ValidateInputs {
   input {
     File manifest
     File sample_list
+    String output_prefix
+    Boolean include_thresholds_in_prefix
     Int min_mac
     Float min_maf
     Int threads
@@ -75,29 +89,46 @@ task ValidateInputs {
     echo "stage=ValidateInputs start_time=$(date -u +%FT%TZ) dimensions=one_manifest,one_sample_list"
     manifest='~{sub(manifest, "'", "'\"'\"'")}'
     samples='~{sub(sample_list, "'", "'\"'\"'")}'
+    output_prefix='~{sub(output_prefix, "'", "'\"'\"'")}'
     for path in "$manifest" "$samples"; do
       if [[ "$path" == *://* || ! -f "$path" || ! -s "$path" || ! -r "$path" ]]; then
         echo "ValidateInputs localization error. Check the manifest and sample list." >&2
         exit 1
       fi
     done
-    python3 - --manifest "$manifest" --samples "$samples" --min-mac ~{min_mac} --min-maf ~{min_maf} \
+    python3 - --manifest "$manifest" --samples "$samples" --output-prefix="$output_prefix" \
+      ~{true="--include-thresholds-in-prefix" false="" include_thresholds_in_prefix} \
+      --min-mac ~{min_mac} --min-maf ~{min_maf} \
       --threads ~{threads} --extra-disk-gb ~{extra_disk_gb} <<'PY'
     import argparse
+    from decimal import Decimal
     import re
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--samples", required=True)
+    parser.add_argument("--output-prefix", required=True)
+    parser.add_argument("--include-thresholds-in-prefix", action="store_true")
     parser.add_argument("--min-mac", type=int, required=True)
     parser.add_argument("--min-maf", type=float, required=True)
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--extra-disk-gb", type=int, required=True)
     args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.output_prefix):
+        raise ValueError("Use 1 to 128 characters for output_prefix. Start with a letter or digit. "
+                         "Use only ASCII letters, digits, periods, underscores and hyphens.")
     if args.min_mac < 1 or not 0 <= args.min_maf <= 0.5:
         raise ValueError("Use min_mac >= 1 and min_maf between 0 and 0.5.")
     if args.threads < 1 or args.extra_disk_gb < 1:
         raise ValueError("threads and extra_disk_gb must be positive.")
+
+    # Use one name for every chromosome and both reports. Keep small MAF values in decimal form.
+    prefix = args.output_prefix
+    if args.include_thresholds_in_prefix:
+        maf = format(Decimal(str(args.min_maf or 0)).normalize(), "f")
+        prefix += f".mac{args.min_mac}.maf{maf}"
+    with open("prefix.txt", "w") as out:
+        print(prefix, file=out)
 
     seen = set()
     with open(args.manifest, encoding="utf-8-sig") as src, open("rows.tsv", "w") as rows:
@@ -133,12 +164,13 @@ task ValidateInputs {
         raise ValueError("The sample list is empty.")
     print(f"stage=ValidateInputs dimensions=chromosomes:{len(seen)},samples:{len(ids)}")
     PY
-    echo "stage=ValidateInputs outputs=rows.tsv,samples.txt completion_time=$(date -u +%FT%TZ)"
+    echo "stage=ValidateInputs outputs=rows.tsv,samples.txt,prefix.txt completion_time=$(date -u +%FT%TZ)"
   >>>
 
   output {
     Array[Array[String]] rows = read_tsv("rows.tsv")
     File samples = "samples.txt"
+    String file_prefix = read_string("prefix.txt")
   }
 
   runtime {
@@ -190,9 +222,8 @@ task SubsetPhasedVcf {
     args = parser.parse_args()
     chrom = str(args.chromosome)
     prefix = "chr" + chrom
-    ids = Path(args.samples).read_text().splitlines()
-    n = len(ids)
-    if not n or len(set(ids)) != n:
+    requested = Path(args.samples).read_text().splitlines()
+    if not requested or len(set(requested)) != len(requested):
         raise ValueError("Expected a nonempty list of unique sample IDs.")
 
     def read_gt(record):
@@ -239,16 +270,21 @@ task SubsetPhasedVcf {
     with open(args.vcf, "rb") as stream, pysam.VariantFile(stream, threads=args.threads) as src, \
             pysam.BGZFile(prefix + ".subset.vcf.gz", "wb") as out:
         input_samples = len(src.header.samples)
-        missing = sum(iid not in src.header.samples for iid in ids)
-        if missing:
-            raise ValueError(f"{missing} requested sample IDs are absent from the VCF for {prefix}.")
+        # Intersect at the VCF header, before reading variants or computing MAC and MAF.
+        ids = [iid for iid in requested if iid in src.header.samples]
+        n = len(ids)
+        dropped = len(requested) - n
+        print(f"stage=SubsetPhasedVcf dimensions=input_samples:{input_samples},requested_samples:{len(requested)},"
+              f"selected_samples:{n},dropped_samples:{dropped}", flush=True)
+        if not ids:
+            raise ValueError(f"No requested sample IDs are present in the VCF for {prefix}.")
+        Path(prefix + ".selected.txt").write_text("\n".join(ids) + "\n")
         # Read the VCF once. HTSlib skips the unselected samples during VCF parsing.
         src.subset_samples(ids)
         index = {iid: i for i, iid in enumerate(src.header.samples)}
         if len(index) != n:
             raise ValueError("Incorrect number of selected VCF samples.")
         order = np.array([index[iid] for iid in ids])
-        print(f"stage=SubsetPhasedVcf dimensions=input_samples:{input_samples},selected_samples:{n}", flush=True)
         # Emit GT only. Full-cohort INFO fields and allele-indexed dosages are stale.
         out.write(b"##fileformat=VCFv4.2\n")
         out.write(f"##contig=<ID={prefix}>\n".encode())
@@ -317,8 +353,8 @@ task SubsetPhasedVcf {
             counts["retained_recovered"] += int(multi)
             counts["missing_gt_retained"] += int(hist[0] // 2)
 
-    row = dict(chromosome=chrom, input_samples=input_samples, selected_samples=n,
-               min_mac=args.min_mac, min_maf=args.min_maf, **counts)
+    row = dict(chromosome=chrom, input_samples=input_samples, requested_samples=len(requested),
+               selected_samples=n, dropped_samples=dropped, min_mac=args.min_mac, min_maf=args.min_maf, **counts)
     with open(prefix + ".qc.tsv", "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=row, delimiter="\t", lineterminator="\n")
         writer.writeheader()
@@ -327,11 +363,12 @@ task SubsetPhasedVcf {
     if not counts["retained_sites"]:
         raise ValueError(f"No eligible biallelic sites for {prefix}. Check the samples and thresholds.")
     PY
-    echo "stage=SubsetPhasedVcf outputs=chr~{chromosome}.subset.vcf.gz,chr~{chromosome}.qc.tsv completion_time=$(date -u +%FT%TZ)"
+    echo "stage=SubsetPhasedVcf outputs=chr~{chromosome}.subset.vcf.gz,chr~{chromosome}.qc.tsv,chr~{chromosome}.selected.txt completion_time=$(date -u +%FT%TZ)"
   >>>
 
   output {
     File subset_vcf = "chr~{chromosome}.subset.vcf.gz"
+    File selected_samples = "chr~{chromosome}.selected.txt"
     File qc = "chr~{chromosome}.qc.tsv"
   }
 
@@ -347,6 +384,7 @@ task SubsetPhasedVcf {
 task MakePlink {
   input {
     Int chromosome
+    String output_prefix
     File vcf
     File sample_list
     File qc
@@ -356,7 +394,7 @@ task MakePlink {
 
   command <<<
     set -euo pipefail
-    prefix=chr~{chromosome}
+    prefix='~{sub(output_prefix, "'", "'\"'\"'")}.chr~{chromosome}'
     echo "stage=MakePlink start_time=$(date -u +%FT%TZ) dimensions=$prefix"
     vcf='~{sub(vcf, "'", "'\"'\"'")}'
     samples='~{sub(sample_list, "'", "'\"'\"'")}'
@@ -375,7 +413,7 @@ task MakePlink {
       exit 1
     fi
     # Check the count and the IDs rebuilt from the retained REF and ALT.
-    awk -v chr="$prefix" '
+    awk -v chr="chr~{chromosome}" '
       NR == FNR {
         if (FNR == 1) {for (i=1; i<=NF; i++) if ($i == "retained_sites") col=i}
         else if (FNR == 2 && col && "chr" $1 == chr) expected=$col
@@ -392,11 +430,11 @@ task MakePlink {
   >>>
 
   output {
-    File pgen = "chr~{chromosome}.pgen"
-    File pvar = "chr~{chromosome}.pvar"
-    File psam = "chr~{chromosome}.psam"
-    File log = "chr~{chromosome}.log"
-    File report = "chr~{chromosome}.verified.tsv"
+    File pgen = "~{output_prefix}.chr~{chromosome}.pgen"
+    File pvar = "~{output_prefix}.chr~{chromosome}.pvar"
+    File psam = "~{output_prefix}.chr~{chromosome}.psam"
+    File log = "~{output_prefix}.chr~{chromosome}.log"
+    File report = "~{output_prefix}.chr~{chromosome}.verified.tsv"
   }
 
   runtime {
@@ -411,18 +449,27 @@ task MakePlink {
 task CollectQc {
   input {
     Array[File] reports
+    Array[File] selected_lists
+    File sample_list
+    String output_prefix
   }
 
   command <<<
     set -euo pipefail
     echo "stage=CollectQc start_time=$(date -u +%FT%TZ) dimensions=chromosomes:~{length(reports)}"
-    python3 - --reports '~{write_lines(reports)}' --count ~{length(reports)} <<'PY'
+    samples='~{sub(sample_list, "'", "'\"'\"'")}'
+    prefix='~{sub(output_prefix, "'", "'\"'\"'")}.phased_vcf'
+    python3 - --reports '~{write_lines(reports)}' --selected-lists '~{write_lines(selected_lists)}' \
+      --samples "$samples" --prefix "$prefix" --count ~{length(reports)} <<'PY'
     import argparse
     import csv
     from pathlib import Path
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--reports", required=True)
+    parser.add_argument("--selected-lists", required=True)
+    parser.add_argument("--samples", required=True)
+    parser.add_argument("--prefix", required=True)
     parser.add_argument("--count", type=int, required=True)
     args = parser.parse_args()
 
@@ -435,44 +482,64 @@ task CollectQc {
         return p
 
     paths = localized(args.reports).read_text().splitlines()
-    if not paths or len(paths) != args.count:
-        raise ValueError("Expected one report per chromosome.")
+    selected_paths = localized(args.selected_lists).read_text().splitlines()
+    requested = localized(args.samples).read_text().splitlines()
+    if not paths or len(paths) != args.count or len(selected_paths) != args.count:
+        raise ValueError("Expected one report and one selected sample list per chromosome.")
+    absent_ids = set()
     rows = []
     seen = set()
     outcomes = ("all_missing", "monomorphic", "two_alts_no_ref", "remaining_multiallelic",
                 "non_sequence", "below_mac", "below_maf", "retained_sites")
-    for path in paths:
-        with localized(path).open() as f:
-            row, = csv.DictReader(f, delimiter="\t")
-        if row["chromosome"] in seen:
-            raise ValueError("Duplicate chromosome in the QC reports.")
-        seen.add(row["chromosome"])
-        if rows and (row.keys() != rows[0].keys() or
-                     any(row[k] != rows[0][k] for k in ("selected_samples", "min_mac", "min_maf"))):
-            raise ValueError("QC columns, sample counts or thresholds differ across chromosomes.")
-        sites = int(row["input_sites"])
-        if (sites != sum(int(row[k]) for k in outcomes) or
-                sites != sum(int(row[k]) for k in ("original_no_alt", "original_biallelic", "original_multiallelic"))):
-            raise ValueError("QC categories do not account for all input records.")
-        rows.append(row)
+    with open(args.prefix + ".dropped_samples.tsv", "w", newline="") as out:
+        writer = csv.writer(out, delimiter="\t", lineterminator="\n")
+        writer.writerow(["chromosome", "sample_id"])
+        for path, selected_path in zip(paths, selected_paths):
+            with localized(path).open() as f:
+                row, = csv.DictReader(f, delimiter="\t")
+            if row["chromosome"] in seen:
+                raise ValueError("Duplicate chromosome in the QC reports.")
+            seen.add(row["chromosome"])
+            if rows and (row.keys() != rows[0].keys() or
+                         any(row[k] != rows[0][k] for k in ("min_mac", "min_maf"))):
+                raise ValueError("QC columns or thresholds differ across chromosomes.")
+            selected = localized(selected_path).read_text().splitlines()
+            kept = set(selected)
+            if not selected or selected != [iid for iid in requested if iid in kept]:
+                raise ValueError("Invalid selected sample IDs or order.")
+            if (int(row["requested_samples"]) != len(requested) or int(row["selected_samples"]) != len(kept)
+                    or int(row["dropped_samples"]) != len(requested) - len(kept)):
+                raise ValueError("Sample counts do not match the QC report.")
+            for iid in requested:
+                if iid not in kept:
+                    writer.writerow([row["chromosome"], iid])
+                    absent_ids.add(iid)
+            sites = int(row["input_sites"])
+            if (sites != sum(int(row[k]) for k in outcomes) or
+                    sites != sum(int(row[k]) for k in ("original_no_alt", "original_biallelic", "original_multiallelic"))):
+                raise ValueError("QC categories do not account for all input records.")
+            rows.append(row)
 
-    total = dict(rows[0], chromosome="TOTAL")
+    # Count a missing participant once across the whole manifest.
+    total = dict(rows[0], chromosome="TOTAL", selected_samples=len(requested) - len(absent_ids),
+                 dropped_samples=len(absent_ids))
     if len({row["input_samples"] for row in rows}) != 1:
         total["input_samples"] = "NA"
     for name in total:
-        if name not in ("chromosome", "input_samples", "selected_samples", "min_mac", "min_maf"):
+        if name not in ("chromosome", "input_samples", "requested_samples", "selected_samples", "dropped_samples", "min_mac", "min_maf"):
             total[name] = sum(int(row[name]) for row in rows)
-    with open("phased_vcf.qc.tsv", "w", newline="") as out:
+    with open(args.prefix + ".qc.tsv", "w", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=total, delimiter="\t", lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
         writer.writerow(total)
     PY
-    echo "stage=CollectQc outputs=phased_vcf.qc.tsv completion_time=$(date -u +%FT%TZ)"
+    echo "stage=CollectQc outputs=$prefix.qc.tsv,$prefix.dropped_samples.tsv completion_time=$(date -u +%FT%TZ)"
   >>>
 
   output {
-    File qc_report = "phased_vcf.qc.tsv"
+    File qc_report = "~{output_prefix}.phased_vcf.qc.tsv"
+    File dropped_samples = "~{output_prefix}.phased_vcf.dropped_samples.tsv"
   }
 
   runtime {
