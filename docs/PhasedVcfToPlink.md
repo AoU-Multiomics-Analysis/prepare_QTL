@@ -1,7 +1,7 @@
 # Subset phased VCFs for QTL analysis
 
 [PhasedVcfToPlink](../workflows/genotype/phased_vcf_to_plink.wdl) reads one phased VCF per autosome.
-It selects the requested participants before counting alleles. It returns one phased PLINK 2 file set per chromosome and a single QC report.
+It selects participants before counting alleles. It returns one phased PLINK 2 file set per chromosome, a QC report and a table of absent IDs.
 
 For example, a full-cohort record can have REF `A` and ALT `C,G`. If the selected samples carry only `A` and `G`, the output has REF `A` and ALT `G`.
 The genotype `0|2` becomes `0|1`, and `2|0` becomes `1|0`.
@@ -26,7 +26,11 @@ Use the phased output VCFs from your data release. Supply a tab-separated manife
 | `chromosome` | One row per autosome. Use `1` through `22` or `chr1` through `chr22`. The two forms refer to the same chromosome. |
 | `vcf` | Coordinate-sorted, single-chromosome VCF with diploid GT calls. Use `.vcf`, `.vcf.gz` or `.vcf.bgz`. Use BGZF for compressed files. |
 
-Every requested sample must occur in each VCF. The workflow rejects duplicate sample requests, partial calls, unphased heterozygotes and chromosome mismatches.
+Supply the full sample list once. Each chromosome task checks that list against the original VCF header before it reads variants.
+It skips absent IDs and preserves the requested order for all matching IDs. An ID absent from one chromosome can still appear in another.
+Check each PSAM file before combining results across chromosomes. The task stops if no requested IDs match its VCF.
+
+The workflow rejects duplicate sample requests, partial calls, unphased heterozygotes and chromosome mismatches.
 It accepts unphased homozygotes and complete missing calls. It uses GT hard calls and discards full-cohort INFO fields, dosages and other FORMAT fields.
 It assumes upstream variant and genotype QC is complete. It applies no additional FILTER, FT, GQ or depth rules.
 
@@ -61,13 +65,23 @@ Variant IDs use the retained alleles, for example `chr22:100_A_G`.
 The workflow fails if two retained records have the same ID or a chromosome has no eligible records.
 It checks the sample order, variant count, chromosome label and alleles after PLINK conversion.
 
+The `dropped_samples` output is `phased_vcf.dropped_samples.tsv`. It has one row per absent ID and chromosome.
+The columns are `chromosome` and `sample_id`. Rows follow manifest order and then sample list order.
+An ID missing from two chromosomes appears twice. If all IDs match, the file contains just the header.
+Treat this file as participant data. A missing genotype alone does not remove a sample.
+
 The `qc_report` output is `phased_vcf.qc.tsv`. It has one row per chromosome and a `TOTAL` row.
-Counts refer to VCF records. Separate records at the same position count separately.
-The total counts samples once. If the input sample counts differ, the total for `input_samples` is `NA`.
+In the total row, `selected_samples` counts IDs present in every VCF.
+The `dropped_samples` column counts distinct requested IDs absent from at least one VCF.
+If input sample counts differ, the total for `input_samples` is `NA`.
+Site counts sum across chromosomes. Separate records at the same position count separately.
 
 | Column | Meaning |
 | --- | --- |
-| `input_samples`, `selected_samples` | Number of source and requested participants. |
+| `input_samples` | Samples in the original VCF header. |
+| `requested_samples` | IDs in the input list. |
+| `selected_samples` | Requested IDs present in this VCF. |
+| `dropped_samples` | Requested IDs absent from this VCF. |
 | `input_sites` | All input records on the chromosome. |
 | `original_no_alt`, `original_biallelic`, `original_multiallelic` | Source records with zero, one or multiple listed ALT alleles. |
 | `all_missing` | No called genotypes in the selected samples. |

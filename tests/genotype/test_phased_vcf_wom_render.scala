@@ -44,7 +44,8 @@ object PhasedVcfWomRender extends App {
     }
     val inputs = task.inputs.map(i => i -> fixture(i.name, i.womType)).toMap
     if (task.name == "CollectQc") {
-      assert(expectedLists.keySet == Set("reports"), "CollectQc requires an array of report Files")
+      assert(expectedLists.keySet == Set("reports", "selected_lists"), "CollectQc requires two File arrays")
+      assert(paths.contains("gs://bucket/sample_list"), "Missing requested sample list")
     } else {
       assert(paths.keySet == requiredFiles(task.name).map("gs://bucket/" + _), s"Check File inputs for ${task.name}")
     }

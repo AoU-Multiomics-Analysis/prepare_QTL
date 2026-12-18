@@ -79,7 +79,7 @@ class PhasedVcfTests(unittest.TestCase):
         self.assertEqual(wf.name, "PhasedVcfToPlink")
         self.assertEqual({d.name for d in wf.inputs if not d.expr}, {"manifest", "sample_list"})
         self.assertEqual({d.name: str(d.type) for d in wf.outputs},
-                         dict(chromosomes="Array[Int]", qc_report="File", **{
+                         dict(chromosomes="Array[Int]", qc_report="File", dropped_samples="File", **{
                              name: "Array[File]" for name in ("pgen", "pvar", "psam", "plink_log")}))
         inputs = json.loads((EXAMPLES / "PhasedVcfToPlink.inputs.json").read_text())
         WDL.values_from_json(inputs, wf.available_inputs, wf.required_inputs, namespace=wf.name)
@@ -101,6 +101,12 @@ class PhasedVcfTests(unittest.TestCase):
                 rows = list(csv.reader(f, delimiter="\t"))
             self.assertEqual([r[0] for r in rows], ["22", "2"])
             scatter, = [node for node in self.workflow.body if isinstance(node, WDL.Tree.Scatter)]
+            calls = {c.name: c for c in scatter.body if isinstance(c, WDL.Tree.Call)}
+            qc, = [c for c in self.workflow.body if isinstance(c, WDL.Tree.Call) and c.name == "CollectQc"]
+            selected = str(calls["MakePlink"].inputs["sample_list"])
+            self.assertTrue(selected.startswith("SubsetPhasedVcf."))
+            self.assertEqual(str(qc.inputs["selected_lists"]), selected)
+            self.assertEqual(str(qc.inputs["sample_list"]), "ValidateInputs.samples")
             vcf, = [d for d in scatter.body if isinstance(d, WDL.Tree.Decl) and d.name == "vcf"]
             self.assertIsInstance(vcf.type, WDL.Type.File)
             for row in rows:
@@ -151,10 +157,16 @@ class PhasedVcfTests(unittest.TestCase):
                             r = self.run_task(name, root, root, **{**args, key: "gs://unlocalized/file"})
                             self.assertNotEqual(r.returncode, 0)
                             self.assertIn("localization error", r.stderr)
-            for paths, bad in [([good], True), (["gs://unlocalized/file"], False), ([root / "absent"], False)]:
-                r = self.run_task("CollectQc", root, root, reports=paths, bad_list=bad)
-                self.assertNotEqual(r.returncode, 0)
-                self.assertIn("localization error", r.stderr)
+            report = root / "qc.tsv"
+            report.write_text("chromosome\trequested_samples\tselected_samples\tdropped_samples\n22\t1\t1\t0\n")
+            qc = dict(reports=[report], selected_lists=[good], sample_list=good)
+            uri = "gs://unlocalized/file"
+            for bad in [dict(bad_list=True), dict(sample_list=uri), dict(selected_lists=[uri]),
+                        dict(reports=[uri]), dict(reports=[root / "absent"])]:
+                with self.subTest(bad=bad):
+                    r = self.run_task("CollectQc", root, root, **{**qc, **bad})
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("localization error", r.stderr)
 
     @unittest.skipUnless(SMOKE in ("native", "docker"), "Run in CI or with PHASED_VCF_SMOKE_TEST=native")
     def test_phased_plink_round_trip(self):
@@ -184,7 +196,8 @@ class PhasedVcfTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             sample_list = root / "sample IDs.txt"
-            sample_list.write_text("Z\n0008\nA\nB\n")
+            sample_list.write_text("absent1\nZ\n0008\nabsent2\nA\nB\nabsent3\n")
+            retained = ["Z", "0008", "A", "B"]
             vcf = root / "chr22.vcf.bgz"
             with pysam.BGZFile(str(vcf), "wb") as stream:
                 stream.write(
@@ -197,19 +210,23 @@ class PhasedVcfTests(unittest.TestCase):
                     row = ["chr22", str(pos), f"rs{pos}", ref, alt, ".", "PASS", f"AC={ac};AN={an}", "GT"]
                     stream.write(("\t".join(row + calls.split()) + "\n").encode())
 
-            common = dict(chromosome=22, sample_list=sample_list, threads=2, extra_disk_gb=50)
+            common = dict(chromosome=22, **RESOURCES)
             for mac, maf, positions in [(1, 0.0, list(expected)), (2, 0.30, [101, 103])]:
                 with self.subTest(min_mac=mac, min_maf=maf):
                     subset, plink = root / f"subset{mac}", root / f"plink{mac}"
                     subset.mkdir()
                     plink.mkdir()
-                    result = self.run_task("SubsetPhasedVcf", root, subset, **common, vcf=vcf,
+                    result = self.run_task("SubsetPhasedVcf", root, subset, **common, vcf=vcf, sample_list=sample_list,
                                            min_mac=mac, min_maf=maf)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    selected = subset / "chr22.selected.txt"
+                    self.assertEqual(selected.read_text().splitlines(), retained)
+                    self.assertNotIn("absent1", result.stdout + result.stderr)
                     qc = subset / "chr22.qc.tsv"
                     with qc.open() as stream:
                         counts, = csv.DictReader(stream, delimiter="\t")
-                    wanted = dict(input_samples=5, selected_samples=4, input_sites=10,
+                    wanted = dict(input_samples=5, requested_samples=7, selected_samples=4, dropped_samples=3,
+                                  input_sites=10,
                                   original_biallelic=4, original_multiallelic=6, all_missing=1,
                                   monomorphic=2, two_alts_no_ref=1, remaining_multiallelic=1,
                                   recovered_biallelic=3, retained_sites=len(positions), non_sequence=0,
@@ -217,7 +234,7 @@ class PhasedVcfTests(unittest.TestCase):
                                   below_mac=0 if mac == 1 else 2, below_maf=0 if mac == 1 else 1,
                                   missing_gt_retained=4 if mac == 1 else 1)
                     self.assertEqual({k: int(counts[k]) for k in wanted}, wanted)
-                    result = self.run_task("MakePlink", root, plink, **common,
+                    result = self.run_task("MakePlink", root, plink, **common, sample_list=selected,
                                            vcf=subset / "chr22.subset.vcf.gz", qc=qc)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     result = self.run_command("MakePlink", root, plink,
@@ -225,7 +242,7 @@ class PhasedVcfTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     rows = [line.split() for line in (plink / "verify.vcf").read_text().splitlines()
                             if not line.startswith("##")]
-                    self.assertEqual(rows[0][9:], sample_list.read_text().splitlines())
+                    self.assertEqual(rows[0][9:], retained)
                     self.assertEqual([int(row[1]) for row in rows[1:]], positions)
                     for row, pos in zip(rows[1:], positions, strict=True):
                         ref, alt, gt = expected[pos]
@@ -234,12 +251,12 @@ class PhasedVcfTests(unittest.TestCase):
                         canonical = {"0/0": "0|0", "1/1": "1|1", "./.": ".|."}
                         self.assertEqual([canonical.get(g, g) for g in calls], gt.split())
 
-    def write_vcf(self, path, rows):
+    def write_vcf(self, path, rows, sample_ids=("S1", "S2", "drop")):
         header = (
-            "##fileformat=VCFv4.2\n##contig=<ID=22>\n##contig=<ID=2>\n"
+            "##fileformat=VCFv4.2\n##contig=<ID=22>\n##contig=<ID=2>\n##contig=<ID=3>\n"
             '##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
             '##FORMAT=<ID=DS,Number=A,Type=Float,Description="Dosage">\n'
-            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tdrop\n"
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(sample_ids) + "\n"
         )
         path.write_text(header + "".join("\t".join(row.split()) + "\n" for row in rows))
 
@@ -270,6 +287,13 @@ class PhasedVcfTests(unittest.TestCase):
                 row, = csv.DictReader(f, delimiter="\t")
             self.assertEqual([row[k] for k in ["original_no_alt", "non_sequence", "retained_recovered"]],
                              ["1", "1", "4"])
+            self.assertEqual(row["dropped_samples"], "0")
+            selected = root / "chr22.selected.txt"
+            self.assertEqual(selected.read_text(), samples.read_text())
+            result = self.run_task("CollectQc", root, root, reports=[root / "chr22.qc.tsv"],
+                                   selected_lists=[selected], sample_list=samples)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / "phased_vcf.dropped_samples.tsv").read_text(), "chromosome\tsample_id\n")
 
     @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
     def test_invalid_chromosome_genotypes_and_missing_samples(self):
@@ -279,7 +303,7 @@ class PhasedVcfTests(unittest.TestCase):
             src = root / "study.vcf"
             samples = root / "ids.txt"
             for ids, records, reason in [
-                ("S1\nS3", [good], "absent"),
+                ("S3\nS4", [good], "No requested sample IDs"),
                 ("S1", [good.replace("22 ", "2 ")], "sorted"),
                 ("S1", [good, good.replace("101", "99")], "sorted"),
                 ("S1", [good.replace("1|0", "0/1")], "Unphased"),
@@ -300,28 +324,37 @@ class PhasedVcfTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             sample_list = root / "samples.txt"
-            sample_list.write_text("S1\nS2\n")
-            reports = []
-            for c in (22, 2):
+            sample_list.write_text("S3\nX\nS2\nS1\n")
+            reports, selected = [], []
+            # The first two chromosomes have equal counts but different retained IDs.
+            for c, ids in [(22, ("S1", "S2", "drop")), (2, ("S1", "S3", "drop")), (3, ("S1", "S2", "S3"))]:
                 work = root / f"input ' $(touch BAD) {c}"
                 work.mkdir()
                 vcf = work / "variants.vcf"
                 self.write_vcf(vcf, [f"{c} 1 . A C . PASS . GT 0|1 0|0 0|0",
-                                     f"{c} 2 . A C,T . PASS . GT 0|2 0|0 0|1"])
+                                     f"{c} 2 . A C,T . PASS . GT 0|2 0|0 0|0"], ids)
                 result = self.run_task("SubsetPhasedVcf", root, work, chromosome=c, sample_list=sample_list,
                                        vcf=vcf, **DEFAULTS)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 reports.append(work / f"chr{c}.qc.tsv")
-            result = self.run_task("CollectQc", root, root, reports=reports)
+                selected.append(work / f"chr{c}.selected.txt")
+            inputs = dict(reports=reports, selected_lists=selected, sample_list=sample_list)
+            result = self.run_task("CollectQc", root, root, **inputs)
             self.assertEqual(result.returncode, 0, result.stderr)
             with (root / "phased_vcf.qc.tsv").open() as f:
                 rows = list(csv.DictReader(f, delimiter="\t"))
-            self.assertEqual([r["chromosome"] for r in rows], ["22", "2", "TOTAL"])
-            self.assertEqual([rows[-1][k] for k in ("selected_samples", "input_sites", "retained_sites",
-                                                    "retained_recovered")], ["2", "4", "4", "2"])
-            broken = reports[0].read_text().replace("\n22\t3\t2\t1\t0.0\t2\t", "\n22\t3\t2\t1\t0.0\t3\t")
-            reports[0].write_text(broken)
-            result = self.run_task("CollectQc", root, root, reports=reports)
+            self.assertEqual([r["chromosome"] for r in rows], ["22", "2", "3", "TOTAL"])
+            self.assertEqual([r["selected_samples"] for r in rows], ["2", "2", "3", "1"])
+            self.assertEqual([r["dropped_samples"] for r in rows], ["2", "2", "1", "3"])
+            self.assertEqual([rows[-1][k] for k in ("requested_samples", "input_sites", "retained_sites",
+                                                    "retained_recovered")], ["4", "6", "6", "3"])
+            self.assertEqual((root / "phased_vcf.dropped_samples.tsv").read_text().splitlines(), [
+                "chromosome\tsample_id", "22\tS3", "22\tX", "2\tX", "2\tS2", "3\tX"])
+            header, record = reports[0].read_text().splitlines()
+            fields = record.split("\t")
+            fields[header.split("\t").index("input_sites")] = "3"
+            reports[0].write_text(header + "\n" + "\t".join(fields) + "\n")
+            result = self.run_task("CollectQc", root, root, **inputs)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("QC categories", result.stderr)
 
