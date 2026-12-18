@@ -1,5 +1,11 @@
 #!/usr/bin/env Rscript
 
+# Use Torino's auto rule on the retained columns. It also bins matrices with
+# exactly 60,000 and 1,000,000 columns, which the study script skipped.
+adaptive_bin_width <- function(n_positions) {
+  as.integer(torino::choose_merge_n(n_positions))
+}
+
 # Step 3 emits plain comma-separated fields. Read one sample at a time so that
 # wide genes do not require one readr column object per genomic position.
 read_gene <- function(opt) {
@@ -27,8 +33,13 @@ read_gene <- function(opt) {
     stop("Invalid or unordered genomic coordinates")
   }
 
-  # Keep only eligible rows in memory, in their original order.
-  counts <- matrix(0, nrow = opt$n_eligible, ncol = opt$n_positions)
+  # Group consecutive retained columns. The genomic labels may have gaps.
+  width <- adaptive_bin_width(length(coords))
+  n_bins <- length(coords) %/% width
+  last <- seq_len(n_bins) * width
+  bin_map <- tibble::tibble(first_index = last - width + 1L, last_index = last)
+  counts <- matrix(0, nrow = opt$n_eligible, ncol = n_bins)
+  dropped_counts <- numeric(opt$n_eligible)
   eligible <- logical(length(samples))
   total <- 0
   kept <- 0L
@@ -48,14 +59,32 @@ read_gene <- function(opt) {
       kept <- kept + 1L
       if (kept > opt$n_eligible) stop("More eligible samples than expected. Check min_counts.")
       eligible[i] <- TRUE
-      counts[kept, ] <- values
+      # As in Torino, apply min_counts before dropping a partial final bin.
+      # Sum one sample at a time to avoid storing the full unbinned matrix.
+      if (width == 1L) {
+        counts[kept, ] <- values
+      } else {
+        bins <- colSums(matrix(values[seq_len(n_bins * width)], nrow = width))
+        counts[kept, ] <- bins
+        dropped_counts[kept] <- depth - sum(bins)
+      }
     }
   }
   if (length(readLines(con, n = 1L))) stop("Unexpected extra matrix row")
   if (kept != opt$n_eligible) stop("Fewer eligible samples than expected. Check min_counts.")
   if (total != opt$filtered_counts) stop("Matrix total differs from filtered_counts")
-  dimnames(counts) <- list(samples[eligible], coords)
-  list(samples = samples, counts = counts)
+  dimnames(counts) <- list(samples[eligible], coords[bin_map$first_index])
+  names(dropped_counts) <- samples[eligible]
+  list(samples = samples, counts = counts, coords_all = coords, bin_width = width,
+       bin_map = bin_map, dropped_counts = dropped_counts)
+}
+
+prepare_gene_counts <- function(gene) {
+  # Eligibility and binning are complete. Only add Torino's seeded boundary columns.
+  prepared <- torino::prepare_counts(gene$counts, min_counts = 0L, n = 1L)
+  colnames(prepared) <- c("boundary_left", colnames(gene$counts), "boundary_right")
+  if (any(rowSums(prepared) > .Machine$integer.max)) stop("Library size overflow")
+  prepared
 }
 
 # Torino returns NULL on some solver errors. Verify both axes before export.
@@ -79,12 +108,11 @@ checked_usage <- function(fit, gene, k) {
 
 fit_gene <- function(opt) {
   gene <- read_gene(opt)
-  # The pilot uses one position per column. Keep both artificial boundaries
-  # distinct from the genomic coordinates, even for genes with masked gaps.
-  prepared <- torino::prepare_counts(gene$counts, min_counts = opt$min_counts, n = 1L)
-  colnames(prepared) <- c("boundary_left", colnames(gene$counts), "boundary_right")
-  if (any(rowSums(prepared) > .Machine$integer.max)) stop("Library size overflow")
-  message("Fitting ", opt$gene_id, " with ", nrow(prepared), " samples, K=", opt$k)
+  prepared <- prepare_gene_counts(gene)
+  n_bins <- ncol(gene$counts)
+  dropped_positions <- opt$n_positions %% gene$bin_width
+  message("Fitting ", opt$gene_id, " with ", nrow(prepared), " samples, K=", opt$k,
+          ", bin width=", gene$bin_width, ", bins=", n_bins)
   reached_limit <- FALSE
   start <- proc.time()[["elapsed"]]
   fit <- withCallingHandlers(
@@ -98,8 +126,10 @@ fit_gene <- function(opt) {
   solver_seconds <- proc.time()[["elapsed"]] - start
   usage <- checked_usage(fit, gene, opt$k)
   result <- list(
-    gene = opt$gene_id, coords_all = colnames(gene$counts), sample_order = gene$samples,
-    k = opt$k, seed = opt$seed, min_counts = opt$min_counts, bin_width = 1L,
+    gene = opt$gene_id, coords_all = gene$coords_all, sample_order = gene$samples,
+    k = opt$k, seed = opt$seed, min_counts = opt$min_counts,
+    bin_width = gene$bin_width, bin_map = gene$bin_map,
+    dropped_positions = dropped_positions, dropped_counts = gene$dropped_counts,
     iteration_limit = reached_limit, torino_version = as.character(packageVersion("torino"))
   )
   result[[paste0("torino_K", opt$k)]] <- fit
@@ -109,9 +139,11 @@ fit_gene <- function(opt) {
   # One R process handles one gene. Its elapsed time includes package loading and output.
   message(sprintf(
     paste("stage=FactorizeGenes gene_id=%s n_samples=%d n_eligible=%d n_positions=%d",
+          "bin_width=%d n_bins=%d dropped_positions=%d dropped_counts=%.0f",
           "k=%d seed=%d solver_seconds=%.3f gene_seconds=%.3f iteration_limit=%s"),
-    opt$gene_id, opt$n_samples, opt$n_eligible, opt$n_positions, opt$k, opt$seed,
-    solver_seconds, proc.time()[["elapsed"]], reached_limit
+    opt$gene_id, opt$n_samples, opt$n_eligible, opt$n_positions,
+    gene$bin_width, n_bins, dropped_positions, sum(gene$dropped_counts),
+    opt$k, opt$seed, solver_seconds, proc.time()[["elapsed"]], reached_limit
   ))
 }
 

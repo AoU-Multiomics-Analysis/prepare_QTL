@@ -94,13 +94,14 @@ class FilteredAggregationTests(unittest.TestCase):
             filter_plan=PLAN, min_counts=min_counts, flank_bp=0), **options)
 
     def required_samples(self, ids, *, min_samples_pct, min_counts=100, **options):
+        options.setdefault("factorization_k", None)
         work = self.run_stage("PlanMatrices", dict(
             gene_table=TABLE, chromosomes=["chr1"], sample_ids=ids, track_names=[s + ".chr1.rows.zip" for s in ids],
             coverage_summaries=[], bigwig_count=0, min_counts=min_counts,
             min_samples_pct=min_samples_pct, **options))
         return int((work / "required_samples.txt").read_text())
 
-    def merge(self, size, tracks, pct=95.0, min_counts=100):
+    def merge(self, size, tracks, pct=95.0, min_counts=100, **overrides):
         # The planner sees the entire Step 3 sample list before any batches run.
         required = self.required_samples(self.paths[SAMPLES].read_text().splitlines(),
                                          samples_per_batch=size, min_samples_pct=pct, min_counts=min_counts)
@@ -115,6 +116,7 @@ class FilteredAggregationTests(unittest.TestCase):
             blocks.append(uri)
         self.args = dict(chromosome="chr1", blocks=blocks, gene_index=INDEX, sample_list=SAMPLES,
                          samples_per_batch=size, genes_per_batch=2, min_counts=min_counts, required_samples=required)
+        self.args.update(overrides)
         return self.run_stage("MergeGeneMatrices", self.args)
 
     def test_filter_inputs_have_no_task_defaults_or_bypass(self):
@@ -134,8 +136,44 @@ class FilteredAggregationTests(unittest.TestCase):
         for cutoff, kept in [(99, ["KEEP", "DROP"]), (101, [])]:
             with self.subTest(min_counts=cutoff):
                 work = self.merge(100, self.zips, pct=100.0, min_counts=cutoff)
-                self.assertEqual(list(read_table(work / "chr1.filtered.genes.tsv")), kept)
-                self.assertTrue((work / "chr1.filter_stats.tsv").is_file())
+                stats = read_table(work / "chr1.filter_stats.tsv")
+                self.assertEqual([g for g, row in stats.items() if row["status"] == "kept"], kept)
+                self.assertEqual(len(list(work.glob("*.filtered_matrices.tar"))), 1 if kept else 0)
+
+    def test_split_only_retained_genes_after_combining_all_sample_blocks(self):
+        # DROP only passes in the first two sample blocks. It must not take a batch slot.
+        for gid in ("LNC", "OVER"):
+            self.rules[gid] = dict(status="candidate", reference_bases=3, overlap_bases=0, mask=[])
+        self.plan()
+        for i, uri in enumerate(self.bigwigs):
+            row = [100, 500, 0, 0, 0, 0, 100 if i < 29 else 99, 0, 500, 0, 0, 0, 101, 0, 0, 0, 102, 0]
+            track(self.paths[uri], {"chr1": row})
+        baseline = self.merge(12, self.bigwigs)
+        genes = ["KEEP", "LNC", "OVER"]
+        full_stats = read_table(baseline / "chr1.filter_stats.tsv")
+        self.assertEqual(full_stats["DROP"]["status"], "too_few_samples")
+        index = read_table(baseline / "chr1.filtered.genes.tsv")
+        self.assertEqual(list(index), genes)
+        self.assertEqual(read_table(baseline / "chr1.batch_stats.tsv"), {g: full_stats[g] for g in genes})
+        with tarfile.open(baseline / "chr1.filtered_matrices.tar") as archive:
+            matrices = {name: archive.extractfile(name).read() for name in archive.getnames()}
+        for limit in (1, 2):
+            with self.subTest(genes_per_archive=limit):
+                args = dict(self.args, genes_per_batch=1, genes_per_archive=limit)
+                work = self.run_stage("MergeGeneMatrices", args)
+                self.assertEqual(read_table(work / "chr1.filter_stats.tsv"), full_stats)
+                batches = [genes[i:i + limit] for i in range(0, len(genes), limit)]
+                for suffix in ("filtered_matrices.tar", "filtered.genes.tsv", "batch_stats.tsv"):
+                    self.assertEqual(len(list(work.glob("*." + suffix))), len(batches))
+                for i, batch in enumerate(batches, 1):
+                    prefix = f"chr1.batch-{i:06d}"
+                    for suffix, expected in (("filtered.genes.tsv", index), ("batch_stats.tsv", full_stats)):
+                        table = read_table(work / f"{prefix}.{suffix}")
+                        self.assertEqual(list(table.values()), [expected[g] for g in batch])
+                    with tarfile.open(work / f"{prefix}.filtered_matrices.tar") as archive:
+                        self.assertEqual(archive.getnames(), [g + ".csv.gz" for g in batch])
+                        for name in archive.getnames():
+                            self.assertEqual(archive.extractfile(name).read(), matrices[name])
 
     def test_tpm_plan_flows_directly_into_batched_matrices(self):
         self.tasks["PrepareFilters"] = WDL.load(str(SOURCE.with_name("prepare_filters.wdl"))).tasks[0]
@@ -241,15 +279,16 @@ class FilteredAggregationTests(unittest.TestCase):
         self.plan()
         self.build(0, 10, self.zips, fail="mask")
 
-    def test_empty_filtered_archive_and_header_only_index(self):
+    def test_no_retained_genes_emits_reports_without_fit_batches(self):
         for gid in ("KEEP", "DROP"):
             self.rules[gid] = self.rules["LNC"]
         self.plan()
         work = self.merge(12, self.zips)
-        self.assertEqual(read_table(work / "chr1.filtered.genes.tsv"), {})
+        for suffix in ("filtered_matrices.tar", "filtered.genes.tsv", "batch_stats.tsv"):
+            self.assertFalse(list(work.glob("*." + suffix)))
+        self.assertEqual(len(read_table(work / "chr1.filter_stats.tsv")), 4)
         self.assertEqual(len(read_table(work / "chr1.excluded_genes.tsv")), 4)
-        with tarfile.open(work / "chr1.filtered_matrices.tar") as archive:
-            self.assertEqual(archive.getnames(), [])
+        self.assertTrue((work / "chr1.masked_regions.bed.gz").is_file())
 
     def test_explicit_and_fractional_percentages_use_the_step_three_cohort(self):
         for n, required in [(1, 1), (33, 1), (34, 2), (1000, 30), (1001, 31), (2000, 60)]:
@@ -262,7 +301,7 @@ class FilteredAggregationTests(unittest.TestCase):
     def test_invalid_cohort_threshold_stops_before_scatter(self):
         args = dict(gene_table=TABLE, chromosomes=["chr1"], sample_ids=self.samples,
                     track_names=[Path(t).name for t in self.zips],
-                    coverage_summaries=[], bigwig_count=0, min_counts=100, min_samples_pct=3.0)
+                    coverage_summaries=[], bigwig_count=0, min_counts=100, min_samples_pct=3.0, factorization_k=None)
         for change in [dict(min_samples_pct=100.1), dict(min_samples_pct=0),
                        dict(min_samples_pct=-1.0), dict(min_counts=0)]:
             self.run_stage("PlanMatrices", {**args, **change}, fail="min_samples")

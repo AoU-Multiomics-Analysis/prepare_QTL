@@ -43,6 +43,10 @@ jobs:
           cache-to: type=gha,mode=max,scope=torino-factorization
       - name: Run the Step 4 task on synthetic Step 3 output
         run: python3 tests/torino/smoke_factorization.py --image "$IMAGE"
+      - name: Check adaptive position binning in the new image
+        run: |
+          docker run --rm -i --network=none --user "$(id -u):$(id -g)" \
+            "$IMAGE" Rscript --vanilla - < tests/torino/smoke_binning.R
       - name: Save the tested image
         if: github.event_name == 'push'
         run: |

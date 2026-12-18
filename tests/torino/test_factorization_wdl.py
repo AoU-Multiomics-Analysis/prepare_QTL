@@ -36,10 +36,10 @@ class FactorizationWorkflowTests(unittest.TestCase):
         with tarfile.open(self.paths[self.files["matrix_archive"]], "w"):
             pass
 
-    def execute(self, genes=None, missing=None):
+    def execute(self, genes=None, missing=None, **overrides):
         work = Path(tempfile.mkdtemp(dir=self.root))
         paths = {uri: path for uri, path in self.paths.items() if uri != missing}
-        inputs = dict(self.files, k=2, min_counts=100, gene_ids=genes, docker_image="test:local")
+        inputs = dict(self.files, k=2, min_counts=100, gene_ids=genes, docker_image="test:local", **overrides)
         # Run only local checks here. The separate image job exercises the actual R solver.
         with patch.dict(os.environ, TORINO_DOCKER_TEST="0", TORINO_HOME=str(ROOT / "tools/torino")):
             result = run_task(self.task, inputs, paths, work, localize_lists=missing != "generated")
@@ -52,6 +52,16 @@ class FactorizationWorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         with tarfile.open(work / "fits.tar") as archive:
             self.assertFalse([m for m in archive if m.isfile()])
+
+    def test_batch_name_is_safe_and_preserves_the_standalone_default(self):
+        work, result = self.execute(output_prefix="chr21.batch-000001.")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((work / "chr21.batch-000001.fits.tar").is_file())
+        self.assertFalse((work / "fits.tar").exists())
+        for prefix in ["../", "foo'$(touch UNSAFE)."]:
+            _, result = self.execute(output_prefix=prefix)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Invalid output prefix", result.stderr)
 
     def test_rejects_empty_unknown_and_injected_gene_selections(self):
         for genes, message in [([], "empty"), (["G"], "absent"),

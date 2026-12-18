@@ -8,9 +8,11 @@
 3. Export the selected samples from Terra as a TSV manifest. Merge the rows
    by chromosome and sample batch. Each batch applies the Step 2b masks.
    The final chromosome merge checks how many samples have enough remaining
-   counts to keep each gene.
-4. Fit each retained gene across all eligible samples. The task logs the
-   solver time and the total R processing time for each gene.
+   counts to keep each gene. It writes the retained genes in batches.
+4. Set `factorization_k` and `factorization_image` in Step 3 to fit one batch
+   per job. You can also run Step 4 separately on a saved batch. Each fit
+   uses all eligible samples for that gene. The task logs the solver time
+   and the total R processing time for each gene.
 
 Keep the bigWigs, summaries and ZIPs. If you already have these files,
 you can prepare the plan and run step 3 without reading the BAMs again.
@@ -236,7 +238,7 @@ matrices. Only pilot samples contribute to the pilot count filter.
 
 Run [TorinoGeneMatrices](gene_matrices.wdl) once for the sample set.
 Use the Dockstore entry `torino_gene_matrices`. The workflow creates the
-sample batches automatically.
+sample and gene batches automatically.
 
 ### Required inputs
 
@@ -342,6 +344,31 @@ if a worker fails. They increase the number of tasks and create intermediate
 ZIP files in the workflow bucket. The final task still needs all the blocks
 for its chromosome. No additional BAM processing is necessary.
 
+### Gene batches for factorization
+
+Set `genes_per_archive` to the maximum number of retained genes per TAR.
+The default is 50. The chromosome merge writes each matrix directly into
+one TAR after the cohort filter. Each matrix keeps all sample rows.
+The merge also writes an index and a table of filter statistics for that TAR.
+
+Leave `factorization_k` blank to save the batches only. To fit the genes,
+set `factorization_k` to the number of factors per gene. Set
+`factorization_image` to the full image reference, including `@sha256:`
+and the digest. Copy the reference from the **publish** job summary in the
+[image build](https://github.com/AoU-Multiomics-Analysis/prepare_QTL/actions/workflows/torino-factorization-image.yml)
+on `main`. Use the same reference for `docker_image` in Step 4.
+The planner checks the digest format. Select a release with adaptive binning.
+
+The workflow starts one [FactorizeGenes task](factorization.wdl) per batch.
+Each task receives one TAR, its two tables, the shared sample order and the
+original `min_counts`. Jobs can run in parallel. Each job uses seed 1, fits
+one gene at a time and logs the time for each gene.
+
+For example, set the image, select `chromosomes = ["chr21"]` and set `factorization_k = 2`.
+If 117 genes pass the filter and `genes_per_archive = 50`, the merge writes
+three archives. The fit jobs process 50, 50 and 17 genes. The gene count
+limits the number of fits per job. Long genes can still use more memory.
+
 ### Gene windows and counts
 
 The [Torino human analysis](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=9)
@@ -368,7 +395,12 @@ junctions or genotypes are required.
 | `chromosomes` | All chromosomes in `genes.tsv` | Optional `Array[String]?`. Select a subset or set the output order. |
 | `flank_bp` | `50` | Bases added to each end of the gene. |
 | `samples_per_batch` | `100` | Maximum samples per block on each chromosome. |
-| `genes_per_batch` | `64` | Genes processed together within each task. This controls open files and temporary disk use. |
+| `genes_per_batch` | `64` | Maximum genes to stage together inside a build or merge task. This controls temporary disk use and open files. |
+| `genes_per_archive` | `50` | Maximum retained genes per matrix archive and optional fit job. |
+| `factorization_k` | Omitted | Set to a positive number of factors per gene to run Step 4 in this workflow. |
+| `factorization_image` | Omitted | Required with `factorization_k`. Supply the full image reference with its SHA-256 digest. |
+| `factorization_memory_gb` | `16` | Memory in GB per fit job. |
+| `factorization_extra_disk_gb` | `20` | Additional disk space in GB per fit job for extraction and results. |
 | `memory_gb` | `8` | Memory per build or merge task. |
 | `extra_disk_gb` | `50` | Additional working space per task. |
 | `preemptible_attempts` | `1` | Preemptible attempts per build or merge task. |
@@ -386,13 +418,30 @@ increases memory use and temporary disk space.
 
 ### Outputs
 
-The `sample_order` File lists one sample ID per line in matrix row order.
-Each output below is an `Array[File]` in chromosome order.
+The `sample_order` file is `samples.txt` from `PlanMatrices`. It lists one
+sample ID per line in matrix row order. All batches use the same file.
+
+#### Batch outputs
+
+The following arrays use chromosome order, then batch order.
+Match files by their common prefix. If only one batch remains on a chromosome,
+the prefix is the chromosome name alone. A chromosome with no retained genes
+produces reports only and starts no fit jobs.
 
 | Output | Example file | Contents |
 | --- | --- | --- |
-| `matrix_archives` | `chr1.filtered_matrices.tar` | One gzip-compressed `<gene_id>.csv.gz` per retained gene |
-| `gene_indexes` | `chr1.filtered.genes.tsv` | Gene IDs, symbols, strands, gene and window coordinates, retained dimensions and filenames |
+| `matrix_archives` | `chr21.batch-000001.filtered_matrices.tar` | One gzip-compressed `<gene_id>.csv.gz` per retained gene |
+| `gene_indexes` | `chr21.batch-000001.filtered.genes.tsv` | Gene IDs, symbols, strands, coordinates, dimensions and filenames for the batch |
+| `batch_filter_stats` | `chr21.batch-000001.batch_stats.tsv` | Filter statistics for the genes in this archive |
+| `fit_archives` | `chr21.batch-000001.fits.tar` | One RDS and usage TSV per gene. The array is empty when `factorization_k` is omitted. |
+
+#### Chromosome reports
+
+These arrays still have one file per selected chromosome.
+Each report includes the full set of applicable genes for that chromosome.
+
+| Output | Example file | Contents |
+| --- | --- | --- |
 | `filter_stats` | `chr1.filter_stats.tsv` | Overlap, counts before and after masking and eligible sample count per gene |
 | `excluded_genes` | `chr1.excluded_genes.tsv` | Excluded genes and reasons |
 | `masked_regions` | `chr1.masked_regions.bed.gz` | Chromosome, start, end and target gene ID for each masked interval |
@@ -402,7 +451,9 @@ distinguish biotype, missing principal exons, excessive overlap and too
 few eligible samples. The report uses `NA` for statistics that the workflow
 did not calculate.
 
-For multiple batches, each `.csv.gz` contains one gzip member per block.
+#### Matrix contents
+
+For multiple sample batches, each `.csv.gz` contains one gzip member per block.
 Read all members to get every sample. Python's `gzip.open` and `gzip -dc`
 read the complete CSV. If a reader stops at the first member, set
 `samples_per_batch` to the cohort size or larger for a single gzip member.
@@ -417,25 +468,46 @@ S2,0,1,0
 S1,2,0,0
 ```
 
-### Before factorization
+### Adaptive position binning
 
-Each retained matrix contains **every sample row** in the original order.
-Before binning, exclude rows below the same `min_counts` threshold for
-that gene. Use the position labels in the CSV header because masks can
-leave gaps. See the [factorization review](factorization-review.md).
+The factorization task uses [Torino's automatic bin widths](https://github.com/cfbuenabadn/torino/blob/b9b430a44bd5f3beb0cd6441b9325e9ef3b88ca2/R/run_torino_gene.R#L10-L20)
+in both workflows. The Step 3 archives retain all positions left after masking.
+You can reuse them with a factorization image that includes adaptive binning.
 
-## Step 4. Fit Torino factors for one chromosome
+| Retained positions per gene | Columns per bin |
+| --- | ---: |
+| 1 to 15,000 | 1 |
+| 15,001 to 60,000 | 3 |
+| 60,001 to 1,000,000 | 9 |
+| More than 1,000,000 | 30 |
 
-Run [TorinoFactorization](factorization.wdl) on one filtered chromosome.
+The [study script](https://github.com/cfbuenabadn/torino_paper/blob/940f3289e6a150dcf19bec826e1d21c1c5f2f974/code/scripts/run_torino_factorization.R#L22-L36)
+skips binning at exactly 60,000 and 1,000,000. We include both upper limits
+as shown in the table.
+
+Each sample must meet `min_counts` after masking and before binning.
+The reader sums consecutive retained columns, even across gaps in the genomic
+coordinates. It drops an incomplete final bin as Torino does. It keeps
+the sample eligible if the remaining count falls below the threshold.
+
+Each gene log reports the original `n_positions`, `bin_width`, `n_bins`,
+`dropped_positions` and total `dropped_counts` across eligible samples.
+The RDS stores the [position map and per-sample counts](../../tools/torino/README.md#outputs).
+The two artificial boundary columns are separate from these bins.
+
+## Step 4. Fit Torino factors for one saved archive
+
+Use [TorinoFactorization](factorization.wdl) to fit or repeat one batch.
+If Step 3 already produced the fits you need, skip this step.
 The Dockstore entry is `torino_factorization`. The workflow uses one task.
 Cromwell localizes the four input files once. The task reads the archive
 once and fits each selected gene in a separate R process, one at a time.
 
 | Required input | Value |
 | --- | --- |
-| `matrix_archive` | One File from Step 3 `matrix_archives`, for example `chr21.filtered_matrices.tar` |
+| `matrix_archive` | One File from Step 3 `matrix_archives`, for example `chr21.batch-000001.filtered_matrices.tar` |
 | `gene_index` | The corresponding File from `gene_indexes` |
-| `filter_stats` | The corresponding File from `filter_stats` |
+| `filter_stats` | Use the matching file from `batch_filter_stats`. For older whole-chromosome TARs, use the original chromosome `filter_stats` file. |
 | `sample_order` | The shared sample order File from the same run |
 | `min_counts` | The same positive integer as in Step 3 |
 | `k` | Number of factors to fit for each gene |
@@ -446,8 +518,8 @@ array of exact IDs from the index, including version suffixes.
 An empty list, duplicate IDs and unknown IDs stop the job. The other
 optional inputs are `seed` (1), `memory_gb` (16) and `extra_disk_gb` (20).
 Allow disk space for the largest extracted matrix, the fitted results and
-a second copy of the results in the output TAR. A full-resolution fit on a
-long gene can exceed the default memory.
+a second copy of the results in the output TAR. A long gene can exceed the default
+memory even after binning.
 
 Check the task log for `stage=FactorizeGenes gene_id=` in stderr.
 Each completed gene reports `solver_seconds` for the Torino solver and
@@ -465,12 +537,12 @@ interpreting a fit. A failed fit stops the task. See the
 
 To reuse the task in another WDL 1.0 workflow in this directory, add
 `import "factorization.wdl" as Factor` before the workflow. Call
-`Factor.FactorizeGenes` with the same inputs. Inside a chromosome scatter,
-pass the matching chromosome's archive, index and filter statistics
-directly as Files. Share the sample order across calls.
+`Factor.FactorizeGenes` with the same inputs. Pass the matching batch archive,
+index and filter statistics directly as Files. Share the sample order across calls.
 
 ## Verification
 
-The [GitHub Actions check](../../.github/workflows/torino-coverage.yml) is
-configured to test the tasks in the pinned image. No complete workflow has
-run on Terra.
+The [coverage checks](../../.github/workflows/torino-coverage.yml) test the
+matrix tasks and the WDL inputs. The [factorization build](../../.github/workflows/torino-factorization-image.yml)
+fits a batch from synthetic Step 3 outputs and checks adaptive binning.
+The combined workflow has not run on Terra.

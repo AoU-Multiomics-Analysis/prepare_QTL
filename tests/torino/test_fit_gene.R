@@ -20,6 +20,41 @@ test_that("the threshold applies to all masked rows, including later gzip member
   expect_identical(gene$samples, c("NA", "001.20", "100.10", "A.1"))
   expect_equal(gene$counts, matrix(c(2,2,0, 0,4,6, 4,0,0), nrow = 3, byrow = TRUE,
     dimnames = list(c("NA", "100.10", "A.1"), c("chr1:1", "chr1:3", "chr1:4"))))
+  expect_identical(gene$coords_all, colnames(gene$counts))
+  expect_equal(gene$bin_map, tibble::tibble(first_index = 1:3, last_index = 1:3))
+  expect_equal(gene$dropped_counts, c("NA" = 0, "100.10" = 0, "A.1" = 0))
+})
+
+test_that("adaptive bin widths include the upper cutoff in each range", {
+  sizes <- c(14999L, 15000L, 15001L, 59999L, 60000L, 60001L, 999999L, 1000000L, 1000001L)
+  expect_identical(vapply(sizes, adaptive_bin_width, integer(1)), c(1L, 1L, 3L, 3L, 3L, 9L, 9L, 9L, 30L))
+})
+
+test_that("binning matches Torino after masking, including gaps and a partial final group", {
+  x <- fixture()
+  coords <- paste0("chr1:", c(1L, 3:15003))
+  raw <- matrix(0, nrow = 4, ncol = length(coords), dimnames = list(readLines(x$sample_order), coords))
+  raw[1, c(1, 3, 15002)] <- c(2, 1, 1)  # Eligible at 4, then 3 after dropping the tail.
+  raw[2, 1:3] <- 1
+  raw[3, c(1:4, 15001, 15002)] <- 1:6
+  raw[4, 15000] <- 4
+  con <- gzfile(x$matrix, "wt")
+  writeLines(paste(c("Sample_ID", coords), collapse = ","), con)
+  for (id in rownames(raw)) writeLines(paste(c(id, raw[id, ]), collapse = ","), con)
+  close(con)
+  gene <- read_gene(modifyList(x, list(n_positions = ncol(raw), window_end = 15004L,
+                                       filtered_counts = sum(raw))))
+  starts <- seq.int(1L, 14998L, by = 3L)
+  expect_identical(gene$bin_width, 3L)
+  expect_identical(gene$coords_all, coords)
+  expect_equal(gene$bin_map, tibble::tibble(first_index = starts, last_index = starts + 2L))
+  expect_identical(colnames(gene$counts), coords[starts])
+  expect_equal(gene$dropped_counts, c("NA" = 1, "100.10" = 11, "A.1" = 0))
+  expect_equal(rowSums(gene$counts), c("NA" = 3, "100.10" = 10, "A.1" = 4))
+
+  expected <- torino::prepare_counts(raw, min_counts = x$min_counts, n = 3L)
+  colnames(expected)[c(1L, ncol(expected))] <- c("boundary_left", "boundary_right")
+  expect_equal(prepare_gene_counts(gene), expected)
 })
 
 test_that("a mismatched Step 3 order, count threshold or report stops the fit", {

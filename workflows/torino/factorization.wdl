@@ -35,9 +35,9 @@ workflow TorinoFactorization {
     }
 
     parameter_meta {
-        matrix_archive: "One filtered chromosome TAR from TorinoGeneMatrices."
-        gene_index: "Step 3 gene index for the same chromosome."
-        filter_stats: "Step 3 filter statistics for the same chromosome."
+        matrix_archive: "One filtered matrix TAR from TorinoGeneMatrices."
+        gene_index: "Step 3 gene index for the same archive."
+        filter_stats: "Use the matching batch_filter_stats file from Step 3."
         sample_order: "Sample order from the same Step 3 run."
         min_counts: "Use the same count threshold as Step 3."
         k: "Number of factors per gene."
@@ -46,7 +46,7 @@ workflow TorinoFactorization {
     }
 }
 
-# A parent workflow can import this task and pass the outputs of one chromosome merge.
+# A parent workflow can import this task and pass one batch from a chromosome merge.
 task FactorizeGenes {
     input {
         File matrix_archive
@@ -60,6 +60,7 @@ task FactorizeGenes {
         Int seed = 1
         Int memory_gb = 16
         Int extra_disk_gb = 20
+        String output_prefix = ""
     }
 
     Int disk_gb = ceil(size([matrix_archive, gene_index, filter_stats, sample_order], "GB")) + extra_disk_gb
@@ -68,6 +69,11 @@ task FactorizeGenes {
         set -euo pipefail
         echo "stage=FactorizeGenes start_time=$(date -u +%FT%TZ) dimensions=k~{k} seed=~{seed}"
         export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 RCPP_PARALLEL_NUM_THREADS=1
+        prefix='~{sub(output_prefix, "'", "'\"'\"'")}'
+        if [[ -n "$prefix" && ! "$prefix" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\.$ ]]; then
+            echo "Invalid output prefix" >&2
+            exit 1
+        fi
         selection=(--all-genes)
         if ~{true="true" false="false" defined(gene_ids)}; then
             selection=(--gene-list '~{write_lines(select_first([gene_ids, []]))}' \
@@ -80,12 +86,12 @@ task FactorizeGenes {
             --sample-order '~{sub(sample_order, "'", "'\"'\"'")}' \
             --min-counts ~{min_counts} --k ~{k} --seed ~{seed} \
             "${selection[@]}" --out-dir fits
-        COPYFILE_DISABLE=1 tar -cf fits.tar -C fits .
-        echo "stage=FactorizeGenes completion_time=$(date -u +%FT%TZ) elapsed_seconds=$SECONDS outputs=fits.tar"
+        COPYFILE_DISABLE=1 tar -cf "${prefix}fits.tar" -C fits .
+        echo "stage=FactorizeGenes completion_time=$(date -u +%FT%TZ) elapsed_seconds=$SECONDS outputs=${prefix}fits.tar"
     >>>
 
     output {
-        File fits = "fits.tar"
+        File fits = "~{output_prefix}fits.tar"
     }
 
     runtime {

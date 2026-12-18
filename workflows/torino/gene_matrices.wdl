@@ -1,5 +1,7 @@
 version 1.0
 
+import "factorization.wdl" as Factor
+
 workflow TorinoGeneMatrices {
     input {
         File manifest
@@ -11,6 +13,11 @@ workflow TorinoGeneMatrices {
         Int flank_bp = 50
         Int samples_per_batch = 100
         Int genes_per_batch = 64
+        Int genes_per_archive = 50
+        Int? factorization_k
+        String? factorization_image
+        Int factorization_memory_gb = 16
+        Int factorization_extra_disk_gb = 20
         Int memory_gb = 8
         Int extra_disk_gb = 50
         Int preemptible_attempts = 1
@@ -30,6 +37,10 @@ workflow TorinoGeneMatrices {
     }
     Array[File] tracks = flatten(chunk_tracks)
     Array[File] coverage_summaries = flatten(chunk_summaries)
+    # Resolve optional inputs before the nested scatter for Cromwell.
+    Int fit_k = select_first([factorization_k, 0])
+    String fit_image = select_first([factorization_image, ""])
+
     call PlanMatrices {
         input:
             sample_ids = ReadManifest.sample_ids,
@@ -37,6 +48,9 @@ workflow TorinoGeneMatrices {
             min_counts = min_counts,
             min_samples_pct = min_samples_pct,
             samples_per_batch = samples_per_batch,
+            genes_per_archive = genes_per_archive,
+            factorization_k = factorization_k,
+            factorization_image = fit_image,
             track_names = flatten(chunk_names),
             coverage_summaries = coverage_summaries,
             chromosomes = chromosomes,
@@ -76,6 +90,7 @@ workflow TorinoGeneMatrices {
                 gene_index = BuildGeneMatrices.gene_index[0],
                 min_counts = min_counts,
                 required_samples = PlanMatrices.required_samples,
+                genes_per_archive = genes_per_archive,
                 sample_list = PlanMatrices.sample_list,
                 samples_per_batch = samples_per_batch,
                 genes_per_batch = genes_per_batch,
@@ -83,11 +98,31 @@ workflow TorinoGeneMatrices {
                 extra_disk_gb = extra_disk_gb,
                 preemptible_attempts = preemptible_attempts
         }
+
+        # Each glob uses the same fixed-width batch prefix. The task checks the
+        # index and counts against the TAR before it accepts a batch.
+        scatter (a in range(if fit_k > 0 then length(MergeGeneMatrices.archives) else 0)) {
+            call Factor.FactorizeGenes {
+                input:
+                    matrix_archive = MergeGeneMatrices.archives[a],
+                    gene_index = MergeGeneMatrices.indexes[a],
+                    filter_stats = MergeGeneMatrices.batch_stats[a],
+                    sample_order = PlanMatrices.sample_list,
+                    min_counts = min_counts,
+                    k = fit_k,
+                    output_prefix = basename(MergeGeneMatrices.archives[a], ".filtered_matrices.tar") + ".",
+                    memory_gb = factorization_memory_gb,
+                    extra_disk_gb = factorization_extra_disk_gb,
+                    docker_image = fit_image
+            }
+        }
     }
 
     output {
-        Array[File] matrix_archives = MergeGeneMatrices.archive
-        Array[File] gene_indexes = MergeGeneMatrices.merged_index
+        Array[File] matrix_archives = flatten(MergeGeneMatrices.archives)
+        Array[File] gene_indexes = flatten(MergeGeneMatrices.indexes)
+        Array[File] batch_filter_stats = flatten(MergeGeneMatrices.batch_stats)
+        Array[File] fit_archives = flatten(FactorizeGenes.fits)
         File sample_order = PlanMatrices.sample_list
         Array[File] filter_stats = MergeGeneMatrices.stats
         Array[File] excluded_genes = MergeGeneMatrices.excluded
@@ -102,7 +137,12 @@ workflow TorinoGeneMatrices {
         min_counts: "Positive minimum number of 5-prime ends per gene in one sample after masking."
         min_samples_pct: "Percentage of manifest samples that must reach min_counts. Enter 3 for 3%. The required count rounds up across all batches."
         samples_per_batch: "Maximum number of samples per chromosome batch."
-        genes_per_batch: "Number of gene CSVs to write concurrently in each task."
+        genes_per_batch: "Maximum number of CSVs to stage at once inside a build or merge task."
+        genes_per_archive: "Maximum retained genes in one matrix archive and in one optional fit job."
+        factorization_k: "Omit to stop after aggregation. Set a positive factor count to fit each output batch."
+        factorization_image: "Required with factorization_k. Use the full Torino factorization image reference with its SHA-256 digest."
+        factorization_memory_gb: "Memory in GB for each fit job."
+        factorization_extra_disk_gb: "Additional disk space in GB for each fit job."
     }
 }
 
@@ -240,6 +280,9 @@ task PlanMatrices {
         Int min_counts
         Float min_samples_pct
         Int samples_per_batch = 100
+        Int genes_per_archive = 50
+        Int? factorization_k
+        String factorization_image = ""
         Array[String] track_names
         Array[File] coverage_summaries
         Array[String]? chromosomes
@@ -249,7 +292,13 @@ task PlanMatrices {
     command <<<
         set -euo pipefail
         echo "stage=PlanMatrices start_time=$(date -u +%FT%TZ)"
-        python3 - \
+        args=(--genes-per-archive ~{genes_per_archive})
+        image='~{sub(factorization_image, "'", "'\"'\"'")}'
+        if [[ -n "$image" ]]; then
+            args+=(--factorization-image "$image")
+        fi
+        python3 - "${args[@]}" \
+            ~{if defined(factorization_k) then "--factorization-k " + select_first([factorization_k]) else ""} \
             --bigwig-count ~{bigwig_count} \
             --gene-table '~{sub(gene_table, "'", "'\"'\"'")}' \
             --min-counts ~{min_counts} --min-samples-pct ~{min_samples_pct} \
@@ -330,6 +379,9 @@ task PlanMatrices {
             return owners
 
         parser = argparse.ArgumentParser()
+        parser.add_argument("--genes-per-archive", type=int, required=True)
+        parser.add_argument("--factorization-k", type=int)
+        parser.add_argument("--factorization-image")
         parser.add_argument("--bigwig-count", type=int, required=True)
         parser.add_argument("--gene-table", type=readable, required=True)
         parser.add_argument("--chromosomes", type=readable, required=True)
@@ -343,6 +395,13 @@ task PlanMatrices {
             parser.add_argument("--" + key + "s", type=readable, required=True)
             parser.add_argument("--" + key + "-count", type=int, required=True)
         args = parser.parse_args()
+        if args.genes_per_archive < 1:
+            raise SystemExit("genes_per_archive must be positive")
+        if args.factorization_k is not None and args.factorization_k < 1:
+            raise SystemExit("factorization_k must be positive")
+        if args.factorization_k is not None and not re.fullmatch(
+                r"[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}", args.factorization_image or ""):
+            raise SystemExit("Set factorization_image to the full Torino image reference with its SHA-256 digest")
         if args.samples_per_batch < 1:
             raise SystemExit("samples_per_batch must be positive")
         if not args.track_count or args.bigwig_count not in (0, args.track_count):
@@ -703,6 +762,7 @@ task MergeGeneMatrices {
         Array[File] blocks
         File sample_list
         File gene_index
+        Int genes_per_archive = 50
         Int samples_per_batch
         Int genes_per_batch
         Int memory_gb
@@ -715,6 +775,7 @@ task MergeGeneMatrices {
         echo "stage=MergeGeneMatrices start_time=$(date -u +%FT%TZ)"
         python3 - \
             --chromosome '~{sub(chromosome, "'", "'\"'\"'")}' \
+            --genes-per-archive ~{genes_per_archive} \
             --blocks '~{write_lines(blocks)}' \
             --min-counts ~{min_counts} --required-samples ~{required_samples} \
             --sample-list '~{sub(sample_list, "'", "'\"'\"'")}' \
@@ -741,6 +802,7 @@ task MergeGeneMatrices {
 
         parser = argparse.ArgumentParser()
         parser.add_argument("--chromosome", required=True)
+        parser.add_argument("--genes-per-archive", type=int, required=True)
         parser.add_argument("--blocks", type=readable, required=True)
         parser.add_argument("--min-counts", type=int, required=True)
         parser.add_argument("--required-samples", type=int, required=True)
@@ -751,6 +813,8 @@ task MergeGeneMatrices {
         args = parser.parse_args()
         chrom = args.chromosome
         step = args.samples_per_batch
+        if args.genes_per_archive < 1:
+            raise SystemExit("genes_per_archive must be positive")
         if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", chrom) or min(step, args.genes_per_batch) < 1:
             raise SystemExit("Invalid chromosome or batch size")
         samples = args.sample_list.read_text().splitlines()
@@ -812,19 +876,18 @@ task MergeGeneMatrices {
 
         print(f"Keeping genes with >= {args.min_counts} ends in >= {args.required_samples} "
               f"of {len(samples)} samples after masking")
-        names = []
-        with open(chrom + ".filtered.genes.tsv", "w") as index, \
-                open(chrom + ".filter_stats.tsv", "w") as stats, \
+        kept = {}
+        stats_header = ("gene_id", "status", "exon_basis", "masked_bases", "reference_bases",
+                        "overlap_bases", "n_eligible", "total_counts", "filtered_counts")
+        with open(chrom + ".filter_stats.tsv", "w") as stats, \
                 open(chrom + ".excluded_genes.tsv", "w") as excluded, \
                 gzip.open(chrom + ".masked_regions.bed.gz", "wt") as bed:
-            print(*header, sep="\t", file=index)
             print("gene_id", "reason", sep="\t", file=excluded)
-            print("gene_id", "status", "exon_basis", "masked_bases", "reference_bases",
-                  "overlap_bases", "n_eligible", "total_counts", "filtered_counts", sep="\t", file=stats)
+            print(*stats_header, sep="\t", file=stats)
             for gid, rule in rules.items():
                 status = rule["status"]
                 if status in ("not_protein_coding", "no_principal_exons"):
-                    print(gid, status, *(["NA"] * 7), sep="\t", file=stats)
+                    report = (gid, status, *(["NA"] * 7))
                 else:
                     masked = sum(hi-lo for lo, hi in rule["mask"])
                     for lo, hi in rule["mask"]:
@@ -833,43 +896,58 @@ task MergeGeneMatrices {
                     if status == "candidate":
                         before, after, eligible = totals[gid]
                         status = "kept" if eligible >= args.required_samples else "too_few_samples"
-                    print(gid, status, "appris_principal", masked, rule["reference_bases"],
-                          rule["overlap_bases"], eligible, before, after, sep="\t", file=stats)
+                    report = (gid, status, "appris_principal", masked, rule["reference_bases"],
+                              rule["overlap_bases"], eligible, before, after)
+                print(*report, sep="\t", file=stats)
                 if status == "kept":
-                    names.append(rows[gid]["matrix"])
-                    print(*(rows[gid][key] for key in header), sep="\t", file=index)
+                    kept[gid] = report
                 else:
                     print(gid, status, sep="\t", file=excluded)
-        print(f"Retained {len(names)} of {len(rules)} genes on {chrom}", flush=True)
+        print(f"Retained {len(kept)} of {len(rules)} genes on {chrom}", flush=True)
 
         # A gzip stream can contain successive members. Only block 0 has a CSV header.
-        # Keep one ZIP open at a time and stage only the current group of genes.
-        target = chrom + ".filtered_matrices.tar"
-        with tarfile.open(target, "w") as archive:
-            for offset in range(0, len(names), args.genes_per_batch):
-                batch = names[offset:offset + args.genes_per_batch]
-                print(f"{chrom}: merging genes {offset + 1}-{offset + len(batch)}", flush=True)
-                with tempfile.TemporaryDirectory(dir=".") as tmp:
-                    for path in blocks:
-                        with zipfile.ZipFile(path) as block:
-                            for name in batch:
-                                with block.open(name) as src, (Path(tmp) / name).open("ab") as dst:
-                                    shutil.copyfileobj(src, dst, length=1024 * 1024)
-                    for name in batch:
-                        path = Path(tmp) / name
-                        info = tarfile.TarInfo(name)
-                        info.size = path.stat().st_size
-                        with path.open("rb") as stream:
-                            archive.addfile(info, stream)
-        print(f"outputs={target},{chrom}.filtered.genes.tsv,{chrom}.filter_stats.tsv,"
-              f"{chrom}.excluded_genes.tsv,{chrom}.masked_regions.bed.gz")
+        # Stage a bounded group at a time, independently of the final archive size.
+        def append_group(archive, group):
+            names = [rows[gid]["matrix"] for gid in group]
+            with tempfile.TemporaryDirectory(dir=".") as tmp:
+                for path in blocks:
+                    with zipfile.ZipFile(path) as block:
+                        for name in names:
+                            with block.open(name) as src, (Path(tmp) / name).open("ab") as dst:
+                                shutil.copyfileobj(src, dst, length=1024 * 1024)
+                for name in names:
+                    path = Path(tmp) / name
+                    info = tarfile.TarInfo(name)
+                    info.size = path.stat().st_size
+                    with path.open("rb") as stream:
+                        archive.addfile(info, stream)
+
+        # Write each matrix once, directly to the batch that will consume it.
+        genes = list(kept)
+        limit = args.genes_per_archive
+        for number, start in enumerate(range(0, len(genes), limit), 1):
+            batch = genes[start:start + limit]
+            prefix = chrom if len(genes) <= limit else f"{chrom}.batch-{number:06d}"
+            print(f"outputs={prefix}.filtered_matrices.tar genes={len(batch)}", flush=True)
+            with open(prefix + ".filtered.genes.tsv", "w") as index, \
+                    open(prefix + ".batch_stats.tsv", "w") as batch_stats, \
+                    tarfile.open(prefix + ".filtered_matrices.tar", "w") as archive:
+                print(*header, sep="\t", file=index)
+                print(*stats_header, sep="\t", file=batch_stats)
+                for gid in batch:
+                    print(*(rows[gid][key] for key in header), sep="\t", file=index)
+                    print(*kept[gid], sep="\t", file=batch_stats)
+                for offset in range(0, len(batch), args.genes_per_batch):
+                    append_group(archive, batch[offset:offset + args.genes_per_batch])
+        print(f"outputs={chrom}.filter_stats.tsv,{chrom}.excluded_genes.tsv,{chrom}.masked_regions.bed.gz")
         PY
         echo "stage=MergeGeneMatrices completion_time=$(date -u +%FT%TZ)"
     >>>
 
     output {
-        File archive = "~{chromosome}.filtered_matrices.tar"
-        File merged_index = "~{chromosome}.filtered.genes.tsv"
+        Array[File] archives = glob("*.filtered_matrices.tar")
+        Array[File] indexes = glob("*.filtered.genes.tsv")
+        Array[File] batch_stats = glob("*.batch_stats.tsv")
         File stats = "~{chromosome}.filter_stats.tsv"
         File excluded = "~{chromosome}.excluded_genes.tsv"
         File masked = "~{chromosome}.masked_regions.bed.gz"
