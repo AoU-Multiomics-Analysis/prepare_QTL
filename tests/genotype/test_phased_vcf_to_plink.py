@@ -20,7 +20,7 @@ SMOKE = os.getenv("PHASED_VCF_SMOKE_TEST", "")
 PREFIX = "RNA.v9_A-1"
 RESOURCES = dict(threads=2, extra_disk_gb=50)
 DEFAULTS = dict(min_mac=1, min_maf=0.0, **RESOURCES)
-VALIDATION = dict(output_prefix=PREFIX, include_thresholds_in_prefix=True, **DEFAULTS)
+VALIDATION = dict(chunk_size_mb=10, output_prefix=PREFIX, include_thresholds_in_prefix=True, **DEFAULTS)
 
 
 def mock_gcs():
@@ -55,7 +55,8 @@ def mock_gcs():
         assert self.sent["authorization"] == "Bearer fake-test-token"
         assert self.url.path.endswith("/b/source-bucket/o/dir%27%20%24%28touch%20BAD%29%2Fchr22.vcf.bgz")
         query = parse_qs(self.url.query)
-        assert query.get("userProject") == (["test-project"] if case == "resume" else None)
+        bill = case == "resume" or case.startswith("range_")
+        assert query.get("userProject") == (["test-project"] if bill else None)
         if case == "denied":
             return response(b"forbidden", 403)
         data = Path("../original.vcf.bgz").read_bytes()
@@ -70,6 +71,23 @@ def mock_gcs():
             return response(json.dumps(metadata).encode())
         assert query["alt"] == ["media"] and query["generation"] == ["123"]
         assert self.sent["accept-encoding"] == "gzip"
+        if case.startswith("range_"):
+            start, end = map(int, self.sent["range"].removeprefix("bytes=").split("-"))
+            assert 0 <= start <= end < len(data)
+            assert end - start < 8 * 1024 * 1024
+            with open("ranges.txt", "a") as f:
+                print(start, end, file=f)
+            content_range = f"bytes {start}-{end}/{len(data)}"
+            part = data[start:end+1]
+            if start == 0:
+                if case == "range_bad":
+                    content_range = f"bytes 1-{end}/{len(data)}"
+                if case == "range_ignored":
+                    return response(data)
+                if case == "range_retry" and not Path("retried").exists():
+                    Path("retried").touch()
+                    part = part[:41]
+            return response(part, 206, **{"Content-Range": content_range})
         if case in ("resume", "wrong_range"):
             cut = len(data) // 2
             if "range" not in self.sent:
@@ -107,7 +125,8 @@ class PhasedVcfTests(unittest.TestCase):
         task = self.tasks[name]
         paths = {}
         if name == "SubsetPhasedVcf":
-            kwargs = {"stream_vcf": None, "vcf": None, "billing_project": "", **kwargs}
+            kwargs = {"stream_vcf": None, "vcf": None, "billing_project": "", "index_file": None,
+                      "chunk_index": 0, "chunk_count": 1, "chunk_size_mb": 10, **kwargs}
 
         def file_uri(p):
             uri = "gs://fixture/" + str(len(paths))
@@ -142,6 +161,8 @@ class PhasedVcfTests(unittest.TestCase):
                 if isinstance(output.type, WDL.Type.File):
                     path = work / output.expr.eval(env, stdlib).value
                     self.assertTrue(path.is_file(), f"Missing {name}.{output.name} at {path}")
+                elif output.name == "stem":
+                    env = env.bind("stem", output.expr.eval(env, stdlib))
         return result
 
     def generated_prefix(self, root, samples, **settings):
@@ -164,7 +185,7 @@ class PhasedVcfTests(unittest.TestCase):
             return prefix
 
     def test_threshold_prefix(self):
-        for key in ("min_mac", "min_maf", "include_thresholds_in_prefix"):
+        for key in ("min_mac", "min_maf", "include_thresholds_in_prefix", "chunk_size_mb"):
             self.assertEqual(self.workflow.available_inputs[key].expr.literal.value, VALIDATION[key])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -218,6 +239,9 @@ class PhasedVcfTests(unittest.TestCase):
             self.assertEqual([r[0] for r in rows], ["22", "2"])
             scatter, = [node for node in self.workflow.body if isinstance(node, WDL.Tree.Scatter)]
             calls = {c.name: c for c in scatter.body if isinstance(c, WDL.Tree.Call)}
+            for block in scatter.body:
+                if isinstance(block, (WDL.Tree.Scatter, WDL.Tree.Conditional)):
+                    calls.update({c.name: c for c in block.body if isinstance(c, WDL.Tree.Call)})
             calls.update({c.name: c for c in self.workflow.body if isinstance(c, WDL.Tree.Call)})
             for key in ("output_prefix", "include_thresholds_in_prefix", "min_mac", "min_maf"):
                 self.assertEqual(str(calls["ValidateInputs"].inputs[key]), key)
@@ -225,7 +249,20 @@ class PhasedVcfTests(unittest.TestCase):
                 self.assertEqual(str(calls[name].inputs["output_prefix"]), "ValidateInputs.file_prefix")
             qc = calls["CollectQc"]
             selected = str(calls["MakePlink"].inputs["sample_list"])
-            self.assertTrue(selected.startswith("SubsetPhasedVcf."))
+            self.assertEqual(selected, "selected")
+            self.assertEqual(str(calls["SubsetPhasedVcf"].inputs["index_file"]), "part_index")
+            self.assertEqual(str(calls["GatherRegions"].inputs["vcfs"]), "SubsetPhasedVcf.subset_vcf")
+            self.assertEqual(str(calls["PrepareRegions"].inputs["index_file"]), "index_file")
+            self.assertTrue(all(row[2] == row[1] + ".tbi" for row in rows))
+            use_index, = [d for d in scatter.body if isinstance(d, WDL.Tree.Decl) and d.name == "indexed"]
+            for stream, width, row, expected in [
+                (True, 10, rows[0], True), (False, 10, rows[0], False),
+                (True, 0, rows[0], False), (True, 10, rows[0][:2], False),
+            ]:
+                env = WDL.Env.Bindings().bind("stream_gcs", WDL.Value.Boolean(stream))
+                env = env.bind("chunk_size_mb", WDL.Value.Int(width))
+                env = env.bind("row", WDL.Value.from_json(WDL.Type.Array(WDL.Type.String()), row))
+                self.assertIs(use_index.expr.eval(env, WDL.StdLib.Base("1.0")).value, expected)
             self.assertEqual(str(qc.inputs["selected_lists"]), selected)
             self.assertEqual(str(qc.inputs["sample_list"]), "ValidateInputs.samples")
             vcf, = [d for d in scatter.body if isinstance(d, WDL.Tree.Decl) and d.name == "vcf"]
@@ -244,7 +281,15 @@ class PhasedVcfTests(unittest.TestCase):
         self.assertEqual({k for k, meta in task.parameter_meta.items()
                           if isinstance(meta, dict) and meta.get("localization_optional")}, {"stream_vcf"})
         scatter, = [node for node in wf.body if isinstance(node, WDL.Tree.Scatter)]
-        call, = [node for node in scatter.body if isinstance(node, WDL.Tree.Call) and node.name == task.name]
+        region_scatter, = [node for node in scatter.body if isinstance(node, WDL.Tree.Scatter)]
+        call, = [node for node in region_scatter.body if isinstance(node, WDL.Tree.Call) and node.name == task.name]
+        # Cromwell passes nested scatter inputs through a subworkflow. Keep optional files inside it.
+        indexes, = [d for d in scatter.body if isinstance(d, WDL.Tree.Decl) and d.name == "indexes"]
+        self.assertEqual(str(indexes.type), "Array[File]")
+        indexed, = [node for node in region_scatter.body
+                    if isinstance(node, WDL.Tree.Conditional) and str(node.expr) == "indexed"]
+        part_index, = indexed.body
+        self.assertEqual((part_index.name, str(part_index.expr)), ("part_index", "indexes[0]"))
         self.assertEqual(str(call.inputs["billing_project"]), "billing_project")
         self.assertEqual(str(call.inputs["sample_list"]), "ValidateInputs.samples")
 
@@ -257,13 +302,13 @@ class PhasedVcfTests(unittest.TestCase):
         for stream, active, expected in [(True, "stream_vcf", 51), (False, "vcf", 251)]:
             env = WDL.Env.Bindings().bind("stream_gcs", WDL.Value.Boolean(stream))
             env = env.bind("vcf", WDL.Value.File("gs://source-bucket/chr22.vcf.bgz"))
-            for node in scatter.body:
-                if isinstance(node, WDL.Tree.Conditional):
+            for node in region_scatter.body:
+                if isinstance(node, WDL.Tree.Conditional) and str(node.expr) != "indexed":
                     for decl in node.body:
                         val = decl.expr.eval(env, lib) if node.expr.eval(env, lib).value else WDL.Value.Null()
                         env = env.bind(decl.name, val)
             runtime = WDL.Env.Bindings().bind("extra_disk_gb", WDL.Value.Int(50))
-            runtime = runtime.bind("sample_list", WDL.Value.File("samples"))
+            runtime = runtime.bind("sample_list", WDL.Value.File("samples")).bind("index_file", WDL.Value.Null())
             for name in ("stream_vcf", "vcf"):
                 self.assertEqual(str(task.available_inputs[name].type), "File?")
                 value = call.inputs[name].eval(env, lib)
@@ -287,6 +332,10 @@ class PhasedVcfTests(unittest.TestCase):
                 (valid.replace("gs://fixture/", ""), "A", {}, "VCF path"),
                 (valid, "A\nA\n", {}, "Duplicate sample"),
                 (valid, "A B\n", {}, "one sample ID"),
+                (valid, "A", {"chunk_size_mb": -1}, "chunk_size_mb"),
+                ("chromosome\tvcf\tindex\n22\tgs://a/chr22.vcf.gz\n", "A", {}, "header"),
+                ("chromosome\tvcf\tindex\n22\tgs://a/chr22.vcf.gz\tbad.csi\n", "A", {}, "index"),
+                ("chromosome\tvcf\tindex\n22\tgs://a/a.vcf\tgs://a/a.vcf.tbi\n", "A", {}, "index"),
                 (valid, "A", {"min_maf": 0.51}, "min_maf"),
                 (valid, "A", {"min_mac": 0}, "min_mac"),
                 (valid, "A", {"threads": 0}, "positive"),
@@ -427,6 +476,135 @@ class PhasedVcfTests(unittest.TestCase):
                         calls = [s.split(":")[0] for s in row[9:]]
                         canonical = {"0/0": "0|0", "1/1": "1|1", "./.": ".|."}
                         self.assertEqual([canonical.get(g, g) for g in calls], gt.split())
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
+    def test_indexed_regions_match_whole_chromosome(self):
+        import pysam
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            samples = root / "request ' $(touch BAD).txt"
+            samples.write_text("S2\nabsent\nS1\n")
+            # The first window is empty. A deletion overlaps two windows. Two records share a POS.
+            src = root / "input.vcf"
+            self.write_vcf(src, [
+                "22 19999999 . ACGT A . PASS . GT 0|1 0|0 1|0",
+                "22 20000000 . T G . PASS . GT 1|0 0|0 1|1",
+                "22 20000001 . A G,C . PASS . GT:DS 2|0:0,1 0|2:0,1 1|1:2,0",
+                "22 20000001 . A T . PASS . GT 1|0 .|. 0|1",
+                "22 30000001 . G C . PASS . GT 1|1 1|1 0|1",
+                "22 50700000 . G T . PASS . GT 0|1 0|1 0|1",
+            ])
+            vcf = Path(pysam.tabix_index(str(src), preset="vcf"))
+            index = Path(str(vcf) + ".tbi")
+            whole = root / "whole"
+            whole.mkdir()
+            result = self.run_task("SubsetPhasedVcf", root, whole, chromosome=22, vcf=vcf,
+                                   sample_list=samples, **DEFAULTS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = dict(chromosome=22, chunk_size_mb=10, stream_vcf=vcf, index_file=index, remote=False)
+            result = self.run_task("PrepareRegions", root, root, **plan)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            count = int((root / "count.txt").read_text())
+            self.assertEqual(count, 6)
+            self.assertEqual(index.read_bytes(), (root / "source.index").read_bytes())
+            for changes in [dict(remote=True), dict(index_file="gs://unlocalized/index")]:
+                result = self.run_task("PrepareRegions", root, root, **{**plan, **changes})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("localization error", result.stderr)
+            bad_index = root / "invalid.tbi"
+            bad_index.write_bytes(gzip.compress(b"not a tabix index"))
+            result = self.run_task("PrepareRegions", root, root, **{**plan, "index_file": bad_index})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Expected a tabix TBI or CSI index", result.stderr)
+            inputs = dict(chromosome=22, chunk_count=count, index_file=root / "source.index",
+                          stream_vcf=vcf, sample_list=samples, **DEFAULTS)
+            for i in range(count):
+                result = self.run_task("SubsetPhasedVcf", root, root, chunk_index=i, **inputs)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            def parts(ext):
+                return [root / f"chr22.part{i}.{ext}" for i in range(count)]
+
+            gather = dict(chromosome=22, chunk_size_mb=10, extra_disk_gb=50, vcfs=parts("subset.vcf.gz"),
+                          reports=parts("qc.tsv"), selected_lists=parts("selected.txt"))
+            result = self.run_task("GatherRegions", root, root, **gather)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for ext in ["qc.tsv", "selected.txt"]:
+                self.assertEqual((root / f"chr22.{ext}").read_bytes(), (whole / f"chr22.{ext}").read_bytes())
+            with gzip.open(root / "chr22.subset.vcf.gz") as a, gzip.open(whole / "chr22.subset.vcf.gz") as b:
+                self.assertEqual(a.read(), b.read())
+            for changes, reason in [
+                (dict(bad_list=True), "localization error"),
+                (dict(vcfs=["gs://unlocalized"] + gather["vcfs"][1:]), "localization error"),
+                (dict(reports=gather["reports"][::-1]), "unordered"),
+                (dict(selected_lists=[samples] + gather["selected_lists"][1:]), "sample order"),
+            ]:
+                failure = self.run_task("GatherRegions", root, root, **{**gather, **changes})
+                self.assertNotEqual(failure.returncode, 0)
+                self.assertIn(reason, failure.stderr)
+            report = gather["reports"][-1]
+            report.write_text(report.read_text().rstrip().rsplit("\t", 1)[0] + "\t987\n")
+            failure = self.run_task("GatherRegions", root, root, **gather)
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn("generation", failure.stderr)
+
+    @unittest.skipUnless(SMOKE in ("native", "docker"), "Run the native or CI smoke test")
+    def test_gcs_indexed_ranges(self):
+        import base64
+        import pysam
+        import random
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "mock").mkdir()
+            (root / "mock/sitecustomize.py").write_text(inspect.getsource(mock_gcs) + "\nmock_gcs()\n")
+            samples = root / "samples"
+            samples.write_text("S2\nabsent\nS1\n")
+            src = root / "original.vcf.bgz"
+            # No ##contig line, as in Beagle. Put more than two remote buffers before the region.
+            rng = random.Random(7)
+            with pysam.BGZFile(str(src), "wb") as f:
+                f.write(b'##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description="GT">\n'
+                        b'##INFO=<ID=PAD,Number=1,Type=String,Description="Padding">\n'
+                        b'#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n')
+                for pos in range(1, 25):
+                    pad = base64.b64encode(rng.randbytes(1024 * 1024))
+                    f.write(f"chr22\t{pos}\t.\tT\tG\t.\tPASS\tPAD=".encode() + pad + b"\tGT\t1|0\t0|0\n")
+                f.write(b"chr22\t23000001\t.\tA\tC,G\t.\tPASS\t.\tGT\t0|2\t2|0\n")
+            pysam.tabix_index(str(src), preset="vcf", csi=True)
+            index = Path(str(src) + ".csi")
+            uri = "gs://source-bucket/dir' $(touch BAD)/chr22.vcf.bgz"
+            plan = dict(chromosome=22, chunk_size_mb=10, stream_vcf=uri, index_file=index, remote=True)
+            prep = root / "plan"
+            prep.mkdir()
+            result = self.run_task("PrepareRegions", root, prep, **plan)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            index = prep / "source.index"
+            for case, reason in [("range_retry", None), ("range_bad", "incorrect byte range"),
+                                 ("range_ignored", "HTTP 200"), ("range_unlocalized", "localization error")]:
+                with self.subTest(case=case):
+                    work = root / case
+                    work.mkdir()
+                    result = self.run_task("SubsetPhasedVcf", root, work, chromosome=22, chunk_index=2,
+                                           chunk_count=6, sample_list=samples, stream_vcf=uri,
+                                           index_file="gs://unlocalized" if case == "range_unlocalized" else index,
+                                           billing_project="test-project", **DEFAULTS)
+                    logs = result.stdout + result.stderr
+                    self.assertNotIn("fake-test-token", logs)
+                    if reason:
+                        self.assertNotEqual(result.returncode, 0, logs)
+                        self.assertIn(reason, logs)
+                        continue
+                    self.assertEqual(result.returncode, 0, logs)
+                    self.assertIn("source=gcs_range", logs)
+                    with gzip.open(work / "chr22.part2.subset.vcf.gz", "rt") as f:
+                        row, = [line.split() for line in f if not line.startswith("#")]
+                        self.assertEqual((row[1], row[-2:]), ("23000001", ["1|0", "0|1"]))
+                    ranges = [tuple(map(int, r.split())) for r in (work / "ranges.txt").read_text().splitlines()]
+                    self.assertIn(41, [start for start, end in ranges], ranges)
+                    self.assertTrue(any(a > 16 * 1024**2 and b - a > 28 for a, b in ranges), ranges)
+                    self.assertFalse(any(a <= 16 * 1024**2 <= b for a, b in ranges), ranges)
 
     def write_vcf(self, path, rows, sample_ids=("S1", "S2", "drop")):
         header = (

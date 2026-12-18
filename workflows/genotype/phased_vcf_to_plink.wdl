@@ -9,6 +9,7 @@ workflow PhasedVcfToPlink {
     Float min_maf = 0.0
     Boolean include_thresholds_in_prefix = true
     Boolean stream_gcs = true
+    Int chunk_size_mb = 10
     String billing_project = ""
     Int threads = 4
     Int extra_disk_gb = 100
@@ -21,32 +22,63 @@ workflow PhasedVcfToPlink {
       output_prefix = output_prefix,
       include_thresholds_in_prefix = include_thresholds_in_prefix,
       min_mac = min_mac, min_maf = min_maf,
-      threads = threads, extra_disk_gb = extra_disk_gb
+      threads = threads, extra_disk_gb = extra_disk_gb, chunk_size_mb = chunk_size_mb
   }
 
   scatter (row in ValidateInputs.rows) {
     Int chromosome = row[0]
     # Keep File inputs separate because Cromwell sets localization policy per input.
     File vcf = row[1]  # !FileCoercion
-    if (stream_gcs) {
-      File for_streaming = vcf
-    }
-    if (!stream_gcs) {
-      File for_localization = vcf
-    }
-
-    call SubsetPhasedVcf {
-      input:
-        chromosome = chromosome, stream_vcf = for_streaming, vcf = for_localization,
-        sample_list = ValidateInputs.samples, billing_project = billing_project,
-        min_mac = min_mac, min_maf = min_maf,
-        threads = threads, extra_disk_gb = extra_disk_gb
+    Boolean indexed = length(row) == 3 && stream_gcs && chunk_size_mb > 0
+    if (indexed) {
+      File index_file = row[2]  # !FileCoercion
+      call PrepareRegions {
+        input:
+          chromosome = chromosome, chunk_size_mb = chunk_size_mb,
+          remote = sub(row[1], "^gs://", "") != row[1],
+          stream_vcf = vcf, index_file = index_file
+      }
     }
 
+    Int chunk_count = select_first([PrepareRegions.count, 1])
+    # Cromwell implements a nested scatter as a subworkflow. Pass concrete arrays across
+    # that boundary and create the optional File values inside the region scatter.
+    Array[File] indexes = select_all([PrepareRegions.region_index])
+    scatter (part in range(chunk_count)) {
+      if (stream_gcs) {
+        File for_streaming = vcf
+      }
+      if (!stream_gcs) {
+        File for_localization = vcf
+      }
+      if (indexed) {
+        File part_index = indexes[0]
+      }
+      call SubsetPhasedVcf {
+        input:
+          chromosome = chromosome, stream_vcf = for_streaming, vcf = for_localization,
+          index_file = part_index, chunk_index = part,
+          chunk_count = chunk_count, chunk_size_mb = chunk_size_mb,
+          sample_list = ValidateInputs.samples, billing_project = billing_project,
+          min_mac = min_mac, min_maf = min_maf,
+          threads = threads, extra_disk_gb = extra_disk_gb
+      }
+    }
+    if (indexed) {
+      call GatherRegions {
+        input:
+          chromosome = chromosome, chunk_size_mb = chunk_size_mb,
+          vcfs = SubsetPhasedVcf.subset_vcf, reports = SubsetPhasedVcf.qc,
+          selected_lists = SubsetPhasedVcf.selected_samples, extra_disk_gb = extra_disk_gb
+      }
+    }
+
+    File selected = select_first([GatherRegions.selected_samples, SubsetPhasedVcf.selected_samples[0]])
     call MakePlink {
       input:
-        chromosome = chromosome, vcf = SubsetPhasedVcf.subset_vcf,
-        sample_list = SubsetPhasedVcf.selected_samples, qc = SubsetPhasedVcf.qc,
+        chromosome = chromosome, sample_list = selected,
+        vcf = select_first([GatherRegions.subset_vcf, SubsetPhasedVcf.subset_vcf[0]]),
+        qc = select_first([GatherRegions.qc, SubsetPhasedVcf.qc[0]]),
         output_prefix = ValidateInputs.file_prefix,
         threads = threads, extra_disk_gb = extra_disk_gb
     }
@@ -55,7 +87,7 @@ workflow PhasedVcfToPlink {
   call CollectQc {
     input:
       reports = MakePlink.report,
-      selected_lists = SubsetPhasedVcf.selected_samples,
+      selected_lists = selected,
       output_prefix = ValidateInputs.file_prefix,
       sample_list = ValidateInputs.samples
   }
@@ -71,11 +103,12 @@ workflow PhasedVcfToPlink {
   }
 
   parameter_meta {
-    manifest: "TSV with chromosome and vcf columns. One phased multi-sample VCF per autosome."
+    manifest: "TSV with chromosome and vcf columns. Add the index column for parallel regions."
     sample_list: "One requested ID per line, without a header. Retain matching IDs in this order. Report absent IDs per chromosome."
     output_prefix: "Required base name for PLINK files, logs and reports. With the default filters, RNA.v9 gives RNA.v9.mac1.maf0.chr22.pgen."
     include_thresholds_in_prefix: "Append .macX.mafY using min_mac and min_maf. Set to false to use only the base name."
     stream_gcs: "Stream GCS chromosome VCFs by default. Set false to have Cromwell download the entire source VCF before extraction."
+    chunk_size_mb: "Width in decimal megabases for indexed BGZF VCFs. Use zero for a single read per chromosome."
     billing_project: "Optional Google Cloud project ID for streaming from Requester Pays buckets."
     min_mac: "Minimum minor allele count in called subset genotypes. At least 1."
     min_maf: "Minimum minor allele frequency in called subset genotypes, from 0 to 0.5."
@@ -88,6 +121,7 @@ task ValidateInputs {
     File manifest
     File sample_list
     String output_prefix
+    Int chunk_size_mb
     Boolean include_thresholds_in_prefix
     Int min_mac
     Float min_maf
@@ -110,7 +144,7 @@ task ValidateInputs {
     python3 - --manifest "$manifest" --samples "$samples" --output-prefix="$output_prefix" \
       ~{true="--include-thresholds-in-prefix" false="" include_thresholds_in_prefix} \
       --min-mac ~{min_mac} --min-maf ~{min_maf} \
-      --threads ~{threads} --extra-disk-gb ~{extra_disk_gb} <<'PY'
+      --chunk-size-mb ~{chunk_size_mb} --threads ~{threads} --extra-disk-gb ~{extra_disk_gb} <<'PY'
     import argparse
     from decimal import Decimal
     import re
@@ -123,6 +157,7 @@ task ValidateInputs {
     parser.add_argument("--min-mac", type=int, required=True)
     parser.add_argument("--min-maf", type=float, required=True)
     parser.add_argument("--threads", type=int, required=True)
+    parser.add_argument("--chunk-size-mb", type=int, required=True)
     parser.add_argument("--extra-disk-gb", type=int, required=True)
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.output_prefix):
@@ -130,6 +165,8 @@ task ValidateInputs {
                          "Use only ASCII letters, digits, periods, underscores and hyphens.")
     if args.min_mac < 1 or not 0 <= args.min_maf <= 0.5:
         raise ValueError("Use min_mac >= 1 and min_maf between 0 and 0.5.")
+    if args.chunk_size_mb < 0:
+        raise ValueError("chunk_size_mb must be zero or positive.")
     if args.threads < 1 or args.extra_disk_gb < 1:
         raise ValueError("threads and extra_disk_gb must be positive.")
 
@@ -143,12 +180,13 @@ task ValidateInputs {
 
     seen = set()
     with open(args.manifest, encoding="utf-8-sig") as src, open("rows.tsv", "w") as rows:
-        if src.readline().rstrip("\r\n") != "chromosome\tvcf":
-            raise ValueError("Expected a TSV header with chromosome and vcf columns.")
+        header = src.readline().rstrip("\r\n").split("\t")
+        if header not in (["chromosome", "vcf"], ["chromosome", "vcf", "index"]):
+            raise ValueError("Expected a TSV header with chromosome, vcf and optional index columns.")
         for line_no, line in enumerate(src, 2):
             fields = line.rstrip("\r\n").split("\t")
-            if len(fields) != 2:
-                raise ValueError(f"Manifest line {line_no} must contain two columns.")
+            if len(fields) != len(header):
+                raise ValueError(f"Manifest line {line_no} does not match its header.")
             chrom = fields[0].removeprefix("chr")
             if not re.fullmatch(r"[1-9]|1[0-9]|2[0-2]", chrom) or chrom in seen:
                 raise ValueError(f"Manifest line {line_no} requires a unique autosome from 1 to 22.")
@@ -157,7 +195,12 @@ task ValidateInputs {
             if (not re.fullmatch(r"(gs://[^/\s]+|)/[^\x00-\x1f]+", path) or path != path.strip()
                     or not path.endswith((".vcf.gz", ".vcf.bgz", ".vcf"))):
                 raise ValueError(f"Invalid VCF path on manifest line {line_no}.")
-            print(chrom, path, sep="\t", file=rows)
+            if len(fields) == 3:
+                index = fields[2]
+                if (not path.endswith((".vcf.gz", ".vcf.bgz")) or index != index.strip()
+                        or not re.fullmatch(r"(gs://[^/\s]+|)/[^\x00-\x1f]+\.(tbi|csi)", index)):
+                    raise ValueError(f"Expected a BGZF VCF and a .tbi or .csi index on manifest line {line_no}.")
+            print(chrom, *fields[1:], sep="\t", file=rows)
     if not seen:
         raise ValueError("Manifest has no chromosomes.")
 
@@ -192,11 +235,90 @@ task ValidateInputs {
   }
 }
 
+task PrepareRegions {
+  input {
+    Int chromosome
+    Int chunk_size_mb
+    Boolean remote
+    File stream_vcf
+    File index_file
+  }
+
+  parameter_meta {
+    stream_vcf: {description: "Check for GCS streaming support before scattering.", localization_optional: true}
+  }
+
+  command <<<
+    set -euo pipefail
+    echo "stage=PrepareRegions start_time=$(date -u +%FT%TZ) dimensions=chr~{chromosome},chunk_size_mb:~{chunk_size_mb}"
+    vcf='~{sub(stream_vcf, "'", "'\"'\"'")}'
+    index='~{sub(index_file, "'", "'\"'\"'")}'
+    if [[ "$index" == *://* || ! -f "$index" || ! -r "$index" || ! -s "$index" ]]; then
+      echo "PrepareRegions localization error. Check the VCF index." >&2
+      exit 1
+    fi
+    if ~{true="true" false="false" remote}; then
+      if [[ "$vcf" != gs://* ]]; then
+        echo "PrepareRegions localization error. This backend localized the VCF. Set stream_gcs=false to read it once." >&2
+        exit 1
+      fi
+    elif [[ "$vcf" == *://* || ! -f "$vcf" || ! -r "$vcf" || ! -s "$vcf" ]]; then
+      echo "PrepareRegions localization error. Check the VCF." >&2
+      exit 1
+    fi
+    python3 - --chromosome ~{chromosome} --chunk-size-mb ~{chunk_size_mb} --index "$index" <<'PY'
+    import argparse
+    import gzip
+    from pathlib import Path
+    import shutil
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--chromosome", type=int, required=True)
+    parser.add_argument("--chunk-size-mb", type=int, required=True)
+    parser.add_argument("--index", required=True)
+    args = parser.parse_args()
+    # GRCh38 primary assembly lengths set the job count. The final query has no upper bound.
+    lengths = (248956422, 242193529, 198295559, 190214555, 181538259, 170805979,
+               159345973, 145138636, 138394717, 133797422, 135086622, 133275309,
+               114364328, 107043718, 101991189, 90338345, 83257441, 80373285,
+               58617616, 64444167, 46709983, 50818468)
+    width = args.chunk_size_mb * 1000000
+    count = (lengths[args.chromosome - 1] + width - 1) // width
+    with gzip.open(args.index, "rb") as f:
+        if f.read(4) not in (b"TBI\x01", b"CSI\x01"):
+            raise ValueError("Expected a tabix TBI or CSI index.")
+        while f.read(1024 * 1024):
+            pass  # verify the gzip checksum before scheduling the scatter
+    # Share one fixed copy of the index across all region calls.
+    shutil.copyfile(args.index, "source.index")
+    Path("count.txt").write_text(f"{count}\n")
+    print(f"stage=PrepareRegions regions={count}")
+    PY
+    echo "stage=PrepareRegions outputs=source.index,count.txt completion_time=$(date -u +%FT%TZ)"
+  >>>
+
+  output {
+    Int count = read_int("count.txt")
+    File region_index = "source.index"
+  }
+
+  runtime {
+    docker: "quay.io/biocontainers/whatshap@sha256:3dbf3142d8edbacf377592f2200be7b6afea0168ef424af76b7b94331fafb7a6"
+    cpu: 1
+    memory: "2 GiB"
+    disks: "local-disk ~{10 + ceil(2 * size(index_file, 'GB'))} SSD"
+  }
+}
+
 task SubsetPhasedVcf {
   input {
     Int chromosome
     File? stream_vcf
     File? vcf
+    File? index_file
+    Int chunk_index
+    Int chunk_count
+    Int chunk_size_mb
     File sample_list
     String billing_project
     Int min_mac
@@ -214,6 +336,7 @@ task SubsetPhasedVcf {
     echo "stage=SubsetPhasedVcf start_time=$(date -u +%FT%TZ) dimensions=chr~{chromosome}"
     remote='~{sub(select_first([stream_vcf, ""]), "'", "'\"'\"'")}'
     local_vcf='~{sub(select_first([vcf, ""]), "'", "'\"'\"'")}'
+    index='~{sub(select_first([index_file, ""]), "'", "'\"'\"'")}'
     samples='~{sub(sample_list, "'", "'\"'\"'")}'
     billing='~{sub(billing_project, "'", "'\"'\"'")}'
     if [[ -z "$remote$local_vcf" || ( -n "$remote" && -n "$local_vcf" ) ]]; then
@@ -229,6 +352,224 @@ task SubsetPhasedVcf {
       echo "SubsetPhasedVcf localization error. Check the VCF." >&2
       exit 1
     fi
+    if [[ -n "$index" && ( "$index" == *://* || ! -f "$index" || ! -s "$index" || ! -r "$index" ) ]]; then
+      echo "SubsetPhasedVcf localization error. Check the VCF index." >&2
+      exit 1
+    fi
+    cat > gcs_reader.py <<'PY'
+    """Use the task identity for sequential and seekable reads of a single GCS object."""
+    import argparse
+    import base64
+    from contextlib import closing, contextmanager, nullcontext
+    import hashlib
+    import http.client
+    import http.server
+    import json
+    import os
+    import re
+    import subprocess
+    import sys
+    import threading
+    import time
+    from urllib.parse import quote, urlencode
+
+    BGZF_EOF = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+
+
+    def check_status(response, expected, service):
+        if response.status == expected:
+            return
+        if response.status in (401, 408, 429) or 500 <= response.status < 600:
+            raise ConnectionError(f"{service} HTTP {response.status}")
+        raise RuntimeError(f"{service} HTTP {response.status}. Check task identity, object access and billing_project.")
+
+
+    def access_token():
+        with closing(http.client.HTTPConnection("metadata.google.internal", timeout=10)) as vm:
+            vm.request("GET", "/computeMetadata/v1/instance/service-accounts/default/token",
+                       headers={"Metadata-Flavor": "Google"})
+            with closing(vm.getresponse()) as response:
+                check_status(response, 200, "VM metadata")
+                return json.load(response)["access_token"]
+
+
+    class GcsObject:
+        def __init__(self, uri, billing):
+            match = re.fullmatch(r"gs://([a-z0-9][a-z0-9._-]+)/([^\x00-\x1f]+\.vcf(?:\.gz|\.bgz)?)", uri)
+            if not match:
+                raise RuntimeError("SubsetPhasedVcf localization error. Expected a GCS VCF object.")
+            bucket, self.name = match.groups()
+            self.path = "/storage/v1/b/" + bucket + "/o/" + quote(self.name, safe="")
+            self.billing = billing
+            self.token = None
+            self.bytes = 0
+            self.meta = json.loads(b"".join(self.download()))
+            self.size = int(self.meta["size"])
+            self.generation = int(self.meta["generation"])
+            if min(self.size, self.generation) <= 0:
+                raise RuntimeError("Expected a nonempty GCS object with a valid generation.")
+
+        def download(self, offset=None, end=None, connection=None):
+            # No offset requests metadata. Media reads pin the generation and resume at the first unsent byte.
+            for attempt in range(4):
+                try:
+                    token = self.token or access_token()
+                    self.token = token
+                    headers = {"Authorization": "Bearer " + token}
+                    query = {"userProject": self.billing} if self.billing else {}
+                    if offset is None:
+                        query["fields"] = "generation,size,md5Hash"
+                    else:
+                        query.update(alt="media", generation=self.generation)
+                        headers["Accept-Encoding"] = "gzip"
+                        if offset or end is not None:
+                            headers["Range"] = f"bytes={offset}-" + (str(end - 1) if end is not None else "")
+                    client = nullcontext(connection) if connection else closing(
+                        http.client.HTTPSConnection("storage.googleapis.com", timeout=120))
+                    with client as gcs:
+                        gcs.request("GET", self.path + "?" + urlencode(query), headers=headers)
+                        with closing(gcs.getresponse()) as response:
+                            if offset is None:
+                                check_status(response, 200, "GCS metadata")
+                                yield response.read()
+                                return
+                            stop = self.size if end is None else end
+                            partial = "Range" in headers
+                            check_status(response, 206 if partial else 200, "GCS download")
+                            if partial and response.getheader("Content-Range") != f"bytes {offset}-{stop-1}/{self.size}":
+                                raise RuntimeError("GCS returned an incorrect byte range.")
+                            while offset < stop:
+                                data = response.read(min(1024 * 1024, stop - offset))
+                                if not data:
+                                    raise ConnectionError("Short GCS read")
+                                offset += len(data)
+                                self.bytes += len(data)
+                                yield data
+                    return
+                except (OSError, http.client.HTTPException) as error:
+                    if connection:
+                        connection.close()
+                    self.token = None
+                    if attempt == 3:
+                        raise RuntimeError(f"GCS stream failed after four attempts at byte {offset} ({type(error).__name__}).")
+                    print(f"stage=SubsetPhasedVcf retry={attempt+1} offset={offset}", file=sys.stderr)
+                    time.sleep(2 ** attempt)
+
+        def stream(self):
+            digest = hashlib.md5(usedforsecurity=False)
+            tail = b""
+            for data in self.download(0):
+                sys.stdout.buffer.write(data)
+                tail = (tail + data[-28:])[-28:]
+                if self.meta.get("md5Hash"):
+                    digest.update(data)
+            if self.meta.get("md5Hash") and base64.b64encode(digest.digest()).decode() != self.meta["md5Hash"]:
+                raise RuntimeError("GCS object checksum mismatch.")
+            if self.name.endswith((".gz", ".bgz")) and tail != BGZF_EOF:
+                raise RuntimeError("Missing BGZF EOF marker. The source VCF may be truncated.")
+            sys.stdout.buffer.flush()
+            print(f"stage=SubsetPhasedVcf streamed_bytes={self.bytes} generation={self.generation}", file=sys.stderr)
+
+
+    def serve(obj):
+        # HTSlib issues open-ended requests, then closes the connection on seek. Bound every upstream GET.
+        eof = obj.size - len(BGZF_EOF)
+        if eof <= 0 or b"".join(obj.download(eof, obj.size)) != BGZF_EOF:
+            raise RuntimeError("Missing BGZF EOF marker. The source VCF may be truncated.")
+        path = "/" + os.urandom(16).hex() + ".vcf.gz"
+        errors = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path != path:
+                    # HTSlib can probe for optional sidecars before opening the explicit local index.
+                    self.send_error(404)
+                    return
+                offset, end = 0, obj.size
+                rng = self.headers.get("Range")
+                if rng:
+                    m = re.fullmatch(r"bytes=(\d+)-(\d*)", rng)
+                    if not m:
+                        self.send_error(416)
+                        return
+                    offset = int(m[1])
+                    if m[2]:
+                        end = min(end, int(m[2]) + 1)
+                    if offset >= end:
+                        self.send_error(416)
+                        return
+                self.send_response(206 if rng else 200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(end - offset))
+                if rng:
+                    self.send_header("Content-Range", f"bytes {offset}-{end-1}/{obj.size}")
+                self.end_headers()
+                if self.command == "HEAD":
+                    return
+                try:
+                    # Reuse the TLS connection while HTSlib reads a contiguous stretch of data.
+                    with closing(http.client.HTTPSConnection("storage.googleapis.com", timeout=120)) as gcs:
+                        while offset < min(end, eof):
+                            stop = min(end, eof, offset + 8 * 1024 * 1024)
+                            for data in obj.download(offset, stop, gcs):
+                                self.wfile.write(data)
+                            offset = stop
+                    if end > eof:
+                        self.wfile.write(BGZF_EOF[offset-eof:end-eof])
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except Exception as error:
+                    # A client may treat a premature disconnect as EOF. Fail the task independently.
+                    errors.append(error)
+
+            do_HEAD = do_GET
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.daemon_threads = False
+            threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+            print(f"http://127.0.0.1:{server.server_port}{path} {obj.generation}", flush=True)
+            sys.stdin.read()
+            server.shutdown()
+        if errors:
+            raise errors[0]
+        print(f"stage=SubsetPhasedVcf range_bytes={obj.bytes} generation={obj.generation}", file=sys.stderr)
+
+
+    @contextmanager
+    def indexed_url(uri, billing_project):
+        # Use a separate process because some HTSlib calls hold the Python interpreter lock.
+        command = [sys.executable, __file__, "--serve", "--uri", uri]
+        if billing_project:
+            command.extend(["--billing-project", billing_project])
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = "127.0.0.1"
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
+            line = server.stdout.readline()
+            if not line:
+                raise RuntimeError("GCS range reader failed to start.")
+            url, generation = line.split()
+            try:
+                yield url, int(generation)
+            finally:
+                server.stdin.close()
+                if server.wait() != 0:
+                    raise RuntimeError("GCS range reader failed.")
+
+
+    if __name__ == "__main__":
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--uri", required=True)
+        parser.add_argument("--billing-project")
+        parser.add_argument("--serve", action="store_true")
+        args = parser.parse_args()
+        source = GcsObject(args.uri, args.billing_project)
+        if args.serve:
+            serve(source)
+        else:
+            source.stream()
+    PY
     # Leave standard input free for compressed VCF bytes.
     cat > subset.py <<'PY'
     import argparse
@@ -236,12 +577,19 @@ task SubsetPhasedVcf {
     from pathlib import Path
     import re
     import sys
+    from contextlib import nullcontext
     import numpy as np
     import pysam
+    from gcs_reader import indexed_url
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromosome", type=int, required=True)
     parser.add_argument("--vcf", required=True)
+    parser.add_argument("--index")
+    parser.add_argument("--billing-project")
+    parser.add_argument("--chunk-index", type=int, required=True)
+    parser.add_argument("--chunk-count", type=int, required=True)
+    parser.add_argument("--chunk-size-mb", type=int, required=True)
     parser.add_argument("--samples", required=True)
     parser.add_argument("--min-mac", type=int, required=True)
     parser.add_argument("--min-maf", type=float, required=True)
@@ -249,6 +597,13 @@ task SubsetPhasedVcf {
     args = parser.parse_args()
     chrom = str(args.chromosome)
     prefix = "chr" + chrom
+    stem = prefix
+    if args.index:
+        if args.chunk_size_mb <= 0 or not 0 <= args.chunk_index < args.chunk_count:
+            raise ValueError("Invalid chunk coordinates.")
+        stem += f".part{args.chunk_index}"
+    elif args.chunk_count != 1 or args.chunk_index != 0:
+        raise ValueError("Refusing to scatter a sequential VCF without an index.")
     requested = Path(args.samples).read_text().splitlines()
     if not requested or len(set(requested)) != len(requested):
         raise ValueError("Expected a nonempty list of unique sample IDs.")
@@ -294,11 +649,31 @@ task SubsetPhasedVcf {
                   all_missing=0, monomorphic=0, two_alts_no_ref=0, remaining_multiallelic=0,
                   recovered_biallelic=0, non_sequence=0, below_mac=0, below_maf=0,
                   retained_sites=0, retained_recovered=0, missing_gt_retained=0)
-    stream = sys.stdin.buffer if args.vcf == "-" else open(args.vcf, "rb")
+    def region(src):
+        # Beagle files can lack ##contig declarations. Use the actual tabix contig name.
+        if src.index is None or list(src.index) not in ([chrom], [prefix]):
+            raise ValueError(f"Expected an index for chromosome {chrom} only.")
+        name = next(iter(src.index))
+        if name not in src.header.contigs:
+            src.header.contigs.add(name)
+        width = args.chunk_size_mb * 1000000
+        start = args.chunk_index * width
+        stop = start + width if args.chunk_index + 1 < args.chunk_count else None
+        print(f"stage=SubsetPhasedVcf region={name} start0={start} stop0={stop}", flush=True)
+        for record in src.fetch(name, start, stop):
+            # Tabix returns overlapping records. Assign a spanning indel by its start only.
+            if record.start >= start and (stop is None or record.start < stop):
+                yield record
+
+    source = nullcontext((args.vcf, 0))
+    if args.index and args.vcf.startswith("gs://"):
+        source = indexed_url(args.vcf, args.billing_project)
     # Threaded HTSlib can hang on a pipe that ends inside a BGZF block.
     decode_threads = 1 if args.vcf == "-" else args.threads
-    with stream, pysam.VariantFile(stream, threads=decode_threads) as src, \
-            pysam.BGZFile(prefix + ".subset.vcf.gz", "wb") as out:
+    with source as (path, generation), \
+            (nullcontext(path) if args.index or path == "-" else open(path, "rb")) as stream, \
+            pysam.VariantFile(stream, index_filename=args.index, threads=decode_threads) as src, \
+            pysam.BGZFile(stem + ".subset.vcf.gz", "wb") as out:
         input_samples = len(src.header.samples)
         # Intersect at the VCF header, before reading variants or computing MAC and MAF.
         ids = [iid for iid in requested if iid in src.header.samples]
@@ -308,7 +683,7 @@ task SubsetPhasedVcf {
               f"selected_samples:{n},dropped_samples:{dropped}", flush=True)
         if not ids:
             raise ValueError(f"No requested sample IDs are present in the VCF for {prefix}.")
-        Path(prefix + ".selected.txt").write_text("\n".join(ids) + "\n")
+        Path(stem + ".selected.txt").write_text("\n".join(ids) + "\n")
         # Read the VCF once. HTSlib skips the unselected samples during VCF parsing.
         src.subset_samples(ids)
         index = {iid: i for i, iid in enumerate(src.header.samples)}
@@ -320,9 +695,11 @@ task SubsetPhasedVcf {
         out.write(f"##contig=<ID={prefix}>\n".encode())
         out.write(b'##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
         out.write(("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + "\t".join(ids) + "\n").encode())
+        if args.index:
+            out.flush()  # place regional data on a new BGZF block for GatherRegions
         previous, contig = 0, None
         used = set()
-        for rec in src:
+        for rec in (region(src) if args.index else src):
             pos = rec.pos
             contig = contig or rec.chrom
             if rec.chrom != contig or contig not in (chrom, prefix) or pos < previous or pos < 1:
@@ -385,125 +762,181 @@ task SubsetPhasedVcf {
 
     row = dict(chromosome=chrom, input_samples=input_samples, requested_samples=len(requested),
                selected_samples=n, dropped_samples=dropped, min_mac=args.min_mac, min_maf=args.min_maf, **counts)
-    with open(prefix + ".qc.tsv", "w", newline="") as f:
+    if args.index:
+        row.update(chunk_index=args.chunk_index, chunk_count=args.chunk_count, generation=generation)
+    with open(stem + ".qc.tsv", "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=row, delimiter="\t", lineterminator="\n")
         writer.writeheader()
         writer.writerow(row)
     print("stage=SubsetPhasedVcf", counts)
-    if not counts["retained_sites"]:
+    if not args.index and not counts["retained_sites"]:
         raise ValueError(f"No eligible biallelic sites for {prefix}. Check the samples and thresholds.")
     PY
-    args=(--chromosome ~{chromosome} --samples "$samples" --min-mac ~{min_mac} --min-maf ~{min_maf} --threads ~{threads})
-    if [[ "$remote" == gs://* ]]; then
+    args=(--chromosome ~{chromosome} --samples "$samples" --min-mac ~{min_mac} --min-maf ~{min_maf} --threads ~{threads}
+          --chunk-index ~{chunk_index} --chunk-count ~{chunk_count} --chunk-size-mb ~{chunk_size_mb})
+    stem=chr~{chromosome}
+    if [[ "$remote" == gs://* && -z "$index" ]]; then
       echo "stage=SubsetPhasedVcf source=gcs_stream"
       gcs_args=(--uri "$remote")
       if [[ -n "$billing" ]]; then
         gcs_args+=(--billing-project "$billing")
       fi
-      # pipefail ensures a failed download fails the task even after complete variant rows.
-      python3 - "${gcs_args[@]}" <<'PY' | python3 subset.py --vcf - "${args[@]}"
-    import argparse
-    import base64
-    from contextlib import closing
-    import hashlib
-    import http.client
-    import json
-    import re
-    import sys
-    import time
-    from urllib.parse import quote, urlencode
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--uri", required=True)
-    parser.add_argument("--billing-project")
-    args = parser.parse_args()
-    match = re.fullmatch(r"gs://([a-z0-9][a-z0-9._-]+)/([^\x00-\x1f]+\.vcf(?:\.gz|\.bgz)?)", args.uri)
-    if not match:
-        sys.exit("SubsetPhasedVcf localization error. Expected a GCS VCF object.")
-    bucket, name = match.groups()
-    path = "/storage/v1/b/" + bucket + "/o/" + quote(name, safe="")
-
-    def check_status(response, expected, service):
-        if response.status == expected:
-            return
-        if response.status in (401, 408, 429) or 500 <= response.status < 600:
-            raise ConnectionError(f"{service} HTTP {response.status}")
-        sys.exit(f"{service} HTTP {response.status}. Check task identity, object access and billing_project.")
-
-    def access_token():
-        # Only contact the VM metadata server. Never pass credentials through argv or logs.
-        with closing(http.client.HTTPConnection("metadata.google.internal", timeout=10)) as vm:
-            vm.request("GET", "/computeMetadata/v1/instance/service-accounts/default/token",
-                       headers={"Metadata-Flavor": "Google"})
-            with closing(vm.getresponse()) as response:
-                check_status(response, 200, "VM metadata")
-                return json.load(response)["access_token"]
-
-    def get(client, token, query, offset=0):
-        if args.billing_project:
-            query["userProject"] = args.billing_project
-        headers = {"Authorization": "Bearer " + token}
-        if "alt" in query:
-            # Keep compressed bytes intact even if GCS has Content-Encoding: gzip.
-            headers["Accept-Encoding"] = "gzip"
-        if offset:
-            headers["Range"] = f"bytes={offset}-"
-        client.request("GET", path + "?" + urlencode(query), headers=headers)
-        return client.getresponse()
-
-    # Pin the object version before sending bytes to HTSlib. Resume at the first unsent byte.
-    offset = 0
-    generation = None
-    digest = hashlib.md5(usedforsecurity=False)
-    # HTSlib cannot seek to verify the final BGZF block on a pipe.
-    bgzf_eof = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
-    tail = b""
-    for attempt in range(4):
-        try:
-            token = access_token()
-            with closing(http.client.HTTPSConnection("storage.googleapis.com", timeout=120)) as gcs:
-                if generation is None:
-                    with closing(get(gcs, token, {"fields": "generation,size,md5Hash"})) as response:
-                        check_status(response, 200, "GCS metadata")
-                        meta = json.load(response)
-                    size = int(meta["size"])
-                    generation = int(meta["generation"])
-                    if size <= 0 or generation <= 0:
-                        sys.exit("Expected a nonempty GCS object with a valid generation.")
-                query = {"alt": "media", "generation": generation}
-                with closing(get(gcs, token, query, offset)) as response:
-                    check_status(response, 206 if offset else 200, "GCS download")
-                    if offset and response.getheader("Content-Range") != f"bytes {offset}-{size-1}/{size}":
-                        sys.exit("GCS returned an incorrect byte range.")
-                    while offset < size:
-                        block = response.read(min(1024 * 1024, size - offset))
-                        if not block:
-                            raise ConnectionError("Short GCS read")
-                        sys.stdout.buffer.write(block)
-                        tail = (tail + block[-28:])[-28:]
-                        if meta.get("md5Hash"):
-                            digest.update(block)
-                        offset += len(block)
-            break
-        except BrokenPipeError:
-            raise
-        except (OSError, http.client.HTTPException) as error:
-            if attempt == 3:
-                sys.exit(f"GCS stream failed after four attempts at byte {offset} ({type(error).__name__}).")
-            print(f"stage=SubsetPhasedVcf retry={attempt+1} offset={offset}", file=sys.stderr)
-            time.sleep(2 ** attempt)
-    if meta.get("md5Hash") and base64.b64encode(digest.digest()).decode() != meta["md5Hash"]:
-        sys.exit("GCS object checksum mismatch.")
-    if name.endswith((".gz", ".bgz")) and tail != bgzf_eof:
-        sys.exit("Missing BGZF EOF marker. The source VCF may be truncated.")
-    sys.stdout.buffer.flush()
-    print(f"stage=SubsetPhasedVcf streamed_bytes={offset} generation={generation}", file=sys.stderr)
-    PY
+      python3 gcs_reader.py "${gcs_args[@]}" | python3 subset.py --vcf - "${args[@]}"
     else
-      echo "stage=SubsetPhasedVcf source=local_file"
+      if [[ -n "$index" ]]; then
+        stem+=.part~{chunk_index}
+        args+=(--index "$index")
+        if [[ "$remote" == gs://* ]]; then
+          echo "stage=SubsetPhasedVcf source=gcs_range"
+          if [[ -n "$billing" ]]; then
+            args+=(--billing-project "$billing")
+          fi
+        else
+          echo "stage=SubsetPhasedVcf source=local_indexed"
+        fi
+      else
+        echo "stage=SubsetPhasedVcf source=local_file"
+      fi
       python3 subset.py --vcf "$vcf" "${args[@]}"
     fi
-    echo "stage=SubsetPhasedVcf outputs=chr~{chromosome}.subset.vcf.gz,chr~{chromosome}.qc.tsv,chr~{chromosome}.selected.txt completion_time=$(date -u +%FT%TZ)"
+    echo "stage=SubsetPhasedVcf outputs=$stem.subset.vcf.gz,$stem.qc.tsv,$stem.selected.txt completion_time=$(date -u +%FT%TZ)"
+  >>>
+
+  output {
+    String stem = "chr~{chromosome}" + (if defined(index_file) then ".part~{chunk_index}" else "")
+    File subset_vcf = stem + ".subset.vcf.gz"
+    File selected_samples = stem + ".selected.txt"
+    File qc = stem + ".qc.tsv"
+  }
+
+  runtime {
+    # WhatsHap 2.8 supplies pysam and NumPy.
+    docker: "quay.io/biocontainers/whatshap@sha256:3dbf3142d8edbacf377592f2200be7b6afea0168ef424af76b7b94331fafb7a6"
+    cpu: threads
+    memory: "16 GiB"
+    # Only the full-localization input contributes the source size to the disk request.
+    disks: "local-disk ~{ceil(size(vcf, 'GB') + size(sample_list, 'GB') + size(index_file, 'GB')) + extra_disk_gb} SSD"
+  }
+}
+
+task GatherRegions {
+  input {
+    Int chromosome
+    Int chunk_size_mb
+    Array[File] vcfs
+    Array[File] reports
+    Array[File] selected_lists
+    Int extra_disk_gb
+  }
+
+  command <<<
+    set -euo pipefail
+    echo "stage=GatherRegions start_time=$(date -u +%FT%TZ) dimensions=chr~{chromosome},regions:~{length(vcfs)}"
+    python3 - --chromosome ~{chromosome} --chunk-size-mb ~{chunk_size_mb} --count ~{length(vcfs)} \
+      --vcfs '~{write_lines(vcfs)}' --reports '~{write_lines(reports)}' \
+      --selected-lists '~{write_lines(selected_lists)}' <<'PY'
+    import argparse
+    import csv
+    import os
+    from pathlib import Path
+    import pysam
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--chromosome", required=True)
+    parser.add_argument("--chunk-size-mb", type=int, required=True)
+    parser.add_argument("--count", type=int, required=True)
+    parser.add_argument("--vcfs", required=True)
+    parser.add_argument("--reports", required=True)
+    parser.add_argument("--selected-lists", required=True)
+    args = parser.parse_args()
+    prefix = "chr" + args.chromosome
+    width = args.chunk_size_mb * 1000000
+
+    def localized(name):
+        p = Path(name)
+        if "://" in name or not p.is_file() or not p.stat().st_size or not os.access(p, os.R_OK):
+            raise ValueError("GatherRegions localization error. Expected a readable nonempty local file.")
+        return p
+
+    def files(name):
+        paths = localized(name).read_text().splitlines()
+        if not paths or len(paths) != args.count:
+            raise ValueError("Expected one VCF, QC report and selected sample list per region.")
+        return [localized(path) for path in paths]
+
+    vcfs, reports, selected = map(files, (args.vcfs, args.reports, args.selected_lists))
+    samples = selected[0].read_bytes()
+    ids = samples.splitlines()
+    columns = b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t" + b"\t".join(ids)
+    constant = ("chromosome", "input_samples", "requested_samples", "selected_samples",
+                "dropped_samples", "min_mac", "min_maf")
+    eof = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+    previous = 0
+    with open(prefix + ".subset.vcf.gz", "wb") as out:
+        for i, (vcf, report, sample_list) in enumerate(zip(vcfs, reports, selected)):
+            with report.open() as f:
+                row, = csv.DictReader(f, delimiter="\t")
+            if (row.pop("chunk_index") != str(i) or row.pop("chunk_count") != str(args.count)
+                    or row["chromosome"] != args.chromosome):
+                raise ValueError("Missing, unordered or incorrect chromosome regions.")
+            if sample_list.read_bytes() != samples or int(row["selected_samples"]) != len(ids):
+                raise ValueError("Selected samples or sample order differ across regions.")
+            source = row.pop("generation")
+            if i == 0:
+                generation = source
+                total = {k: row[k] if k in constant else 0 for k in row}
+            if (generation != source or row.keys() != total.keys()
+                    or any(row[k] != total[k] for k in constant)):
+                raise ValueError("VCF generation, sample counts or thresholds differ across regions.")
+            for key in row:
+                if key not in constant:
+                    total[key] += int(row[key])
+
+            # Validate each shard in one decompression pass. Only the final region is open-ended.
+            with pysam.BGZFile(str(vcf), "rb") as src:
+                header = [src.readline() for _ in range(4)]
+                if i == 0:
+                    expected = header
+                if header != expected or header[-1] != columns:
+                    raise ValueError("Inconsistent region VCF header or sample order.")
+                # SubsetPhasedVcf flushes the header to a BGZF block boundary.
+                data_offset, within_block = divmod(src.tell(), 65536)
+                if within_block:
+                    raise ValueError("Expected region data to start at a BGZF block boundary.")
+                count = 0
+                for line in src:
+                    chrom, pos, _ = line.split(b"\t", 2)
+                    pos = int(pos)
+                    if (chrom != prefix.encode() or pos < previous or pos <= i * width
+                            or (i + 1 < args.count and pos > (i + 1) * width)):
+                        raise ValueError(f"Unsorted or out-of-region marker in {prefix} region {i}.")
+                    previous = pos
+                    count += 1
+                if count != int(row["retained_sites"]):
+                    raise ValueError(f"Retained site count mismatch for {prefix} region {i}.")
+
+            # Copy compressed blocks directly. Keep only the first header and one terminal EOF.
+            with vcf.open("rb") as raw:
+                end = raw.seek(-len(eof), 2)
+                if raw.read() != eof or end < data_offset:
+                    raise ValueError("Missing BGZF EOF marker in a region VCF.")
+                raw.seek(data_offset if i else 0)
+                while raw.tell() < end:
+                    block = raw.read(min(1024 * 1024, end - raw.tell()))
+                    if not block:
+                        raise ValueError("Truncated region VCF.")
+                    out.write(block)
+        out.write(eof)
+    if not total["retained_sites"]:
+        raise ValueError(f"No eligible biallelic sites for {prefix}. Check the samples and thresholds.")
+    Path(prefix + ".selected.txt").write_bytes(samples)
+    with open(prefix + ".qc.tsv", "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=total, delimiter="\t", lineterminator="\n")
+        writer.writeheader()
+        writer.writerow(total)
+    print("stage=GatherRegions retained_sites=", total["retained_sites"])
+    PY
+    echo "stage=GatherRegions outputs=chr~{chromosome}.subset.vcf.gz,chr~{chromosome}.qc.tsv,chr~{chromosome}.selected.txt completion_time=$(date -u +%FT%TZ)"
   >>>
 
   output {
@@ -513,12 +946,10 @@ task SubsetPhasedVcf {
   }
 
   runtime {
-    # WhatsHap 2.8 supplies pysam and NumPy.
     docker: "quay.io/biocontainers/whatshap@sha256:3dbf3142d8edbacf377592f2200be7b6afea0168ef424af76b7b94331fafb7a6"
-    cpu: threads
-    memory: "16 GiB"
-    # Only the full-localization input contributes the source size to the disk request.
-    disks: "local-disk ~{ceil(size(vcf, 'GB') + size(sample_list, 'GB')) + extra_disk_gb} SSD"
+    cpu: 1
+    memory: "2 GiB"
+    disks: "local-disk ~{ceil(2 * size(vcfs, 'GB') + size(reports, 'GB') + size(selected_lists, 'GB')) + extra_disk_gb} SSD"
   }
 }
 

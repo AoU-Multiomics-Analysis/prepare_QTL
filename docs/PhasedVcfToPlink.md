@@ -9,7 +9,7 @@ A missing call stays missing. The workflow does not phase or impute genotypes.
 
 ## Run on Terra
 
-1. Copy the [example manifest](../examples/genotype/PhasedVcfToPlink.manifest.tsv). Replace the VCF paths with accessible `gs://` paths.
+1. Copy the [example manifest](../examples/genotype/PhasedVcfToPlink.manifest.tsv). Replace the VCF and index paths with accessible `gs://` paths.
    For a pilot, keep the header and the chromosome 22 row.
 2. Prepare a [sample list](../examples/genotype/PhasedVcfToPlink.samples.txt). Use one exact VCF sample ID per line, without a header.
    For an existing PLINK cohort, use its IID column. Preserve leading zeros. The list sets the output sample order.
@@ -20,41 +20,78 @@ A missing call stays missing. The workflow does not phase or impute genotypes.
 5. For a Terra data table, import the [example cohort table](../examples/genotype/PhasedVcfToPlink.terra.tsv).
    Use one row per cohort. Bind the three inputs to `this.manifest`, `this.sample_list` and `this.output_prefix`.
 6. For a Requester Pays source bucket, set `PhasedVcfToPlink.billing_project` to an authorized Google Cloud project ID.
-7. Check the pilot log for `source=gcs_stream`. Review the QC and disk use before submitting the remaining chromosomes.
+7. For the indexed pilot, check the subset logs for `source=gcs_range`. Review QC, elapsed time, disk use and cost before you submit the remaining chromosomes.
 
-Use the phased output VCFs from your data release. Supply a tab-separated manifest with exactly two columns.
+## Choose the manifest format
+
+Supply one tab-separated row per chromosome. Use the column names below in the order shown.
+Include the `index` column for all rows to run regions in parallel. For one extraction task per chromosome, omit the column from the header and all rows.
 
 | Column | Requirements |
 | --- | --- |
 | `chromosome` | One row per autosome. Use `1` through `22` or `chr1` through `chr22`. The two forms refer to the same chromosome. |
 | `vcf` | Coordinate-sorted, single-chromosome VCF with diploid GT calls. Use `.vcf`, `.vcf.gz` or `.vcf.bgz`. Use BGZF for compressed files. |
+| `index` | Matching `.tbi` or `.csi` file for the exact BGZF-compressed `.vcf.gz` or `.vcf.bgz` object. Rebuild the index if you change or recompress the VCF. |
 
-Supply the full sample list once. Each chromosome task checks that list against the original VCF header before it reads variants.
+Supply the full sample list once. Each extraction task checks that list against the original VCF header before it reads variants.
 It skips absent IDs and preserves the requested order for all matching IDs. An ID absent from one chromosome can still appear in another.
 Check each PSAM file before combining results across chromosomes. The task stops if no requested IDs match its VCF.
 
-The workflow rejects duplicate sample requests, partial calls, unphased heterozygotes and chromosome mismatches.
+The workflow rejects duplicate sample requests and chromosome mismatches.
+It checks for partial calls and unphased heterozygotes only in the selected participants. Either condition stops the task.
 It accepts unphased homozygotes and complete missing calls. It uses GT hard calls and discards full-cohort INFO fields, dosages and other FORMAT fields.
 It assumes upstream variant and genotype QC is complete. It applies no additional FILTER, FT, GQ or depth rules.
 
 ## Read chromosome VCFs from Cloud Storage
 
-By default, each chromosome task streams its source VCF from Google Cloud Storage (GCS) into pysam.
-It reads the header first, selects the matching samples and processes variants as the bytes arrive.
-The task transfers the entire compressed object. It needs no tabix index or full copy of the source on the task disk.
-The task writes an intermediate compressed VCF containing only retained sites and requested genotypes.
-Cromwell can retain intermediate files in the execution bucket.
+| Manifest | `stream_gcs` | `chunk_size_mb` | Extraction |
+| --- | --- | --- | --- |
+| Three columns | `true` | Positive | Parallel indexed reads within each chromosome |
+| Two columns | `true` | Any valid value | One sequential stream per chromosome |
+| Three columns | `true` | `0` | One sequential stream per chromosome |
+| Either | `false` | Any valid value | Cromwell downloads the entire VCF once per chromosome |
 
-The VM service account needs read access to the object.
+The VM service account needs read access to the VCF and any index.
 The task obtains a short-lived access token from the VM metadata service. Do not supply credentials in the manifest.
-The reader selects one GCS object generation and checks the byte count. It verifies the MD5 checksum when GCS provides one.
+The workflow uses [Cromwell optional localization](https://cromwell.readthedocs.io/en/latest/optimizations/FileLocalization/) only for the source VCF.
+Cromwell copies the manifest, sample list, index and downstream inputs to the tasks that need them.
+It can retain intermediate files in the execution bucket.
+
+### Indexed reads
+
+`PrepareRegions` checks the index and the backend's handling of optional localization before the region tasks start.
+If the backend always downloads the source, set `stream_gcs=false` and run one extraction per chromosome.
+An indexed read failure stops the task. It does not trigger a full VCF download.
+
+The workflow uses GRCh38 autosome lengths to calculate the number of regions.
+The default width of 10 million bases gives six regions for chromosome 22.
+In one-based VCF coordinates, the first covers positions 1–10,000,000 and the last starts at 50,000,001 and continues to the end of the chromosome.
+Each record belongs to the region that contains its `POS`. A deletion that crosses a boundary counts once.
+
+Each `SubsetPhasedVcf` task uses the local index to request its region through pysam.
+A loopback HTTP server translates seeks into bounded GCS byte ranges and checks the returned `Content-Range`.
+The reader pins each request to the same object generation within the task.
+Individual ranges cannot verify the MD5 checksum of the entire object.
+
+`GatherRegions` checks region order, VCF generation, headers, sample order and site counts.
+It combines the compressed subsets in genomic order, sums site counts and counts each participant once per chromosome.
+Empty regions are valid. The chromosome must retain at least one eligible record.
+`MakePlink` runs once per chromosome. The output files and QC columns are the same in all modes.
+
+Smaller regions allow more parallel tasks and shorter retries. They also increase VM startup costs and repeat header and index reads.
+Reading all regions still transfers about one chromosome of compressed data, plus any repeated reads.
+To compare modes, repeat the pilot with `chunk_size_mb=0` and a distinct output prefix.
+Compare the QC counts, missing IDs, variant order, sample order and phased genotypes.
+
+### Whole-chromosome reads
+
+The sequential reader logs `source=gcs_stream` and transfers the complete object without saving a full copy on the task disk.
+It selects one GCS object generation, checks the byte count and verifies the MD5 checksum when GCS provides one.
 For compressed VCFs, it also checks the final BGZF block to detect truncated input.
 If a transfer stops, the reader can resume at the next byte of that generation. It makes up to four attempts.
 If the reader fails, the task fails even if pysam has processed some records.
 The transfer runs in parallel with one HTSlib decoder. This lets the decoder stop if a pipe closes inside a compressed block.
 
-The workflow uses [Cromwell optional localization](https://cromwell.readthedocs.io/en/latest/optimizations/FileLocalization/) only for the source VCF.
-The manifest, sample list and all downstream inputs still use normal localization.
 If Cromwell supplies a local file, the task reads that file and logs `source=local_file`.
 On a backend that always downloads inputs, set `stream_gcs=false` so the disk request includes the full source VCF.
 This setting also restores the previous download method if the VM cannot access the source directly.
@@ -63,16 +100,18 @@ This setting also restores the previous download method if the VM cannot access 
 
 | Optional input | Default | Meaning |
 | --- | --- | --- |
-| `stream_gcs` | `true` | Stream the source VCF. Set to `false` to download it with Cromwell before extraction. |
+| `chunk_size_mb` | `10` | Integer region width in millions of bases. Set to `0` to disable region extraction. |
+| `stream_gcs` | `true` | Read from GCS. Set to `false` to disable region extraction and download each VCF once with Cromwell. |
 | `billing_project` | Empty | Project ID for [Requester Pays](https://cloud.google.com/storage/docs/requester-pays) requests from the streaming reader. |
 | `min_mac` | `1` | Minimum observed minor allele count, at least 1. |
 | `min_maf` | `0.0` | Minimum minor allele frequency, from 0 to 0.5. |
 | `include_thresholds_in_prefix` | `true` | Append `.macX.mafY` to the prefix. Set this to `false` to omit both labels without changing the filters. |
 | `threads` | `4` | Requested CPUs per subset or PLINK task. |
-| `extra_disk_gb` | `100` | Additional local SSD space in GB per chromosome task. Increase for large subsets. |
+| `extra_disk_gb` | `100` | Additional local SSD space in GB per extraction, gather or PLINK task. Increase for large subsets. |
 
-The subset task requests 16 GiB of RAM. In streaming mode, it requests disk for the sample list plus `extra_disk_gb`.
+The subset task requests 16 GiB of RAM. In streaming mode, allow disk for the sample list and any index.
 Allow enough space for the compressed subset VCF. With `stream_gcs=false`, the task also reserves space for the full source VCF.
+The gather task needs space for the region subsets and the combined chromosome VCF.
 The PLINK task requests 8 GiB of RAM and disk for twice the subset VCF size, small inputs and extra space.
 Terra can run multiple chromosomes in parallel.
 
@@ -108,13 +147,17 @@ In the total row, `selected_samples` counts IDs present in every VCF.
 The `dropped_samples` column counts distinct requested IDs absent from at least one VCF.
 If input sample counts differ, the total for `input_samples` is `NA`.
 Site counts sum across chromosomes. Separate records at the same position count separately.
+Both thresholds stay the same in the `TOTAL` row. Read the columns by name.
 
 | Column | Meaning |
 | --- | --- |
+| `chromosome` | Autosome number or `TOTAL`. |
 | `input_samples` | Samples in the original VCF header. |
 | `requested_samples` | IDs in the input list. |
 | `selected_samples` | Requested IDs present in this VCF. |
 | `dropped_samples` | Requested IDs absent from this VCF. |
+| `min_mac` | Inclusive minimum minor allele count. |
+| `min_maf` | Inclusive minimum minor allele frequency. |
 | `input_sites` | All input records on the chromosome. |
 | `original_no_alt`, `original_biallelic`, `original_multiallelic` | Source records with zero, one or multiple listed ALT alleles. |
 | `all_missing` | No called genotypes in the selected samples. |
