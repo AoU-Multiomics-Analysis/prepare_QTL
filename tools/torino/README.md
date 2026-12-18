@@ -22,12 +22,34 @@ python3 tools/torino/factorize.py \
 
 Use a new output directory. The reader scans the TAR once and stages one compressed matrix at a time. It reads every gzip member. It checks sample order, coordinates and counts before fitting. It publishes the directory only after all selected fits pass validation.
 
+## Adaptive position binning
+
+The R reader uses [Torino's automatic rule](https://github.com/cfbuenabadn/torino/blob/b9b430a44bd5f3beb0cd6441b9325e9ef3b88ca2/R/run_torino_gene.R#L10-L20)
+on the number of columns left after masking. It sums each eligible sample's
+counts in consecutive groups. Each complete bin uses the first position as
+its label. The reader stores only the binned matrix in memory. See the
+[bin widths and thresholds](../../workflows/torino/README.md#adaptive-position-binning).
+
 ## Outputs
 
 - `<gene_id>.rds` contains `torino_K<K>`, including the fitted sample usages (`EL`) and smoothed profiles (`EF_smooth`). The object also records the original coordinates, sample order, threshold, rank, seed, package version and iteration limit flag. Review any fit with `iteration_limit = TRUE`.
 - `<gene_id>.usage.tsv` contains one row per Step 3 sample in the original order. An ineligible sample has missing factor values. Read the first column as text with missing-value conversion disabled. A sample ID can be the literal string `NA`.
 
-The pilot keeps each retained position as one column. It labels Torino's two artificial columns `boundary_left` and `boundary_right`. Exclude these columns from genomic interpretation. Masked regions can leave gaps in the original coordinates. Use `coords_all` to locate the retained positions.
+The RDS keeps the original position labels in `coords_all` and the number of
+columns per bin in `bin_width`. Row `i` of `bin_map` gives the one-based,
+inclusive indices of the original labels for bin `i`. Use those labels to
+recover the positions across masked gaps.
+
+```r
+bin <- obj$bin_map[i, ]
+positions <- obj$coords_all[bin$first_index:bin$last_index]
+profile <- obj[[paste0("torino_K", obj$k)]]$EF_smooth[i + 1L, ]
+```
+
+The first and last rows of `EF_smooth` are artificial boundaries.
+They have no entries in `bin_map`. The scalar `dropped_positions` records
+the number of trailing positions outside a complete bin. The named vector
+`dropped_counts` records their counts for each eligible sample.
 
 ## Local verification
 
@@ -37,12 +59,13 @@ Run these commands from the repository root in the test environment.
 python3 -m unittest discover -s tests/torino
 Rscript --vanilla -e 'testthat::test_file("tests/torino/test_fit_gene.R", stop_on_failure=TRUE)'
 python3 tests/torino/smoke_factorization.py
+TORINO_HOME="$PWD/tools/torino" Rscript --vanilla tests/torino/smoke_binning.R
 ```
 
-The smoke test uses the Step 3 WDL task commands and the [Torino 0.2.0 solver](https://github.com/cfbuenabadn/torino/tree/b9b430a44bd5f3beb0cd6441b9325e9ef3b88ca2) on synthetic data. It checks three batches, a masked interval, exact IDs and a sample below the threshold. The local test used Python 3.11 and R 4.3.1. The R script also uses optparse, dplyr, tibble and readr. See [tested package versions](pilot-packages.tsv) for the upstream pins. The dependency `smashrgen` needs the package named `mr.ash`.
+The smoke test uses the Step 3 WDL task commands and the [Torino 0.2.0 solver](https://github.com/cfbuenabadn/torino/tree/b9b430a44bd5f3beb0cd6441b9325e9ef3b88ca2) on synthetic data. It checks three sample batches, a masked interval, exact IDs and a sample below the threshold. The image build also tests a 60,007-position matrix with a gap and a partial final bin. The local test used Python 3.11 and R 4.3.1. The R script also uses optparse, dplyr, tibble and readr. See [tested package versions](pilot-packages.tsv) for the upstream pins. The dependency `smashrgen` needs the package named `mr.ash`.
 
 ## Scope
 
-Use selected, short genes for the pilot. Full resolution can require substantial memory. Measure memory before choosing larger genes or the number of genes per job. Keep all eligible samples together for each gene.
+Use selected, short genes for the pilot. Long genes can require substantial memory even after binning. Measure memory before choosing larger genes or the number of genes per job. Keep all eligible samples together for each gene.
 
 See the [Terra guide](../../workflows/torino/README.md#step-4-fit-torino-factors-for-one-chromosome) for input selection, timing logs and task imports. The model fit does not assign transcript structures or test QTL associations.

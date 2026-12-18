@@ -417,12 +417,32 @@ S2,0,1,0
 S1,2,0,0
 ```
 
-### Before factorization
+### Adaptive position binning
 
-Each retained matrix contains **every sample row** in the original order.
-Before binning, exclude rows below the same `min_counts` threshold for
-that gene. Use the position labels in the CSV header because masks can
-leave gaps. See the [factorization review](factorization-review.md).
+The factorization task uses [Torino's automatic bin widths](https://github.com/cfbuenabadn/torino/blob/b9b430a44bd5f3beb0cd6441b9325e9ef3b88ca2/R/run_torino_gene.R#L10-L20).
+The Step 3 archives retain all positions left after masking.
+You can reuse them with a factorization image that includes adaptive binning.
+
+| Retained positions per gene | Columns per bin |
+| --- | ---: |
+| 1 to 15,000 | 1 |
+| 15,001 to 60,000 | 3 |
+| 60,001 to 1,000,000 | 9 |
+| More than 1,000,000 | 30 |
+
+The [study script](https://github.com/cfbuenabadn/torino_paper/blob/940f3289e6a150dcf19bec826e1d21c1c5f2f974/code/scripts/run_torino_factorization.R#L22-L36)
+skips binning at exactly 60,000 and 1,000,000. We include both upper limits
+as shown in the table.
+
+Each sample must meet `min_counts` after masking and before binning.
+The reader sums consecutive retained columns, even across gaps in the genomic
+coordinates. It drops an incomplete final bin as Torino does. It keeps
+the sample eligible if the remaining count falls below the threshold.
+
+Each gene log reports the original `n_positions`, `bin_width`, `n_bins`,
+`dropped_positions` and total `dropped_counts` across eligible samples.
+The RDS stores the [position map and per-sample counts](../../tools/torino/README.md#outputs).
+The two artificial boundary columns are separate from these bins.
 
 ## Step 4. Fit Torino factors for one chromosome
 
@@ -446,8 +466,8 @@ array of exact IDs from the index, including version suffixes.
 An empty list, duplicate IDs and unknown IDs stop the job. The other
 optional inputs are `seed` (1), `memory_gb` (16) and `extra_disk_gb` (20).
 Allow disk space for the largest extracted matrix, the fitted results and
-a second copy of the results in the output TAR. A full-resolution fit on a
-long gene can exceed the default memory.
+a second copy of the results in the output TAR. A long gene can exceed the default
+memory even after binning.
 
 Check the task log for `stage=FactorizeGenes gene_id=` in stderr.
 Each completed gene reports `solver_seconds` for the Torino solver and
