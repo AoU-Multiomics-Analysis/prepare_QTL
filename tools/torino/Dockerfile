@@ -67,5 +67,7 @@ Rscript --vanilla -e 'stopifnot(packageVersion("torino") == "0.2.0",
                                requireNamespace("optparse", quietly = TRUE))'
 BASH
 
-COPY --chmod=0644 factorize.py fit_gene.R /opt/torino/
+# Preserve the scripts' 0644 mode and let Docker create a traversable directory.
+COPY factorize.py fit_gene.R /opt/torino/
+RUN test -x /opt/torino && test -r /opt/torino/factorize.py && test -r /opt/torino/fit_gene.R
 ENTRYPOINT []
