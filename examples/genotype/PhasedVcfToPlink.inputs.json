@@ -1,4 +1,5 @@
 {
   "PhasedVcfToPlink.manifest": "gs://example-bucket/genotypes/PhasedVcfToPlink.manifest.tsv",
-  "PhasedVcfToPlink.sample_list": "gs://example-bucket/genotypes/PhasedVcfToPlink.samples.txt"
+  "PhasedVcfToPlink.sample_list": "gs://example-bucket/genotypes/PhasedVcfToPlink.samples.txt",
+  "PhasedVcfToPlink.output_prefix": "RNA.v9"
 }

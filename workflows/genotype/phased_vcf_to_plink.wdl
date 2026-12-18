@@ -4,6 +4,7 @@ workflow PhasedVcfToPlink {
   input {
     File manifest
     File sample_list
+    String output_prefix
     Int min_mac = 1
     Float min_maf = 0.0
     Int threads = 4
@@ -14,6 +15,7 @@ workflow PhasedVcfToPlink {
     input:
       manifest = manifest,
       sample_list = sample_list,
+      output_prefix = output_prefix,
       min_mac = min_mac, min_maf = min_maf,
       threads = threads, extra_disk_gb = extra_disk_gb
   }
@@ -34,6 +36,7 @@ workflow PhasedVcfToPlink {
       input:
         chromosome = chromosome, vcf = SubsetPhasedVcf.subset_vcf,
         sample_list = SubsetPhasedVcf.selected_samples, qc = SubsetPhasedVcf.qc,
+        output_prefix = output_prefix,
         threads = threads, extra_disk_gb = extra_disk_gb
     }
   }
@@ -42,6 +45,7 @@ workflow PhasedVcfToPlink {
     input:
       reports = MakePlink.report,
       selected_lists = SubsetPhasedVcf.selected_samples,
+      output_prefix = output_prefix,
       sample_list = ValidateInputs.samples
   }
 
@@ -58,6 +62,7 @@ workflow PhasedVcfToPlink {
   parameter_meta {
     manifest: "TSV with chromosome and vcf columns. One phased multi-sample VCF per autosome."
     sample_list: "One requested ID per line, without a header. Retain matching IDs in this order. Report absent IDs per chromosome."
+    output_prefix: "Required filename prefix for all PLINK files, logs and reports. Example RNA.v9 gives RNA.v9.chr22.pgen."
     min_mac: "Minimum minor allele count in called subset genotypes. At least 1."
     min_maf: "Minimum minor allele frequency in called subset genotypes, from 0 to 0.5."
     extra_disk_gb: "Additional scratch space per chromosome task, beyond its localized input files."
@@ -68,6 +73,7 @@ task ValidateInputs {
   input {
     File manifest
     File sample_list
+    String output_prefix
     Int min_mac
     Float min_maf
     Int threads
@@ -79,13 +85,15 @@ task ValidateInputs {
     echo "stage=ValidateInputs start_time=$(date -u +%FT%TZ) dimensions=one_manifest,one_sample_list"
     manifest='~{sub(manifest, "'", "'\"'\"'")}'
     samples='~{sub(sample_list, "'", "'\"'\"'")}'
+    output_prefix='~{sub(output_prefix, "'", "'\"'\"'")}'
     for path in "$manifest" "$samples"; do
       if [[ "$path" == *://* || ! -f "$path" || ! -s "$path" || ! -r "$path" ]]; then
         echo "ValidateInputs localization error. Check the manifest and sample list." >&2
         exit 1
       fi
     done
-    python3 - --manifest "$manifest" --samples "$samples" --min-mac ~{min_mac} --min-maf ~{min_maf} \
+    python3 - --manifest "$manifest" --samples "$samples" --output-prefix="$output_prefix" \
+      --min-mac ~{min_mac} --min-maf ~{min_maf} \
       --threads ~{threads} --extra-disk-gb ~{extra_disk_gb} <<'PY'
     import argparse
     import re
@@ -93,11 +101,15 @@ task ValidateInputs {
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--samples", required=True)
+    parser.add_argument("--output-prefix", required=True)
     parser.add_argument("--min-mac", type=int, required=True)
     parser.add_argument("--min-maf", type=float, required=True)
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--extra-disk-gb", type=int, required=True)
     args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.output_prefix):
+        raise ValueError("Use 1 to 128 characters for output_prefix. Start with a letter or digit. "
+                         "Use only ASCII letters, digits, periods, underscores and hyphens.")
     if args.min_mac < 1 or not 0 <= args.min_maf <= 0.5:
         raise ValueError("Use min_mac >= 1 and min_maf between 0 and 0.5.")
     if args.threads < 1 or args.extra_disk_gb < 1:
@@ -356,6 +368,7 @@ task SubsetPhasedVcf {
 task MakePlink {
   input {
     Int chromosome
+    String output_prefix
     File vcf
     File sample_list
     File qc
@@ -365,7 +378,7 @@ task MakePlink {
 
   command <<<
     set -euo pipefail
-    prefix=chr~{chromosome}
+    prefix='~{sub(output_prefix, "'", "'\"'\"'")}.chr~{chromosome}'
     echo "stage=MakePlink start_time=$(date -u +%FT%TZ) dimensions=$prefix"
     vcf='~{sub(vcf, "'", "'\"'\"'")}'
     samples='~{sub(sample_list, "'", "'\"'\"'")}'
@@ -384,7 +397,7 @@ task MakePlink {
       exit 1
     fi
     # Check the count and the IDs rebuilt from the retained REF and ALT.
-    awk -v chr="$prefix" '
+    awk -v chr="chr~{chromosome}" '
       NR == FNR {
         if (FNR == 1) {for (i=1; i<=NF; i++) if ($i == "retained_sites") col=i}
         else if (FNR == 2 && col && "chr" $1 == chr) expected=$col
@@ -401,11 +414,11 @@ task MakePlink {
   >>>
 
   output {
-    File pgen = "chr~{chromosome}.pgen"
-    File pvar = "chr~{chromosome}.pvar"
-    File psam = "chr~{chromosome}.psam"
-    File log = "chr~{chromosome}.log"
-    File report = "chr~{chromosome}.verified.tsv"
+    File pgen = "~{output_prefix}.chr~{chromosome}.pgen"
+    File pvar = "~{output_prefix}.chr~{chromosome}.pvar"
+    File psam = "~{output_prefix}.chr~{chromosome}.psam"
+    File log = "~{output_prefix}.chr~{chromosome}.log"
+    File report = "~{output_prefix}.chr~{chromosome}.verified.tsv"
   }
 
   runtime {
@@ -422,14 +435,16 @@ task CollectQc {
     Array[File] reports
     Array[File] selected_lists
     File sample_list
+    String output_prefix
   }
 
   command <<<
     set -euo pipefail
     echo "stage=CollectQc start_time=$(date -u +%FT%TZ) dimensions=chromosomes:~{length(reports)}"
     samples='~{sub(sample_list, "'", "'\"'\"'")}'
+    prefix='~{sub(output_prefix, "'", "'\"'\"'")}.phased_vcf'
     python3 - --reports '~{write_lines(reports)}' --selected-lists '~{write_lines(selected_lists)}' \
-      --samples "$samples" --count ~{length(reports)} <<'PY'
+      --samples "$samples" --prefix "$prefix" --count ~{length(reports)} <<'PY'
     import argparse
     import csv
     from pathlib import Path
@@ -438,6 +453,7 @@ task CollectQc {
     parser.add_argument("--reports", required=True)
     parser.add_argument("--selected-lists", required=True)
     parser.add_argument("--samples", required=True)
+    parser.add_argument("--prefix", required=True)
     parser.add_argument("--count", type=int, required=True)
     args = parser.parse_args()
 
@@ -459,7 +475,7 @@ task CollectQc {
     seen = set()
     outcomes = ("all_missing", "monomorphic", "two_alts_no_ref", "remaining_multiallelic",
                 "non_sequence", "below_mac", "below_maf", "retained_sites")
-    with open("phased_vcf.dropped_samples.tsv", "w", newline="") as out:
+    with open(args.prefix + ".dropped_samples.tsv", "w", newline="") as out:
         writer = csv.writer(out, delimiter="\t", lineterminator="\n")
         writer.writerow(["chromosome", "sample_id"])
         for path, selected_path in zip(paths, selected_paths):
@@ -496,18 +512,18 @@ task CollectQc {
     for name in total:
         if name not in ("chromosome", "input_samples", "requested_samples", "selected_samples", "dropped_samples", "min_mac", "min_maf"):
             total[name] = sum(int(row[name]) for row in rows)
-    with open("phased_vcf.qc.tsv", "w", newline="") as out:
+    with open(args.prefix + ".qc.tsv", "w", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=total, delimiter="\t", lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
         writer.writerow(total)
     PY
-    echo "stage=CollectQc outputs=phased_vcf.qc.tsv,phased_vcf.dropped_samples.tsv completion_time=$(date -u +%FT%TZ)"
+    echo "stage=CollectQc outputs=$prefix.qc.tsv,$prefix.dropped_samples.tsv completion_time=$(date -u +%FT%TZ)"
   >>>
 
   output {
-    File qc_report = "phased_vcf.qc.tsv"
-    File dropped_samples = "phased_vcf.dropped_samples.tsv"
+    File qc_report = "~{output_prefix}.phased_vcf.qc.tsv"
+    File dropped_samples = "~{output_prefix}.phased_vcf.dropped_samples.tsv"
   }
 
   runtime {

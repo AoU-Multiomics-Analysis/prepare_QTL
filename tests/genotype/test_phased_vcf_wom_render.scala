@@ -40,6 +40,7 @@ object PhasedVcfWomRender extends App {
         WomArray(a, members)
       case WomIntegerType => WomInteger(22)
       case WomFloatType => WomFloat(0.01)
+      case WomStringType if name == "output_prefix" => WomString("RNA.v9")
       case other => sys.error(s"Unexpected input $name of type $other")
     }
     val inputs = task.inputs.map(i => i -> fixture(i.name, i.womType)).toMap
@@ -63,6 +64,9 @@ object PhasedVcfWomRender extends App {
     val command = task.instantiateCommand(inputs, io, localize)
       .toEither.fold(errors => sys.error(errors.toString), _.commandString)
     assert(paths.nonEmpty && !paths.keys.exists(command.contains(_)), s"Check localization in ${task.name}")
+    if (task.name != "SubsetPhasedVcf") {
+      assert(command.contains("RNA.v9"), s"Missing output prefix in ${task.name}")
+    }
     assert(generatedLists.size == expectedLists.size, s"Check task-local file lists in ${task.name}")
     for ((name, expected) <- expectedLists) {
       assert(generatedLists.values.exists(_ == expected), s"Incorrect paths or order for ${task.name}.$name")

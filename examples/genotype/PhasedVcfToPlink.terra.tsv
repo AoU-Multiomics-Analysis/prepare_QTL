@@ -1,2 +1,2 @@
-entity:phased_cohort_id	manifest	sample_list
-example	gs://example-bucket/genotypes/PhasedVcfToPlink.manifest.tsv	gs://example-bucket/genotypes/PhasedVcfToPlink.samples.txt
+entity:phased_cohort_id	manifest	sample_list	output_prefix
+example	gs://example-bucket/genotypes/PhasedVcfToPlink.manifest.tsv	gs://example-bucket/genotypes/PhasedVcfToPlink.samples.txt	RNA.v9

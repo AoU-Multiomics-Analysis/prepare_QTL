@@ -30,10 +30,11 @@ Workflow that converts a VCF file to PLINK2 binary format.
 
 ## `workflows/genotype/phased_vcf_to_plink.wdl`
 
-[Phased VCF to PLINK 2](PhasedVcfToPlink.md) takes a chromosome manifest and a sample list.
+[Phased VCF to PLINK 2](PhasedVcfToPlink.md) requires a chromosome manifest, a sample list and an output prefix.
 It selects the samples before removing unused alternate alleles.
 This keeps sites that become biallelic in the selected cohort.
-The workflow returns phased PGEN, PVAR and PSAM files per chromosome and one combined QC report.
+The workflow returns phased PGEN, PVAR, PSAM and log files per chromosome.
+It also returns a combined QC report and a list of requested IDs absent from each VCF.
 
 ## `workflows/genotype/beagle55_plink.wdl`
 

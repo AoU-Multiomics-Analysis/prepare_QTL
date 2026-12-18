@@ -14,10 +14,12 @@ A missing call stays missing. The workflow does not phase or impute genotypes.
 2. Prepare a [sample list](../examples/genotype/PhasedVcfToPlink.samples.txt). Use one exact VCF sample ID per line, without a header.
    For an existing PLINK cohort, use its IID column. Preserve leading zeros. The list sets the output sample order.
 3. Upload the two files. Set `PhasedVcfToPlink.manifest` and `PhasedVcfToPlink.sample_list` to their respective paths.
-   See the [example inputs](../examples/genotype/PhasedVcfToPlink.inputs.json).
-4. For a Terra data table, import the [example cohort table](../examples/genotype/PhasedVcfToPlink.terra.tsv).
-   Use one row per cohort. Bind the two inputs to `this.manifest` and `this.sample_list`.
-5. Review the pilot QC and disk use before submitting the remaining chromosomes.
+4. Set the required `PhasedVcfToPlink.output_prefix` to a cohort name such as `RNA.v9`.
+   Use 1 to 128 characters. Start with an ASCII letter or digit. You can also use periods, underscores and hyphens after the first character.
+   The workflow adds a period after the prefix. See the [example inputs](../examples/genotype/PhasedVcfToPlink.inputs.json).
+5. For a Terra data table, import the [example cohort table](../examples/genotype/PhasedVcfToPlink.terra.tsv).
+   Use one row per cohort. Bind the three inputs to `this.manifest`, `this.sample_list` and `this.output_prefix`.
+6. Review the pilot QC and disk use before submitting the remaining chromosomes.
 
 Use the phased output VCFs from your data release. Supply a tab-separated manifest with exactly two columns.
 
@@ -60,17 +62,17 @@ It does not split records with multiple observed ALTs or assign a new REF.
 ## Outputs
 
 The arrays `chromosomes`, `pgen`, `pvar`, `psam` and `plink_log` use manifest order.
-For example, chromosome 22 produces `chr22.pgen`, `chr22.pvar`, `chr22.psam` and `chr22.log`.
-Variant IDs use the retained alleles, for example `chr22:100_A_G`.
+With the prefix `RNA.v9`, chromosome 22 produces `RNA.v9.chr22.pgen`, `RNA.v9.chr22.pvar`, `RNA.v9.chr22.psam` and `RNA.v9.chr22.log`.
+The prefix changes filenames only. Variant IDs use the retained alleles, for example `chr22:100_A_G`.
 The workflow fails if two retained records have the same ID or a chromosome has no eligible records.
 It checks the sample order, variant count, chromosome label and alleles after PLINK conversion.
 
-The `dropped_samples` output is `phased_vcf.dropped_samples.tsv`. It has one row per absent ID and chromosome.
+The `dropped_samples` output is `RNA.v9.phased_vcf.dropped_samples.tsv` in this example. It has one row per absent ID and chromosome.
 The columns are `chromosome` and `sample_id`. Rows follow manifest order and then sample list order.
 An ID missing from two chromosomes appears twice. If all IDs match, the file contains just the header.
 Treat this file as participant data. A missing genotype alone does not remove a sample.
 
-The `qc_report` output is `phased_vcf.qc.tsv`. It has one row per chromosome and a `TOTAL` row.
+The `qc_report` output is `RNA.v9.phased_vcf.qc.tsv` in this example. It has one row per chromosome and a `TOTAL` row.
 In the total row, `selected_samples` counts IDs present in every VCF.
 The `dropped_samples` column counts distinct requested IDs absent from at least one VCF.
 If input sample counts differ, the total for `input_samples` is `NA`.
