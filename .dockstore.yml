@@ -143,6 +143,12 @@ workflows:
       - /examples/genotype/Beagle55Plink.inputs.json
 
   - subclass: WDL
+    primaryDescriptorPath: /workflows/genotype/phased_vcf_to_plink.wdl
+    name: PhasedVcfToPlink
+    testParameterFiles:
+      - /examples/genotype/PhasedVcfToPlink.inputs.json
+
+  - subclass: WDL
     primaryDescriptorPath: /workflows/genotype/trans_ld_regions.wdl
     name: trans_ld_regions
 

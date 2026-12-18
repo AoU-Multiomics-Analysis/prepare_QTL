@@ -1,0 +1,63 @@
+name: Phased VCF to PLINK 2 smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "workflows/genotype/phased_vcf_to_plink.wdl"
+      - "examples/genotype/PhasedVcfToPlink.inputs.json"
+      - "examples/genotype/PhasedVcfToPlink.terra.tsv"
+      - "examples/genotype/PhasedVcfToPlink.manifest.tsv"
+      - "examples/genotype/PhasedVcfToPlink.samples.txt"
+      - "tests/genotype/test_phased_vcf_to_plink.py"
+      - "tests/genotype/test_phased_vcf_wom_render.scala"
+      - ".github/workflows/phased-vcf-to-plink.yml"
+  pull_request:
+    paths:
+      - "workflows/genotype/phased_vcf_to_plink.wdl"
+      - "examples/genotype/PhasedVcfToPlink.inputs.json"
+      - "examples/genotype/PhasedVcfToPlink.terra.tsv"
+      - "examples/genotype/PhasedVcfToPlink.manifest.tsv"
+      - "examples/genotype/PhasedVcfToPlink.samples.txt"
+      - "tests/genotype/test_phased_vcf_to_plink.py"
+      - "tests/genotype/test_phased_vcf_wom_render.scala"
+      - ".github/workflows/phased-vcf-to-plink.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate_phased_vcf_to_plink:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Validate the WDL and example inputs
+        run: |
+          set -euo pipefail
+          WOMTOOL_JAR="$RUNNER_TEMP/womtool-87.jar"
+          WDL=workflows/genotype/phased_vcf_to_plink.wdl
+          python -m pip install miniwdl==1.15.0 pysam==0.24.0
+          python scripts/validate_dockstore.py | grep -Fx "$WDL"
+          python scripts/check_wdl_file_scope.py "$WDL"
+          python scripts/check_wdl_logging.py "$WDL"
+          miniwdl check --strict "$WDL"
+          curl -fsSL --retry 3 -o "$WOMTOOL_JAR" \
+            https://github.com/broadinstitute/cromwell/releases/download/87/womtool-87.jar
+          echo "73b63098ac0a87d586b7c5b8729b6e8b440de3df0f5c8b0daafd796dc4ff734c  $WOMTOOL_JAR" | sha256sum --check -
+          java -jar "$WOMTOOL_JAR" validate "$WDL" -i examples/genotype/PhasedVcfToPlink.inputs.json
+      - name: Render cloud file inputs with Cromwell
+        run: |
+          java -Dscala.usejavacp=true -cp "$RUNNER_TEMP/womtool-87.jar" scala.tools.nsc.MainGenericRunner tests/genotype/test_phased_vcf_wom_render.scala .
+      - name: Subset synthetic phased genotypes and check PLINK 2 and QC outputs in the pinned images
+        env:
+          PHASED_VCF_SMOKE_TEST: docker
+        run: python tests/genotype/test_phased_vcf_to_plink.py -v

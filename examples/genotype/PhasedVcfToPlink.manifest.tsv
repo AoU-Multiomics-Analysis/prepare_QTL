@@ -1,0 +1,3 @@
+chromosome	vcf
+chr22	gs://example-bucket/genotypes/chr22.phased.vcf.gz
+2	gs://example-bucket/genotypes/chr2.phased.vcf.gz
