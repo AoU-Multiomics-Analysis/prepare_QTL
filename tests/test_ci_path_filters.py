@@ -88,6 +88,17 @@ class CiPathTests(unittest.TestCase):
                          {'build_and_push', 'build_cell_type_specific_expression',
                           'build_methylation_rust', 'container', 'trans_ld_image'})
 
+    def test_torino_factorization_image_builds_only_for_bundled_scripts(self):
+        for event in ('push', 'pull_request'):
+            for script in ('factorize.py', 'fit_gene.R'):
+                self.assertEqual(self.heavy_jobs('tools/torino/' + script, event),
+                                 {'smoke_torino_factorization_image'})
+            for path in ('tools/torino/Dockerfile', 'tools/torino/README.md',
+                         'tools/torino/pilot-packages.tsv', 'workflows/torino/factorization.wdl',
+                         'tests/torino/smoke_factorization.py',
+                         '.github/workflows/torino-factorization-image.yml'):
+                self.assertEqual(self.heavy_jobs(path, event), set())
+
     def test_phaser_image_builds_only_for_bundled_scripts(self):
         for event in ('push', 'pull_request'):
             for script in ('local_inputs.py', 'run_phaser.py', 'select_genotypes.py'):

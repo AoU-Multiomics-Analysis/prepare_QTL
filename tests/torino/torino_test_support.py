@@ -43,7 +43,7 @@ def run_task(task, values, paths, work, *, localize_lists=True, missing_list=Non
     # Local Cromwell invokes the system Bash, which may differ from the one on PATH.
     run = ["/bin/bash", "-s"]
     if os.environ.get("TORINO_DOCKER_TEST") == "1":
-        image = task.runtime["docker"].literal.value
+        image = task.runtime["docker"].eval(env, stdlib).value
         mount = mount or work
         run = ["docker", "run", "--rm", "-i", "--network=none", "--user", f"{os.getuid()}:{os.getgid()}",
                "-v", f"{mount}:{mount}", "-w", str(work), image, "bash", "-s"]
