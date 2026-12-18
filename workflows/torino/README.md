@@ -9,6 +9,8 @@
    by chromosome and sample batch. Each batch applies the Step 2b masks.
    The final chromosome merge checks how many samples have enough remaining
    counts to keep each gene.
+4. Fit each retained gene across all eligible samples. The task logs the
+   solver time and the total R processing time for each gene.
 
 Keep the bigWigs, summaries and ZIPs. If you already have these files,
 you can prepare the plan and run step 3 without reading the BAMs again.
@@ -421,6 +423,51 @@ Each retained matrix contains **every sample row** in the original order.
 Before binning, exclude rows below the same `min_counts` threshold for
 that gene. Use the position labels in the CSV header because masks can
 leave gaps. See the [factorization review](factorization-review.md).
+
+## Step 4. Fit Torino factors for one chromosome
+
+Run [TorinoFactorization](factorization.wdl) on one filtered chromosome.
+The Dockstore entry is `torino_factorization`. The workflow uses one task.
+Cromwell localizes the four input files once. The task reads the archive
+once and fits each selected gene in a separate R process, one at a time.
+
+| Required input | Value |
+| --- | --- |
+| `matrix_archive` | One File from Step 3 `matrix_archives`, for example `chr21.filtered_matrices.tar` |
+| `gene_index` | The corresponding File from `gene_indexes` |
+| `filter_stats` | The corresponding File from `filter_stats` |
+| `sample_order` | The shared sample order File from the same run |
+| `min_counts` | The same positive integer as in Step 3 |
+| `k` | Number of factors to fit for each gene |
+| `docker_image` | Full image reference with the tested SHA-256 digest from the factorization image build |
+
+**Omit `gene_ids` to fit all retained genes.** To time a subset, supply an
+array of exact IDs from the index, including version suffixes.
+An empty list, duplicate IDs and unknown IDs stop the job. The other
+optional inputs are `seed` (1), `memory_gb` (16) and `extra_disk_gb` (20).
+Allow disk space for the largest extracted matrix, the fitted results and
+a second copy of the results in the output TAR. A full-resolution fit on a
+long gene can exceed the default memory.
+
+Check the task log for `stage=FactorizeGenes gene_id=` in stderr.
+Each completed gene reports `solver_seconds` for the Torino solver and
+`gene_seconds` for the R process through output writing. The second time
+includes count loading, preparation, fitting and output checks. Both use
+elapsed time. The completion line in stdout reports `elapsed_seconds`
+for the task command, including archive processing. These values exclude
+VM startup and Cromwell file transfers.
+
+The only workflow output, `fits`, is a TAR with an RDS model and a
+`.usage.tsv` file for each gene. Excluded samples keep their row with
+missing usage values. Check warnings and `iteration_limit` before
+interpreting a fit. A failed fit stops the task. See the
+[model and local test guide](../../tools/torino/README.md).
+
+To reuse the task in another WDL 1.0 workflow in this directory, add
+`import "factorization.wdl" as Factor` before the workflow. Call
+`Factor.FactorizeGenes` with the same inputs. Inside a chromosome scatter,
+pass the matching chromosome's archive, index and filter statistics
+directly as Files. Share the sample order across calls.
 
 ## Verification
 

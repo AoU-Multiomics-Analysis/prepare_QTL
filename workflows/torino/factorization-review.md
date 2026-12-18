@@ -2,7 +2,7 @@
 
 **Recommendation.** Fit one gene across all eligible samples together. Keep the raw counts from the sample workflow. For a first QTL analysis, test the relative use of each coverage pattern. Use junction evidence to interpret the signals. If the goal is to reproduce the authors’ GTEx analysis, resolve and merge the patterns before mapping QTLs.
 
-This is a method review. The local workflows end at the [cohort gene matrices](README.md#step-3-build-gene-matrices-across-the-cohort). No model was fitted.
+This is a method review. The [factorization workflow](factorization.wdl) fits models from the Step 3 archives. The local pilot used synthetic data.
 
 ## What Torino estimates
 

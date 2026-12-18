@@ -47,6 +47,9 @@ workflows:
     primaryDescriptorPath: /workflows/torino/gene_matrices.wdl
     name: torino_gene_matrices
   - subclass: WDL
+    primaryDescriptorPath: /workflows/torino/factorization.wdl
+    name: torino_factorization
+  - subclass: WDL
     primaryDescriptorPath: /workflows/methylation/prepare_mQTL.wdl
     name: prepare_mQTL
     otherFiles:

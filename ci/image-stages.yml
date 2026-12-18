@@ -791,6 +791,7 @@ workflow_groups:
   - workflows/torino/bam_to_bigwig.wdl
   - workflows/torino/prepare_filters.wdl
   - workflows/torino/gene_matrices.wdl
+  - workflows/torino/factorization.wdl
   stages: []
   policy: external_images_manual
 - paths:
