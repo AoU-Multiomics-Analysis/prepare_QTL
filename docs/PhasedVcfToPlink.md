@@ -16,7 +16,7 @@ A missing call stays missing. The workflow does not phase or impute genotypes.
 3. Upload the two files. Set `PhasedVcfToPlink.manifest` and `PhasedVcfToPlink.sample_list` to their respective paths.
 4. Set the required `PhasedVcfToPlink.output_prefix` to a cohort name such as `RNA.v9`.
    Use 1 to 128 characters. Start with an ASCII letter or digit. You can also use periods, underscores and hyphens after the first character.
-   The workflow adds a period after the prefix. See the [example inputs](../examples/genotype/PhasedVcfToPlink.inputs.json).
+   The workflow adds the MAC and MAF thresholds automatically. Enter only the base name in the [example inputs](../examples/genotype/PhasedVcfToPlink.inputs.json).
 5. For a Terra data table, import the [example cohort table](../examples/genotype/PhasedVcfToPlink.terra.tsv).
    Use one row per cohort. Bind the three inputs to `this.manifest`, `this.sample_list` and `this.output_prefix`.
 6. Review the pilot QC and disk use before submitting the remaining chromosomes.
@@ -47,6 +47,7 @@ Cromwell can retain intermediate files in the execution bucket.
 | --- | --- | --- |
 | `min_mac` | `1` | Minimum observed minor allele count, at least 1. |
 | `min_maf` | `0.0` | Minimum minor allele frequency, from 0 to 0.5. |
+| `include_thresholds_in_prefix` | `true` | Append `.macX.mafY` to the prefix. Set this to `false` to omit both labels without changing the filters. |
 | `threads` | `4` | Requested CPUs per subset or PLINK task. |
 | `extra_disk_gb` | `100` | Additional local SSD space in GB per chromosome task. Increase for large subsets. |
 
@@ -61,18 +62,27 @@ It does not split records with multiple observed ALTs or assign a new REF.
 
 ## Outputs
 
+The workflow uses the same prefix for PLINK files, logs and both reports.
+For example, set `output_prefix` to `RNA.v9`.
+
+| `min_mac` | `min_maf` | `include_thresholds_in_prefix` | Chromosome 22 PGEN file |
+| --- | --- | --- | --- |
+| `1` | `0.0` | `true` | `RNA.v9.mac1.maf0.chr22.pgen` |
+| `5` | `0.01` | `true` | `RNA.v9.mac5.maf0.01.chr22.pgen` |
+| `5` | `0.01` | `false` | `RNA.v9.chr22.pgen` |
+
 The arrays `chromosomes`, `pgen`, `pvar`, `psam` and `plink_log` use manifest order.
-With the prefix `RNA.v9`, chromosome 22 produces `RNA.v9.chr22.pgen`, `RNA.v9.chr22.pvar`, `RNA.v9.chr22.psam` and `RNA.v9.chr22.log`.
+The `.pvar`, `.psam` and `.log` files share the same name as the `.pgen` file up to the extension.
 The prefix changes filenames only. Variant IDs use the retained alleles, for example `chr22:100_A_G`.
 The workflow fails if two retained records have the same ID or a chromosome has no eligible records.
 It checks the sample order, variant count, chromosome label and alleles after PLINK conversion.
 
-The `dropped_samples` output is `RNA.v9.phased_vcf.dropped_samples.tsv` in this example. It has one row per absent ID and chromosome.
+With the default settings, `dropped_samples` is `RNA.v9.mac1.maf0.phased_vcf.dropped_samples.tsv`. It has one row per absent ID and chromosome.
 The columns are `chromosome` and `sample_id`. Rows follow manifest order and then sample list order.
 An ID missing from two chromosomes appears twice. If all IDs match, the file contains just the header.
 Treat this file as participant data. A missing genotype alone does not remove a sample.
 
-The `qc_report` output is `RNA.v9.phased_vcf.qc.tsv` in this example. It has one row per chromosome and a `TOTAL` row.
+With the default settings, `qc_report` is `RNA.v9.mac1.maf0.phased_vcf.qc.tsv`. It has one row per chromosome and a `TOTAL` row.
 In the total row, `selected_samples` counts IDs present in every VCF.
 The `dropped_samples` column counts distinct requested IDs absent from at least one VCF.
 If input sample counts differ, the total for `input_samples` is `NA`.

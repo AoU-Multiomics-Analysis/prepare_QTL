@@ -7,6 +7,7 @@ workflow PhasedVcfToPlink {
     String output_prefix
     Int min_mac = 1
     Float min_maf = 0.0
+    Boolean include_thresholds_in_prefix = true
     Int threads = 4
     Int extra_disk_gb = 100
   }
@@ -16,6 +17,7 @@ workflow PhasedVcfToPlink {
       manifest = manifest,
       sample_list = sample_list,
       output_prefix = output_prefix,
+      include_thresholds_in_prefix = include_thresholds_in_prefix,
       min_mac = min_mac, min_maf = min_maf,
       threads = threads, extra_disk_gb = extra_disk_gb
   }
@@ -36,7 +38,7 @@ workflow PhasedVcfToPlink {
       input:
         chromosome = chromosome, vcf = SubsetPhasedVcf.subset_vcf,
         sample_list = SubsetPhasedVcf.selected_samples, qc = SubsetPhasedVcf.qc,
-        output_prefix = output_prefix,
+        output_prefix = ValidateInputs.file_prefix,
         threads = threads, extra_disk_gb = extra_disk_gb
     }
   }
@@ -45,7 +47,7 @@ workflow PhasedVcfToPlink {
     input:
       reports = MakePlink.report,
       selected_lists = SubsetPhasedVcf.selected_samples,
-      output_prefix = output_prefix,
+      output_prefix = ValidateInputs.file_prefix,
       sample_list = ValidateInputs.samples
   }
 
@@ -62,7 +64,8 @@ workflow PhasedVcfToPlink {
   parameter_meta {
     manifest: "TSV with chromosome and vcf columns. One phased multi-sample VCF per autosome."
     sample_list: "One requested ID per line, without a header. Retain matching IDs in this order. Report absent IDs per chromosome."
-    output_prefix: "Required filename prefix for all PLINK files, logs and reports. Example RNA.v9 gives RNA.v9.chr22.pgen."
+    output_prefix: "Required base name for PLINK files, logs and reports. With the default filters, RNA.v9 gives RNA.v9.mac1.maf0.chr22.pgen."
+    include_thresholds_in_prefix: "Append .macX.mafY using min_mac and min_maf. Set to false to use only the base name."
     min_mac: "Minimum minor allele count in called subset genotypes. At least 1."
     min_maf: "Minimum minor allele frequency in called subset genotypes, from 0 to 0.5."
     extra_disk_gb: "Additional scratch space per chromosome task, beyond its localized input files."
@@ -74,6 +77,7 @@ task ValidateInputs {
     File manifest
     File sample_list
     String output_prefix
+    Boolean include_thresholds_in_prefix
     Int min_mac
     Float min_maf
     Int threads
@@ -93,15 +97,18 @@ task ValidateInputs {
       fi
     done
     python3 - --manifest "$manifest" --samples "$samples" --output-prefix="$output_prefix" \
+      ~{true="--include-thresholds-in-prefix" false="" include_thresholds_in_prefix} \
       --min-mac ~{min_mac} --min-maf ~{min_maf} \
       --threads ~{threads} --extra-disk-gb ~{extra_disk_gb} <<'PY'
     import argparse
+    from decimal import Decimal
     import re
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--samples", required=True)
     parser.add_argument("--output-prefix", required=True)
+    parser.add_argument("--include-thresholds-in-prefix", action="store_true")
     parser.add_argument("--min-mac", type=int, required=True)
     parser.add_argument("--min-maf", type=float, required=True)
     parser.add_argument("--threads", type=int, required=True)
@@ -114,6 +121,14 @@ task ValidateInputs {
         raise ValueError("Use min_mac >= 1 and min_maf between 0 and 0.5.")
     if args.threads < 1 or args.extra_disk_gb < 1:
         raise ValueError("threads and extra_disk_gb must be positive.")
+
+    # Use one name for every chromosome and both reports. Keep small MAF values in decimal form.
+    prefix = args.output_prefix
+    if args.include_thresholds_in_prefix:
+        maf = format(Decimal(str(args.min_maf or 0)).normalize(), "f")
+        prefix += f".mac{args.min_mac}.maf{maf}"
+    with open("prefix.txt", "w") as out:
+        print(prefix, file=out)
 
     seen = set()
     with open(args.manifest, encoding="utf-8-sig") as src, open("rows.tsv", "w") as rows:
@@ -149,12 +164,13 @@ task ValidateInputs {
         raise ValueError("The sample list is empty.")
     print(f"stage=ValidateInputs dimensions=chromosomes:{len(seen)},samples:{len(ids)}")
     PY
-    echo "stage=ValidateInputs outputs=rows.tsv,samples.txt completion_time=$(date -u +%FT%TZ)"
+    echo "stage=ValidateInputs outputs=rows.tsv,samples.txt,prefix.txt completion_time=$(date -u +%FT%TZ)"
   >>>
 
   output {
     Array[Array[String]] rows = read_tsv("rows.tsv")
     File samples = "samples.txt"
+    String file_prefix = read_string("prefix.txt")
   }
 
   runtime {

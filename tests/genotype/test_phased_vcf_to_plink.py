@@ -18,6 +18,7 @@ SMOKE = os.getenv("PHASED_VCF_SMOKE_TEST", "")
 PREFIX = "RNA.v9_A-1"
 RESOURCES = dict(threads=2, extra_disk_gb=50)
 DEFAULTS = dict(min_mac=1, min_maf=0.0, **RESOURCES)
+VALIDATION = dict(output_prefix=PREFIX, include_thresholds_in_prefix=True, **DEFAULTS)
 
 
 class PhasedVcfTests(unittest.TestCase):
@@ -73,6 +74,41 @@ class PhasedVcfTests(unittest.TestCase):
                     self.assertTrue(path.is_file(), f"Missing {name}.{output.name} at {path}")
         return result
 
+    def generated_prefix(self, root, samples, **settings):
+        # Evaluate the task's WDL output so later calls use the actual generated name.
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            work = Path(tmp)
+            manifest = work / "manifest.tsv"
+            manifest.write_bytes((EXAMPLES / "PhasedVcfToPlink.manifest.tsv").read_bytes())
+            result = self.run_task("ValidateInputs", root, work, manifest=manifest, sample_list=samples,
+                                   **{**VALIDATION, **settings})
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            class Outputs(WDL.StdLib.Base):
+                def _devirtualize_filename(self, filename):
+                    return str(work / filename)
+
+            output, = [d for d in self.tasks["ValidateInputs"].outputs if d.name == "file_prefix"]
+            prefix = output.expr.eval(WDL.Env.Bindings(), Outputs("1.0")).value
+            self.assertEqual((work / "prefix.txt").read_text().splitlines(), [prefix])
+            return prefix
+
+    def test_threshold_prefix(self):
+        for key in ("min_mac", "min_maf", "include_thresholds_in_prefix"):
+            self.assertEqual(self.workflow.available_inputs[key].expr.literal.value, VALIDATION[key])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            samples = root / "ids.txt"
+            samples.write_text("A\n")
+            for settings, suffix in [
+                ({}, ".mac1.maf0"),
+                (dict(min_mac=5, min_maf=0.01), ".mac5.maf0.01"),
+                (dict(min_mac=5, min_maf=1e-6), ".mac5.maf0.000001"),
+                (dict(min_mac=5, min_maf=0.01, include_thresholds_in_prefix=False), ""),
+            ]:
+                with self.subTest(settings=settings):
+                    self.assertEqual(self.generated_prefix(root, samples, **settings), PREFIX + suffix)
+
     def test_contract(self):
         wf = self.workflow
 
@@ -104,8 +140,7 @@ class PhasedVcfTests(unittest.TestCase):
             samples = root / "ids ' & spaces.txt"
             manifest.write_bytes((EXAMPLES / "PhasedVcfToPlink.manifest.tsv").read_bytes())
             samples.write_bytes((EXAMPLES / "PhasedVcfToPlink.samples.txt").read_bytes())
-            result = self.run_task("ValidateInputs", root, root, manifest=manifest, sample_list=samples,
-                                   output_prefix=PREFIX, **DEFAULTS)
+            result = self.run_task("ValidateInputs", root, root, manifest=manifest, sample_list=samples, **VALIDATION)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((root / "samples.txt").read_text(), samples.read_text())
             with (root / "rows.tsv").open() as f:
@@ -114,8 +149,10 @@ class PhasedVcfTests(unittest.TestCase):
             scatter, = [node for node in self.workflow.body if isinstance(node, WDL.Tree.Scatter)]
             calls = {c.name: c for c in scatter.body if isinstance(c, WDL.Tree.Call)}
             calls.update({c.name: c for c in self.workflow.body if isinstance(c, WDL.Tree.Call)})
-            for name in ("ValidateInputs", "MakePlink", "CollectQc"):
-                self.assertEqual(str(calls[name].inputs["output_prefix"]), "output_prefix")
+            for key in ("output_prefix", "include_thresholds_in_prefix", "min_mac", "min_maf"):
+                self.assertEqual(str(calls["ValidateInputs"].inputs[key]), key)
+            for name in ("MakePlink", "CollectQc"):
+                self.assertEqual(str(calls[name].inputs["output_prefix"]), "ValidateInputs.file_prefix")
             qc = calls["CollectQc"]
             selected = str(calls["MakePlink"].inputs["sample_list"])
             self.assertTrue(selected.startswith("SubsetPhasedVcf."))
@@ -158,7 +195,7 @@ class PhasedVcfTests(unittest.TestCase):
                     manifest.write_text(tsv)
                     samples.write_text(ids)
                     r = self.run_task("ValidateInputs", root, root, manifest=manifest, sample_list=samples,
-                                      **{**DEFAULTS, "output_prefix": PREFIX, **settings})
+                                      **{**VALIDATION, **settings})
                     self.assertNotEqual(r.returncode, 0)
                     self.assertIn(reason, r.stderr)
 
@@ -168,7 +205,7 @@ class PhasedVcfTests(unittest.TestCase):
             good = root / "input"
             good.write_text("test\n")
             for name, args in [
-                ("ValidateInputs", dict(manifest=good, sample_list=good, output_prefix=PREFIX, **DEFAULTS)),
+                ("ValidateInputs", dict(manifest=good, sample_list=good, **VALIDATION)),
                 ("SubsetPhasedVcf", dict(chromosome=22, vcf=good, sample_list=good, **DEFAULTS)),
                 ("MakePlink", dict(chromosome=22, vcf=good, qc=good, sample_list=good,
                                    output_prefix=PREFIX, **RESOURCES)),
@@ -235,6 +272,8 @@ class PhasedVcfTests(unittest.TestCase):
             common = dict(chromosome=22, **RESOURCES)
             for mac, maf, positions in [(1, 0.0, list(expected)), (2, 0.30, [101, 103])]:
                 with self.subTest(min_mac=mac, min_maf=maf):
+                    prefix = self.generated_prefix(root, sample_list, min_mac=mac, min_maf=maf)
+                    self.assertEqual(prefix, PREFIX + (".mac1.maf0" if mac == 1 else ".mac2.maf0.3"))
                     subset, plink = root / f"subset{mac}", root / f"plink{mac}"
                     subset.mkdir()
                     plink.mkdir()
@@ -257,9 +296,9 @@ class PhasedVcfTests(unittest.TestCase):
                                   missing_gt_retained=4 if mac == 1 else 1)
                     self.assertEqual({k: int(counts[k]) for k in wanted}, wanted)
                     result = self.run_task("MakePlink", root, plink, **common, sample_list=selected,
-                                           vcf=subset / "chr22.subset.vcf.gz", qc=qc, output_prefix=PREFIX)
+                                           vcf=subset / "chr22.subset.vcf.gz", qc=qc, output_prefix=prefix)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    stem = f"{PREFIX}.chr22"
+                    stem = f"{prefix}.chr22"
                     for suffix in ("pgen", "pvar", "psam", "log", "verified.tsv"):
                         self.assertTrue((plink / f"{stem}.{suffix}").is_file(), suffix)
                     result = self.run_command("MakePlink", root, plink,
@@ -315,8 +354,9 @@ class PhasedVcfTests(unittest.TestCase):
             self.assertEqual(row["dropped_samples"], "0")
             selected = root / "chr22.selected.txt"
             self.assertEqual(selected.read_text(), samples.read_text())
+            prefix = self.generated_prefix(root, samples, output_prefix="RNA", include_thresholds_in_prefix=False)
             result = self.run_task("CollectQc", root, root, reports=[root / "chr22.qc.tsv"],
-                                   selected_lists=[selected], sample_list=samples, output_prefix="RNA")
+                                   selected_lists=[selected], sample_list=samples, output_prefix=prefix)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((root / "RNA.phased_vcf.dropped_samples.tsv").read_text(), "chromosome\tsample_id\n")
 
@@ -363,17 +403,18 @@ class PhasedVcfTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 reports.append(work / f"chr{c}.qc.tsv")
                 selected.append(work / f"chr{c}.selected.txt")
-            inputs = dict(reports=reports, selected_lists=selected, sample_list=sample_list, output_prefix=PREFIX)
+            prefix = self.generated_prefix(root, sample_list)
+            inputs = dict(reports=reports, selected_lists=selected, sample_list=sample_list, output_prefix=prefix)
             result = self.run_task("CollectQc", root, root, **inputs)
             self.assertEqual(result.returncode, 0, result.stderr)
-            with (root / f"{PREFIX}.phased_vcf.qc.tsv").open() as f:
+            with (root / f"{prefix}.phased_vcf.qc.tsv").open() as f:
                 rows = list(csv.DictReader(f, delimiter="\t"))
             self.assertEqual([r["chromosome"] for r in rows], ["22", "2", "3", "TOTAL"])
             self.assertEqual([r["selected_samples"] for r in rows], ["2", "2", "3", "1"])
             self.assertEqual([r["dropped_samples"] for r in rows], ["2", "2", "1", "3"])
             self.assertEqual([rows[-1][k] for k in ("requested_samples", "input_sites", "retained_sites",
                                                     "retained_recovered")], ["4", "6", "6", "3"])
-            self.assertEqual((root / f"{PREFIX}.phased_vcf.dropped_samples.tsv").read_text().splitlines(), [
+            self.assertEqual((root / f"{prefix}.phased_vcf.dropped_samples.tsv").read_text().splitlines(), [
                 "chromosome\tsample_id", "22\tS3", "22\tX", "2\tX", "2\tS2", "3\tX"])
             header, record = reports[0].read_text().splitlines()
             fields = record.split("\t")
