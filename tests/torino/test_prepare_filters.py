@@ -96,6 +96,8 @@ class PrepareFilterTests(unittest.TestCase):
             self.assertEqual(inputs["gene_tpm"], "File")
             self.assertEqual(inputs["min_tpm"], "Float")
             self.assertEqual(inputs["min_tpm_samples_pct"], "Float")
+            self.assertEqual(inputs["stranded"], "Boolean")
+            self.assertFalse(next(d.expr.literal.json for d in interface.inputs if d.name == "stranded"))
             self.assertFalse({"expressed_genes", "use_tpm", "expression_files"}.intersection(inputs))
             WDL.values_from_json(args, interface.available_inputs, interface.required_inputs)
             for missing in ["gene_tpm", "min_tpm", "min_tpm_samples_pct"]:
@@ -109,7 +111,7 @@ class PrepareFilterTests(unittest.TestCase):
         self.assertEqual((work / "candidate_genes.txt").read_text(), "G1.2\nG3\n")
         self.assertEqual(set(self.plan), {"manifest.json", "chr1.json", "chr2.json"})
         self.assertEqual(self.plan["manifest.json"], {
-            "version": 1, "flank_bp": 0, "sample_ids": SAMPLES,
+            "version": 1, "stranded": False, "flank_bp": 0, "sample_ids": SAMPLES,
             "gene_table_sha256": {"chr1": hashlib.sha256(CHR1.encode()).hexdigest(),
                                   "chr2": hashlib.sha256(CHR2.encode()).hexdigest()}})
         self.assertEqual(self.plan["chr1.json"], {
@@ -122,6 +124,30 @@ class PrepareFilterTests(unittest.TestCase):
         self.prepare(flank_bp=50)
         self.assertEqual(self.plan["manifest.json"]["flank_bp"], 50)
         self.assertEqual(self.plan["chr1.json"]["G1.2"]["mask"], [[65, 136], [186, 240]])
+
+    def test_stranded_plan_only_masks_expressed_neighbors_on_the_target_strand(self):
+        # Two opposite-strand targets have the same genomic coordinates. The
+        # minus-strand neighbor P2 overlaps the right edge at the 33% cutoff.
+        self.paths[GENES].write_text(CHR1 + "chr1\t300\t400\tRev\tRev\t-\n")
+        text = "".join(annotation())
+        for feature in ("gene", "exon"):
+            text += (f'chr1\tGT\t{feature}\t301\t400\t.\t-\t.\t'
+                     'gene_id "Rev"; gene_type "protein_coding"; tag "appris_principal";\n'
+                     f'chr1\tGT\t{feature}\t301\t306\t.\t+\t.\t'
+                     'gene_id "Plus"; gene_type "lncRNA";\n')
+        self.paths[GTF].write_text(text)
+        self.paths[TPM].write_text(tpm_matrix("P2", "Plus"))
+        self.prepare(stranded=False)
+        for gid in ("G2", "Rev"):
+            self.assertEqual(self.plan["chr1.json"][gid]["mask"], [[300, 331], [367, 400]])
+            self.assertEqual(self.plan["chr1.json"][gid]["status"], "excessive_overlap")
+        self.prepare(stranded=True)
+        self.assertIs(self.plan["manifest.json"]["stranded"], True)
+        self.assertEqual(self.plan["manifest.json"]["version"], 2)
+        self.assertEqual(self.plan["chr1.json"]["G2"], dict(
+            status="candidate", reference_bases=100, overlap_bases=31, mask=[[300, 331]]))
+        self.assertEqual(self.plan["chr1.json"]["Rev"], dict(
+            status="excessive_overlap", reference_bases=100, overlap_bases=33, mask=[[367, 400]]))
 
     def test_tpm_counts_only_cohort_columns_with_inclusive_cutoffs(self):
         tpm = ("#1.2\n3\t4\nName\tDescription\textra\tNA\t100.10\tB\n"
@@ -216,6 +242,7 @@ class PrepareFilterTests(unittest.TestCase):
         for missing in [GTF, GENES, TPM, "sample_ids"]:
             with self.subTest(missing=missing):
                 self.prepare(missing=missing)
+                self.prepare(stranded=True, missing=missing)
         self.prepare(sample_ids=None, missing=TPM)
         self.paths[TPM].unlink()
         self.prepare(missing="unreadable")

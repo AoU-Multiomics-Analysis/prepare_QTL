@@ -1,8 +1,9 @@
 # Torino RNA-seq coverage
 
 1. Prepare one gene table for the cohort.
-2. Count 5′ read ends for each sample. Each BAM produces a genome-wide
-   bigWig, a summary and one ZIP of gene rows per chromosome in the table.
+2. Count 5′ read ends or per-base depth for each sample. Each BAM produces
+   one pooled bigWig or two transcript-strand bigWigs, a summary and one ZIP
+   of gene rows per chromosome in the table.
    In parallel, prepare **one filter plan for the full cohort** from the
    original gene table, the full GTF and RNA-SeQC 2 gene TPMs.
 3. Export the selected samples from Terra as a TSV manifest. Merge the rows
@@ -14,8 +15,9 @@
    uses all eligible samples for that gene. The task logs the solver time
    and the total R processing time for each gene.
 
-Keep the bigWigs, summaries and ZIPs. If you already have these files,
-you can prepare the plan and run step 3 without reading the BAMs again.
+Keep the bigWigs, summaries and ZIPs. To change the counting mode, strand
+assignment or alignment filters, rerun Step 2 from the BAMs. To change
+only the cohort count thresholds, rerun Step 3 with the saved rows.
 
 ## Step 1. Prepare one gene table for the cohort
 
@@ -55,31 +57,61 @@ For existing Terra configurations, replace `protein_coding_only = true`
 with `gene_biotypes = ["protein_coding"]` or replace `false` with `["*"]`.
 Use a nonempty list of unique labels. Use `"*"` only by itself.
 
-## Step 2. Count 5′ read ends per sample
+## Step 2. Choose the coverage for each sample
 
 Run [TorinoBamToBigWig](bam_to_bigwig.wdl) once per RNA-seq sample in Terra.
 Each coordinate-sorted BAM must contain one sample. The task assigns all
 alignments to the supplied sample ID. It does not check read-group sample names.
 Use a unique sample ID if a participant has more than one RNA-seq sample.
 
-### Read counts
+### Select the measurement
 
-The workflow uses the counting options from the authors’ [standard GTEx rule](https://github.com/cfbuenabadn/torino_paper/blob/main/code/rules/GTExBAM.smk#L15-L31)
+The default follows the authors’ [standard GTEx rule](https://github.com/cfbuenabadn/torino_paper/blob/main/code/rules/GTExBAM.smk#L15-L31)
 and [Torino methods, page 9](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=9).
 
 ```bash
 set -euo pipefail
-samtools view -u "$bam" | bedtools genomecov -5 -bga -ibam stdin
+samtools view -u -F 4 "$bam" | bedtools genomecov -5 -bga -ibam stdin
 ```
 
 Samtools sends the alignments directly to BEDTools. A BAM decoding error
 stops the task before it writes the bigWig or gene rows.
 
-BEDTools counts one 5′ position per mapped alignment. For a forward alignment,
+With `coverage_mode = "five_prime"`, BEDTools counts one 5′ position per mapped alignment. For a forward alignment,
 this is the leftmost reference base. For a reverse alignment, it is the rightmost
 reference base. A pair of mapped mates contributes two counts. The command
-retains zero-count intervals. It applies no normalization, duplicate removal,
-mapping-quality threshold or additional filter for secondary alignments.
+retains zero-count intervals.
+
+With `coverage_mode = "depth"`, BEDTools uses `genomecov -split -bga`.
+Each mapped alignment contributes one count at each covered reference base.
+Skipped introns and deletions contribute zero. Overlapping mates each contribute
+to depth. An unmasked 146M alignment inside the window adds 146 to the depth
+sum and 1 to the 5′ sum. **Choose `min_counts` for the selected unit.**
+The workflow does not normalize depth or adjust the threshold automatically.
+
+Both modes exclude unmapped reads. Enable `remove_secondary` to exclude
+alignments marked with SAM flag 0x100. Enable `remove_supplementary` for
+0x800. Use both for primary alignments only. Duplicate flags and mapping
+quality do not affect these filters.
+
+### Choose the transcript strand
+
+| Step 2 `strandedness` | Read 1 relative to RNA | Read 2 relative to RNA | Step 2b `stranded` |
+| --- | --- | --- | --- |
+| `"unstranded"` | Pool both strands | Pool both strands | `false` |
+| `"rf"` | Antisense | Sense | `true` |
+| `"fr"` | Sense | Antisense | `true` |
+
+For paired libraries with low RNA-SeQC End 1 Sense Rate and high End 2
+Sense Rate, use `"rf"`. For a plus-strand gene this selects reverse read 1
+and forward read 2. The 5′ coordinate stays on the original alignment.
+The task requires a paired flag and exactly one read number for each
+retained alignment in either stranded mode. A mapped read with an unmapped
+mate still contributes. Use `"unstranded"` for single-end data.
+
+The stranded task checks mate flags and streams the BAM once per strand.
+It reuses the temporary bedGraph space. Each gene row uses the track for
+the gene's strand and keeps increasing genomic coordinates.
 
 The task gets reference lengths from the BAM header. It needs neither a BAM
 index nor a splice junction file. It orders the bedGraph blocks by reference
@@ -100,6 +132,10 @@ map the inputs to your columns. The table expressions below are examples.
 | `sample_id` | String | `this.v9_samples_id` for the `v9_samples` table |
 | `bam` | File | `this.rna_bam` with a BAM header that includes `SO:coordinate` |
 | `gene_table` | File | Required. Supply the same `genes.tsv` for every sample. |
+| `coverage_mode` | String | `"five_prime"` (default) or `"depth"` |
+| `strandedness` | String | `"unstranded"` (default), `"rf"` or `"fr"` |
+| `remove_secondary` | Boolean | `false` by default |
+| `remove_supplementary` | Boolean | `false` by default |
 | `flank_bp` | Int | `50` bases on each side of the gene |
 | `memory_gb` | Int | `8` |
 | `extra_disk_gb` | Int | `30` for temporary files and outputs in addition to the input size |
@@ -117,26 +153,28 @@ BioContainers image.
 
 ### Sample outputs
 
-Save all three outputs to the Terra sample table. The example uses sample
+Save the applicable tracks, summary and gene rows to the Terra sample table. The example uses sample
 `S1` and a gene table with genes on `chr1` and `chr2`.
 
 | Output | WDL type | Terra mapping | Example |
 | --- | --- | --- | --- |
-| `bigwig` | File | `this.bigwig` | `S1.bw` |
+| `bigwig` | File? | `this.bigwig` | `S1.bw` for pooled counts. Empty for stranded counts. |
+| `strand_bigwigs` | Array[File] | `this.strand_bigwigs` | `S1.plus.bw` and `S1.minus.bw` for strand-separated counts. Empty for pooled counts. |
 | `summary` | File | `this.summary` | `S1.coverage.tsv` |
 | `gene_rows` | Array[File] | `this.gene_rows` | `S1.chr1.rows.zip`, `S1.chr2.rows.zip` |
 
-In existing Terra configurations, remove the sample output mapping for
-`bigwigs`. Map `bigwig` to `this.bigwig` for one File per sample. Keep
-the old array column for earlier runs.
-
-The summary lists the sample ID, chromosome (`*` for genome-wide), filename,
-number of bases and total 5′ count. Each chromosome ZIP contains a headerless
+Keep separate Terra columns for separate experiments. The default settings
+preserve the original coverage summary and v1 gene rows. Other settings
+produce a summary with one row per track. It lists the sample, chromosome
+(`*` for genome-wide), filename, number of bases, total counts, all four
+counting settings and transcript strand (`+`, `-` or `.` for pooled counts).
+Each chromosome ZIP contains a headerless
 `<gene_id>.csv` for each gene on that chromosome.
 The first field is the sample ID. The other fields are counts in increasing
 genomic order on both strands. The `metadata.tsv` file records the format
 version, sample ID, chromosome, chromosome length, flank size and SHA-256
-digest of the gene table rows for that chromosome.
+digest of the gene table rows for that chromosome. Version 2 also records
+the counting mode, strand convention and both alignment filters.
 
 ## Step 2b. Prepare the filter plan once per cohort
 
@@ -153,6 +191,7 @@ this step before the BAM processing finishes.
 | `min_tpm` | Float | Required. Positive minimum gene TPM in a sample. |
 | `min_tpm_samples_pct` | Float | Required. Minimum percentage of selected TPM samples at or above `min_tpm`. |
 | `sample_ids` | Array[String]? | Optional. Omit to use all TPM columns. Supply a nonempty list to select the expression cohort. |
+| `stranded` | Boolean | Set `true` for `rf` or `fr`. The default `false` is for pooled counts. |
 | `flank_bp` | Int | Same flank as in step 2, default `50` |
 
 The workflow gets the chromosome names from `gene_table`. Gene IDs in this
@@ -190,12 +229,13 @@ of 30 out of 1,000 samples becomes `3`. Entering `30` would require 300 samples.
 Expression determines **which neighboring genes can mask positions**.
 The workflow considers expressed neighbors of any biotype, even if they
 have no matrix of their own. A target can be a candidate without meeting
-the TPM thresholds. Its final eligibility depends on its 5′ counts after
+the TPM thresholds. Its final eligibility depends on its counts after
 masking in step 3.
 
 1. Select only protein-coding targets with [APPRIS principal exons](https://github.com/cfbuenabadn/torino_paper/blob/940f3289e6a150dcf19bec826e1d21c1c5f2f974/code/rules/Annotations.smk#L87-L104).
-2. Find exons of other expressed genes on either strand that intersect the
-   original gene window. Identify genes by ID because different genes can
+2. Find exons of other expressed genes that intersect the original gene
+   window. Include both strands for pooled counts. With `stranded = true`,
+   include only neighbors on the target strand. Identify genes by ID because different genes can
    share a symbol. Extend each intersecting exon by 25 bases on both sides.
    Merge overlapping intervals within the window to form the mask.
 3. Exclude a target if the mask covers **at least 33%** of its APPRIS
@@ -214,7 +254,9 @@ Each text file contains one gene ID per line.
 Keep the original `gene_table` as the step 3 reference. Each sample ZIP
 contains a checksum of that table for its chromosome. Replacing the table
 with the candidate list would break this check. Prepare a new plan if you
-change the expression cohort, annotation, gene table, flank or expression criteria.
+change the expression cohort, annotation, gene table, flank, strand separation
+or expression criteria. Stranded plans use version 2. Step 3 checks that
+the plan matches the strand separation of the counts.
 
 ### Test a subset with the full cohort masks
 
@@ -247,7 +289,7 @@ sample and gene batches automatically.
 | `manifest` | File | Required. Terra sample table export in TSV or TSV.gz format. |
 | `gene_table` | File | Required. Use `genes.tsv` from Step 1. |
 | `filter_plan` | File | Required. Use `torino.filters.zip` from Step 2b to select candidate genes and remove masked positions. |
-| `min_counts` | Int | Required. Positive minimum number of 5′ ends per gene in one sample after masking. |
+| `min_counts` | Int | Required. Positive minimum sum of 5′ ends or per-base depths per gene in one sample after masking. |
 | `min_samples_pct` | Float | Required. Minimum percentage of manifest samples that must reach `min_counts` for the gene. Enter a value greater than 0 and at most 100. |
 
 In existing Step 3 configurations, replace `sample_ids`, `gene_rows`,
@@ -292,16 +334,27 @@ S1	["gs://example/rows/S1.chr1.rows.zip","gs://example/rows/S1.chr2.rows.zip"]
 
 Use the original `gene_table` and `flank_bp` from Step 2. Each worker
 copies only the ZIPs for its chromosome and batch. It checks the sample ID,
-chromosome, reference length, flank and gene table checksum.
+chromosome, reference length, flank and gene table checksum. Use the same
+Step 2 settings for all samples and chromosomes. Each chromosome merge
+rejects different settings within or across its sample batches.
 
 **BigWigs.** To use tracks, omit the entire `gene_rows` column. Include
-`bigwig` and `summary` from the same Step 2 run for each sample. An empty
+`bigwig` or `strand_bigwigs` and the matching `summary` from the same
+Step 2 run. Only one track column can have values for a sample. An empty
 `gene_rows` cell does not switch the workflow to bigWigs.
 
 ```tsv
 entity:v9_samples_id	bigwig	summary
 S2	gs://example/tracks/S2.bw	gs://example/tracks/S2.coverage.tsv
 S1	gs://example/tracks/S1.bw	gs://example/tracks/S1.coverage.tsv
+```
+
+For strand-separated counts, supply both tracks in either order. Step 3
+uses the summary and filenames to identify each transcript strand.
+
+```tsv
+sample_id	strand_bigwigs	summary
+S1	["gs://example/S1.plus.bw","gs://example/S1.minus.bw"]	gs://example/S1.coverage.tsv
 ```
 
 For earlier chromosome tracks, use a JSON array in the `bigwig` cell,
@@ -321,7 +374,7 @@ genes within the same Terra job.
 
 Each `BuildGeneMatrices` task skips excluded genes and removes the same
 masked positions from every row for a given gene. It sums
-the remaining 5′ counts per sample and records how many samples meet
+the remaining counts per sample and records how many samples meet
 `min_counts` for each gene. Only the first block writes the coordinate header.
 
 One `MergeGeneMatrices` task per chromosome checks sample order, block
@@ -334,7 +387,7 @@ Changing the batch size does not change this threshold.
 
 The [GTEx analysis](https://cfbuenabadn.github.io/pdfs/torino-preprint.pdf#page=4)
 required at least 100 reads in at least 30 of 1,000 samples. To apply this
-proportion to your run, enter `min_counts = 100` and `min_samples_pct = 3`.
+proportion to a 5′ run, enter `min_counts = 100` and `min_samples_pct = 3`.
 
 The merge joins the compressed rows in batch order. The final merge
 checks gene eligibility even for a single batch.
@@ -438,11 +491,12 @@ produces reports only and starts no fit jobs.
 #### Chromosome reports
 
 These arrays still have one file per selected chromosome.
-Each report includes the full set of applicable genes for that chromosome.
+Check that the settings match across chromosomes before combining results.
 
 | Output | Example file | Contents |
 | --- | --- | --- |
 | `filter_stats` | `chr1.filter_stats.tsv` | Overlap, counts before and after masking and eligible sample count per gene |
+| `coverage_settings` | `chr1.coverage_settings.tsv` | Counting mode, strand convention, alignment filters and count threshold |
 | `excluded_genes` | `chr1.excluded_genes.tsv` | Excluded genes and reasons |
 | `masked_regions` | `chr1.masked_regions.bed.gz` | Chromosome, start, end and target gene ID for each masked interval |
 

@@ -120,11 +120,15 @@ class MatrixTests(unittest.TestCase):
         self.chromosomes = output("selected_chromosomes")
         self.assertEqual(self.chromosomes, values["chromosomes"] or ["chr2", "chr1"])
         self.required_samples = output("required_samples")
+        profile = WDL.Value.String(output("bigwig_profile"))
+        env = WDL.Env.Bindings().bind("PlanMatrices.bigwig_profile", profile)
+        call = self.doc.workflow.get_node("call-BuildGeneMatrices")
+        self.bigwig_profile = call.inputs["bigwig_profile"].eval(env, WDL.StdLib.Base("1.0")).json
         self.batches = output("track_indices")
         self.indices = [[i for batch in chrom for i in batch] for chrom in self.batches]
         self.assertEqual(self.indices, expected or [[0, 1], [2, 1]])
 
-    def write_filter_plan(self, chrom, flank):
+    def write_filter_plan(self, chrom, flank, stranded):
         # Isolate count extraction from the Step 2b overlap tests. The coding
         # candidates have no masked positions. L is the fixture's lncRNA.
         lines = [line for line in self.paths[GENES].read_text().splitlines(keepends=True)
@@ -132,6 +136,8 @@ class MatrixTests(unittest.TestCase):
         digest = hashlib.sha256("".join(lines).encode()).hexdigest()
         manifest = dict(version=1, flank_bp=flank, sample_ids=self.paths[SAMPLES].read_text().splitlines(),
                         gene_table_sha256={chrom: digest})
+        if stranded:
+            manifest.update(version=2, stranded=True)
         rules = {}
         for line in lines:
             _, start, end, gid, _, _ = line.split("\t")
@@ -143,13 +149,14 @@ class MatrixTests(unittest.TestCase):
             plan.writestr("manifest.json", json.dumps(manifest))
             plan.writestr(chrom + ".json", json.dumps(rules))
 
-    def build(self, chrom, *, fail=False, missing=None, **overrides):
+    def build(self, chrom, *, fail=False, missing=None, stranded=False, **overrides):
         indices = self.indices[self.chromosomes.index(chrom)]
         values = dict(chromosome=chrom, gene_table=GENES, sample_list=SAMPLES,
                       filter_plan=PLAN, min_counts=self.min_counts, batch_index=0, samples_per_batch=100,
-                      tracks=[self.uris[i] for i in indices], flank_bp=1, genes_per_batch=1)
+                      tracks=[self.uris[i] for i in indices], flank_bp=1, genes_per_batch=1,
+                      bigwig_profile=self.bigwig_profile)
         values.update(overrides)
-        self.write_filter_plan(chrom, values["flank_bp"])
+        self.write_filter_plan(chrom, values["flank_bp"], stranded)
         return self.run_stage("BuildGeneMatrices", values, fail=fail, missing=missing)
 
     def read_batch(self, work, chrom):
@@ -167,13 +174,13 @@ class MatrixTests(unittest.TestCase):
             return {name: gzip.decompress(archive.extractfile(name).read()).decode().splitlines()
                     for name in archive.getnames()}
 
-    def blocks(self, chrom, samples_per_batch, flank=1):
+    def blocks(self, chrom, samples_per_batch, flank=1, *, stranded=False):
         batches = self.batches[self.chromosomes.index(chrom)]
         blocks = []
         index_uri = f"gs://block-0/{chrom}.genes.tsv"
         for b, indices in enumerate(batches):
             work = self.build(chrom, tracks=[self.uris[i] for i in indices], flank_bp=flank,
-                              batch_index=b, samples_per_batch=samples_per_batch)
+                              batch_index=b, samples_per_batch=samples_per_batch, stranded=stranded)
             block = work / f"{chrom}.batch-{b}.matrices.zip"
             self.assertTrue(block.is_file())
             uri = f"gs://block-{b}/{block.name}"
@@ -190,7 +197,7 @@ class MatrixTests(unittest.TestCase):
         work = self.run_stage("MergeGeneMatrices", inputs, **options)
         if not options:
             chrom = inputs["chromosome"]
-            for suffix in ("filter_stats.tsv", "excluded_genes.tsv", "masked_regions.bed.gz"):
+            for suffix in ("filter_stats.tsv", "excluded_genes.tsv", "masked_regions.bed.gz", "coverage_settings.tsv"):
                 self.assertTrue((work / f"{chrom}.{suffix}").is_file(), suffix)
         return work
 
@@ -367,7 +374,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(matrices["G1.2.csv.gz"][1], "B,2,2,12")
         self.assertEqual(matrices["G2.csv.gz"][1], "B,12,12,12")
 
-    def sample_coverage(self, *, flank=50, gene_biotypes=None):
+    def sample_coverage(self, *, flank=50, gene_biotypes=None, **settings):
         self.prepare(gene_biotypes)
         self.names = ["A.1.bw", "B.bw"]
         self.uris = ["gs://cohort/" + name for name in self.names]
@@ -376,7 +383,7 @@ class MatrixTests(unittest.TestCase):
             make_bam(bam, records=[(0, 3, 0, "1M"), (2, 2, 0, "1M")] if sample == "B" else None)
             uri = "gs://input/" + bam.name
             self.paths[uri] = bam
-            values = dict(bam=uri, sample_id=sample, gene_table=GENES, flank_bp=flank)
+            values = dict(bam=uri, sample_id=sample, gene_table=GENES, flank_bp=flank, **settings)
             work = self.run_stage("CountReadEnds", values)
             self.assertEqual([p.name for p in (work / "tracks").glob("*.bw")], [sample + ".bw"])
             self.paths[f"gs://cohort/{sample}.coverage.tsv"] = work / f"{sample}.coverage.tsv"
@@ -474,6 +481,99 @@ class MatrixTests(unittest.TestCase):
                 self.build("chr1", missing=self.uris[self.indices[1][0]])
                 if not rows:
                     self.plan(missing=self.summaries[0])
+
+    def paired_coverage(self, *, second_mode="depth"):
+        # Both genes span the same ten positions. In rf libraries, a forward
+        # read 2 and its reverse read 1 contribute to the plus transcript.
+        self.paths[GENES] = self.base / "paired.tsv"
+        self.paths[GENES].write_text("chr1\t0\t10\tP\tP\t+\nchr1\t0\t10\tM\tM\t-\n")
+        for sample, mode in (("B", "depth"), ("A.1", second_mode)):
+            flags = (163, 99, 83, 147) if sample == "B" else (99, 163, 147, 83)
+            uri = f"gs://input/{sample}.bam"
+            self.paths[uri] = self.base / Path(uri).name
+            records = [(0, 0, flags[0], "2M", "left", 6), (0, 2, flags[1], "2M", "right", 8),
+                       (0, 6, flags[2], "2M", "left", 0), (0, 8, flags[3], "2M", "right", 2)]
+            make_bam(self.paths[uri], records=records, sizes={"chr1": 10})
+            values = dict(bam=uri, sample_id=sample, gene_table=GENES, flank_bp=0, strandedness="rf",
+                          coverage_mode=mode, remove_secondary=True)
+            work = self.run_stage("CountReadEnds", values)
+            for path in [work / f"{sample}.coverage.tsv", *work.glob("strands/*.bw"), *work.glob("rows/*.zip")]:
+                self.paths["gs://cohort/" + path.name] = path
+
+    def paired_manifest(self, field):
+        # Manifest order differs from the transcript-strand order of a batch.
+        lines = [f"sample_id\t{field}\tsummary"]
+        for sample in ("B", "A.1"):
+            prefix = "gs://cohort/" + sample
+            paths = (prefix + ".chr1.rows.zip" if field == "gene_rows" else
+                     json.dumps([prefix + ".minus.bw", prefix + ".plus.bw"]))
+            lines.append(f"{sample}\t{paths}\t{prefix}.coverage.tsv")
+        work = self.manifest("\n".join(lines) + "\n")
+        self.uris, self.names, self.summaries = self.manifest_files(work)
+
+    def test_stranded_depth_preserves_pairs_and_sample_order_in_both_routes(self):
+        self.paired_coverage()
+        header = "Sample_ID" + "".join(f",chr1:{i}" for i in range(10))
+        expected = {
+            "P.csv.gz": [header, "B,1,1,0,0,0,0,1,1,0,0", "A.1,0,0,1,1,0,0,0,0,1,1"],
+            "M.csv.gz": [header, "B,0,0,1,1,0,0,0,0,1,1", "A.1,1,1,0,0,0,0,1,1,0,0"],
+        }
+        for field in ("strand_bigwigs", "bigwig", "gene_rows"):
+            with self.subTest(field=field):
+                self.paired_manifest(field)
+                rows = field == "gene_rows"
+                self.plan(chromosomes=["chr1"], bigwig_count=0 if rows else 4, min_counts=4,
+                          samples_per_batch=1, expected=[[0, 1]] if rows else [[1, 0, 3, 2]])
+                self.assertEqual(self.batches, [[[0], [1]]] if rows else [[[1, 0], [3, 2]]])
+                if not rows:
+                    self.assertEqual(self.bigwig_profile, "depth:rf:true:false")
+                args = self.blocks("chr1", 1, flank=0, stranded=True)
+                merged = self.merge(args)
+                self.assertEqual(self.read_matrices(merged, "chr1"), expected)
+                self.assertEqual((merged / "chr1.coverage_settings.tsv").read_text().splitlines()[1],
+                                 "chr1\tdepth\trf\ttrue\tfalse\t4")
+                self.build("chr1", flank_bp=0, fail="Strand setting mismatch")
+                self.build("chr1", flank_bp=0, stranded=True, missing=self.uris[0])
+                self.build("chr1", flank_bp=0, stranded=True, missing="generated")
+        self.paired_manifest("strand_bigwigs")
+        self.plan(chromosomes=["chr1"], track_names=self.names[1:], bigwig_count=3,
+                  fail="Expected one track for B on chr1 strand -")
+
+    def test_mixed_coverage_modes_fail_at_summary_row_and_batch_checks(self):
+        self.paired_coverage(second_mode="five_prime")
+        self.paired_manifest("strand_bigwigs")
+        self.plan(chromosomes=["chr1"], samples_per_batch=1, fail="Mixed coverage settings")
+        self.paired_manifest("gene_rows")
+        self.plan(chromosomes=["chr1"], samples_per_batch=1, bigwig_count=0, expected=[[0, 1]])
+        self.build("chr1", flank_bp=0, stranded=True, fail="Mixed coverage settings")
+        self.merge(self.blocks("chr1", 1, flank=0, stranded=True), fail="Mixed coverage settings")
+
+    def test_stranded_filter_plan_rejects_pooled_counts(self):
+        self.sample_coverage(flank=1)
+        self.plan(expected=[[1, 0], [1, 0]])
+        self.build("chr1", stranded=True, fail="Strand setting mismatch")
+        self.plan_rows()
+        self.build("chr1", stranded=True, fail="Strand setting mismatch")
+
+    def test_pooled_depth_and_secondary_filter_use_existing_unstranded_plan(self):
+        self.sample_coverage(flank=1, coverage_mode="depth", remove_secondary=True)
+        self.plan(expected=[[1, 0], [1, 0]])
+        self.assertEqual(self.bigwig_profile, "depth:unstranded:true:false")
+        batch = self.read_batch(self.build("chr1"), "chr1")
+        self.assertEqual(batch["G1.2.csv.gz"][1:], ["B,0,0,0,1,0", "A.1,0,2,2,2,1"])
+        self.plan_rows()
+        self.assertEqual(self.read_batch(self.build("chr1"), "chr1"), batch)
+
+    def test_manifest_with_both_track_columns_selects_the_populated_one(self):
+        header = "sample_id\tbigwig\tstrand_bigwigs\tsummary\n"
+        pooled, summary = "gs://cohort/A.bw", "gs://cohort/A.coverage.tsv"
+        pair = ["gs://cohort/A.plus.bw", "gs://cohort/A.minus.bw"]
+        for single, strands, expected in [(pooled, "", [pooled]), (pooled, "[]", [pooled]),
+                                          ("", json.dumps(pair), pair)]:
+            work = self.manifest(header + f"A\t{single}\t{strands}\t{summary}\n")
+            tracks, _, summaries = self.manifest_files(work)
+            self.assertEqual((tracks, summaries), (expected, [summary]))
+        self.manifest(header + f"A\t{pooled}\t{json.dumps(pair)}\t{summary}\n", fail="manifest")
 
     def test_manifest_preserves_ids_and_handles_quoted_arrays(self):
         for header in ["sample_id", "v9_samples_id", "entity:sample_id"]:

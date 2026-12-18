@@ -10,6 +10,7 @@ workflow TorinoPrepareFilters {
         Float min_tpm_samples_pct
         Array[String]? sample_ids
         Int flank_bp = 50
+        Boolean stranded = false
     }
 
     call PrepareFilters {
@@ -20,6 +21,7 @@ workflow TorinoPrepareFilters {
             min_tpm = min_tpm,
             min_tpm_samples_pct = min_tpm_samples_pct,
             sample_ids = sample_ids,
+            stranded = stranded,
             flank_bp = flank_bp
     }
 
@@ -36,6 +38,7 @@ workflow TorinoPrepareFilters {
         min_tpm: "Positive, inclusive TPM threshold for neighboring genes only."
         min_tpm_samples_pct: "Percentage of selected TPM samples that must reach min_tpm. Enter a value above 0 and up to 100. The required count rounds up."
         sample_ids: "Optional expression cohort. Omit to use every TPM sample. Step 3 may use a subset."
+        stranded: "Set true for strand-separated counts to mask only expressed neighbors on the target strand. Keep false for pooled counts."
         flank_bp: "Use the same window padding as in TorinoBamToBigWig and TorinoGeneMatrices."
     }
 }
@@ -49,12 +52,14 @@ task PrepareFilters {
         Float min_tpm_samples_pct
         Array[String]? sample_ids
         Int flank_bp
+        Boolean stranded = false
     }
 
     command <<<
         set -euo pipefail
         echo "stage=PrepareFilters start_time=$(date -u +%FT%TZ)"
         python3 - \
+            ~{true="--stranded" false="" stranded} \
             --gtf '~{sub(gtf, "'", "'\"'\"'")}' \
             --gene-table '~{sub(gene_table, "'", "'\"'\"'")}' --flank-bp ~{flank_bp} \
             --samples '~{write_lines(select_first([sample_ids, []]))}' \
@@ -212,7 +217,7 @@ task PrepareFilters {
                     if tagged:
                         principals[gid].append((lo, hi))
                     if active:
-                        neighbors[chrom].append((lo, hi, gid))
+                        neighbors[chrom].append((lo, hi, gid, strand))
             return {gid: genes[gid][1] for gid in targets}, principals, neighbors
 
         def merge(intervals):
@@ -236,11 +241,11 @@ task PrepareFilters {
                     j += 1
             return overlap
 
-        def plan_chromosome(ids, neighbors, flank):
+        def plan_chromosome(ids, neighbors, flank, stranded):
             neighbors.sort()
             # A prefix maximum preserves nested exons in the overlap query.
             ends = []
-            for _, hi, _ in neighbors:
+            for _, hi, _, _ in neighbors:
                 ends.append(max(ends[-1], hi) if ends else hi)
             plan = {}
             for gid in ids:
@@ -248,15 +253,15 @@ task PrepareFilters {
                     reason = "not_protein_coding" if kinds[gid] != "protein_coding" else "no_principal_exons"
                     plan[gid] = dict(status=reason, reference_bases=None, overlap_bases=None, mask=[])
                     continue
-                _, start, end, _ = targets[gid]
+                _, start, end, strand = targets[gid]
                 left, right = max(0, start - flank), end + flank
                 spans = []
                 for i in range(bisect_right(ends, left), len(neighbors)):
-                    lo, hi, other = neighbors[i]
+                    lo, hi, other, side = neighbors[i]
                     if lo >= right:
                         break
-                    # Check overlap before padding the neighbor exon. Include both strands.
-                    if hi > left and other != gid:
+                    # Select overlapping exons before padding them.
+                    if hi > left and other != gid and (not stranded or side == strand):
                         spans.append((max(left, lo - 25), min(right, hi + 25)))
                 masked = merge(spans)
                 ref = merge(principals[gid])
@@ -270,6 +275,7 @@ task PrepareFilters {
         for key in ("gtf", "gene-table", "gene-tpm", "samples"):
             parser.add_argument("--" + key, required=True, type=readable)
         parser.add_argument("--flank-bp", required=True, type=int)
+        parser.add_argument("--stranded", action="store_true")
         parser.add_argument("--sample-count", type=int)
         parser.add_argument("--min-tpm", required=True, type=float)
         parser.add_argument("--min-tpm-samples-pct", required=True, type=Decimal)
@@ -284,10 +290,12 @@ task PrepareFilters {
             raise SystemExit("flank_bp must be nonnegative")
         targets, by_chrom, digests = read_targets(args.gene_table)
         expressed, samples = expressed_ids(args.gene_tpm, samples, args.min_tpm, args.min_tpm_samples_pct)
-        print("Reading GTF genes and exons on both strands", flush=True)
+        print("Masking expressed neighbors on " + ("the target strand" if args.stranded else "both strands"), flush=True)
         kinds, principals, neighbors = annotation(args.gtf, targets, by_chrom, expressed)
         Path("expressed_genes.txt").write_text("".join(g + "\n" for g in sorted(expressed)))
-        manifest = dict(version=1, flank_bp=args.flank_bp, sample_ids=samples, gene_table_sha256=digests)
+        # A v1 reader must reject a plan that omits opposite-strand masks.
+        manifest = dict(version=2 if args.stranded else 1, stranded=args.stranded,
+                        flank_bp=args.flank_bp, sample_ids=samples, gene_table_sha256=digests)
         candidates = set()
         with zipfile.ZipFile("torino.filters.zip", "w") as archive:
             def write_plan(name, data):
@@ -296,7 +304,7 @@ task PrepareFilters {
 
             write_plan("manifest.json", manifest)
             for chrom, ids in by_chrom.items():
-                plan = plan_chromosome(ids, neighbors[chrom], args.flank_bp)
+                plan = plan_chromosome(ids, neighbors[chrom], args.flank_bp, args.stranded)
                 candidates.update(gid for gid, row in plan.items() if row["status"] == "candidate")
                 write_plan(chrom + ".json", plan)
         Path("candidate_genes.txt").write_text("".join(g + "\n" for g in targets if g in candidates))
