@@ -38,6 +38,7 @@ object PhasedVcfWomRender extends App {
     override def toString = s"remote=$remote, indexed=$indexed, forceLocal=$forceLocal, stream=$stream"
   }
   val modes = Map(
+    "ValidateInputs" -> Seq(Mode(remote = true), Mode(stream = false)),
     "PrepareRegions" -> Seq(Mode(remote = true, indexed = true),
                             Mode(remote = true, indexed = true, forceLocal = true), Mode(indexed = true)),
     "SubsetPhasedVcf" -> Seq(Mode(remote = true), Mode(), Mode(stream = false),
@@ -56,7 +57,7 @@ object PhasedVcfWomRender extends App {
         case _ => false
       } => i.name
     }.toSet
-    val expectedOptional = if (modes.contains(task.name)) Set("stream_vcf") else Set.empty[String]
+    val expectedOptional = if (Set("PrepareRegions", "SubsetPhasedVcf")(task.name)) Set("stream_vcf") else Set.empty[String]
     assert(optionalLocalization == expectedOptional, s"Check localization_optional in ${task.name}")
     def inputUri(name: String): String =
       if (expectedOptional(name)) "gs://bucket/path/chr22.vcf.bgz" else "gs://bucket/" + name
@@ -88,6 +89,7 @@ object PhasedVcfWomRender extends App {
       case WomStringType if name == "output_prefix" => WomString(prefix)
       case WomStringType if name == "billing_project" => WomString(if (mode.remote) "test-project" else "")
       case WomBooleanType if name == "include_thresholds_in_prefix" => WomBoolean(true)
+      case WomBooleanType if name == "stream_gcs" => WomBoolean(mode.stream)
       case WomBooleanType if name == "remote" => WomBoolean(mode.remote)
       case other => sys.error(s"Unexpected input $name of type $other")
     }
@@ -116,6 +118,10 @@ object PhasedVcfWomRender extends App {
     }
     if (task.name == "SubsetPhasedVcf" || task.name == "PrepareRegions") {
       assert(command.contains("--chromosome-length 50818468"), "Check the GRCh38 length for chr22")
+    }
+    if (task.name == "ValidateInputs") {
+      assert(command.contains(s"if ${mode.stream}; then"), "Check index lookup switch")
+      assert(command.contains("test-project") == mode.remote, "Check billing project for index discovery")
     }
     if (task.name == "SubsetPhasedVcf") {
       assert(command.contains("test-project") == mode.remote, "Check billing project for the GCS reader")

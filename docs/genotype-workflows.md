@@ -31,9 +31,10 @@ Workflow that converts a VCF file to PLINK2 binary format.
 ## `workflows/genotype/phased_vcf_to_plink.wdl`
 
 [Phased VCF to PLINK 2](PhasedVcfToPlink.md) requires a chromosome manifest, a sample list and an output prefix.
-Add the `index` column to read each chromosome in parallel 10 Mb regions from Cloud Storage.
-Use a two-column manifest or set `chunk_size_mb=0` for one sequential stream per chromosome.
-Set `stream_gcs=false` to download the full VCF once per chromosome.
+By default, validation checks each supplied GCS index or looks for `.tbi` and then `.csi` next to the VCF.
+Streaming requires an index. Both manifest formats use parallel 10 Mb regions by default.
+Set `chunk_size_mb=0` for one sequential stream per chromosome.
+Set `stream_gcs=false` to skip index lookup and download each VCF once.
 It selects the samples before removing unused alternate alleles.
 This keeps sites that become biallelic in the selected cohort.
 The workflow returns phased PGEN, PVAR, PSAM and log files per chromosome.
