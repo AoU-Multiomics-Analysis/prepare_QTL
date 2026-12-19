@@ -34,15 +34,16 @@ object PhasedVcfWomRender extends App {
 
   // Simulate a backend that honors optional localization and one that downloads the VCF.
   case class Mode(remote: Boolean = false, indexed: Boolean = false, forceLocal: Boolean = false,
-                  stream: Boolean = true) {
-    override def toString = s"remote=$remote, indexed=$indexed, forceLocal=$forceLocal, stream=$stream"
+                  stream: Boolean = true, part: Int = 0) {
+    override def toString = s"remote=$remote, indexed=$indexed, forceLocal=$forceLocal, stream=$stream, part=$part"
   }
   val modes = Map(
     "ValidateInputs" -> Seq(Mode(remote = true), Mode(stream = false)),
     "PrepareRegions" -> Seq(Mode(remote = true, indexed = true),
                             Mode(remote = true, indexed = true, forceLocal = true), Mode(indexed = true)),
     "SubsetPhasedVcf" -> Seq(Mode(remote = true), Mode(), Mode(stream = false),
-                            Mode(remote = true, indexed = true), Mode(indexed = true))
+                            Mode(remote = true, indexed = true), Mode(remote = true, indexed = true, part = 2),
+                            Mode(indexed = true, part = 2))
   )
   for {
     task <- tasks
@@ -82,7 +83,7 @@ object PhasedVcfWomRender extends App {
         WomArray(a, members)
       case WomIntegerType if name == "chromosome_length" => WomInteger(50818468)
       case WomIntegerType if name == "chunk_size_mb" => WomInteger(10)
-      case WomIntegerType if name == "chunk_index" => WomInteger(if (mode.indexed) 2 else 0)
+      case WomIntegerType if name == "chunk_index" => WomInteger(mode.part)
       case WomIntegerType if name == "chunk_count" => WomInteger(if (mode.indexed) 6 else 1)
       case WomIntegerType => WomInteger(22)
       case WomFloatType => WomFloat(0.01)
@@ -126,8 +127,22 @@ object PhasedVcfWomRender extends App {
     if (task.name == "SubsetPhasedVcf") {
       assert(command.contains("test-project") == mode.remote, "Check billing project for the GCS reader")
       assert(command.contains("index=''") == !mode.indexed, "Check optional index rendering")
-      val region = if (mode.indexed) "--chunk-index 2 --chunk-count 6" else "--chunk-index 0 --chunk-count 1"
+      val region = s"--chunk-index ${mode.part} --chunk-count ${if (mode.indexed) 6 else 1}"
       assert(command.contains(region + " --chunk-size-mb 10"), "Check interval parameters")
+
+      // Batch plans output uploads with task inputs alone. A sibling output named stem
+      // previously resolved to an empty string here, leaving paths such as ".qc.tsv".
+      val byName = inputs.map { case (input, value) => input.name -> value }
+      val planned = task.outputs.filter(_.womType == WomSingleFileType).map { output =>
+        val files = output.expression.evaluateFiles(byName, io, output.womType)
+          .fold(errors => sys.error(errors.toString), identity)
+        output.name -> files.map(_.file.valueString)
+      }.toMap
+      val stem = if (mode.indexed) s"chr22.part${mode.part}" else "chr22"
+      val expected = Map("subset_vcf" -> Set(s"$stem.subset.vcf.gz"),
+                         "selected_samples" -> Set(s"$stem.selected.txt"),
+                         "qc" -> Set(s"$stem.qc.tsv"))
+      assert(planned == expected, s"Unexpected SubsetPhasedVcf upload paths for $mode: $planned")
     } else if (task.name == "PrepareRegions") {
       assert(command.contains(s"if ${mode.remote}; then"), "Check preflight remote flag")
     } else if (task.inputs.exists(_.name == "output_prefix")) {

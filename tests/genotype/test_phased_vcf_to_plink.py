@@ -175,6 +175,9 @@ class PhasedVcfTests(unittest.TestCase):
                 return "gs://unlocalized/generated" if bad_list else filename
 
         stdlib = Lists("1.0", write_dir=str(work))
+        # Plan transfers using only the task inputs, before the command creates any files.
+        transfers = {out.name: work / out.expr.eval(env, stdlib).value
+                     for out in task.outputs if isinstance(out.type, WDL.Type.File)}
         cmd = task.command.eval(env, stdlib).value
         self.assertNotIn("gs://fixture/", cmd)
         if (root / "mock" / "sitecustomize.py").exists():
@@ -183,12 +186,8 @@ class PhasedVcfTests(unittest.TestCase):
         result = self.run_command(name, root, work, cmd)
         self.assertFalse(list(root.rglob("BAD")))
         if result.returncode == 0:
-            for output in task.outputs:
-                if isinstance(output.type, WDL.Type.File):
-                    path = work / output.expr.eval(env, stdlib).value
-                    self.assertTrue(path.is_file(), f"Missing {name}.{output.name} at {path}")
-                elif output.name == "stem":
-                    env = env.bind("stem", output.expr.eval(env, stdlib))
+            for output, path in transfers.items():
+                self.assertTrue(path.is_file(), f"Missing {name}.{output} at {path}")
         return result
 
     def generated_prefix(self, root, samples, **settings):
