@@ -66,6 +66,12 @@ object PhasedVcfWomRender extends App {
     val paths = mutable.Map.empty[String, String]
     val expectedLists = mutable.Map.empty[String, Vector[String]]
     val generatedLists = mutable.Map.empty[String, Vector[String]]
+    val extraction = task.name match {
+      case "ValidateInputs" => Map("extraction_cpu" -> 3, "extraction_memory_gb" -> 7,
+                                   "extraction_extra_disk_gb" -> 29, "extraction_preemptible" -> 1)
+      case "SubsetPhasedVcf" => Map("threads" -> 3, "memory_gb" -> 7, "extra_disk_gb" -> 29, "preemptible_attempts" -> 1)
+      case _ => Map.empty[String, Int]
+    }
     def fixture(name: String, typ: WomType): WomValue = typ match {
       case WomSingleFileType =>
         val uri = inputUri(name)
@@ -85,7 +91,7 @@ object PhasedVcfWomRender extends App {
       case WomIntegerType if name == "chunk_size_mb" => WomInteger(10)
       case WomIntegerType if name == "chunk_index" => WomInteger(mode.part)
       case WomIntegerType if name == "chunk_count" => WomInteger(if (mode.indexed) 6 else 1)
-      case WomIntegerType => WomInteger(22)
+      case WomIntegerType => WomInteger(extraction.getOrElse(name, 22))
       case WomFloatType => WomFloat(0.01)
       case WomStringType if name == "output_prefix" => WomString(prefix)
       case WomStringType if name == "billing_project" => WomString(if (mode.remote) "test-project" else "")
@@ -121,6 +127,8 @@ object PhasedVcfWomRender extends App {
       assert(command.contains("--chromosome-length 50818468"), "Check the GRCh38 length for chr22")
     }
     if (task.name == "ValidateInputs") {
+      assert(command.contains("--extraction-cpu 3 --extraction-memory-gb 7"), "Check extraction CPU and RAM inputs")
+      assert(command.contains("--extraction-extra-disk-gb 29 --extraction-preemptible 1"), "Check disk and preemptible inputs")
       assert(command.contains(s"if ${mode.stream}; then"), "Check index lookup switch")
       assert(command.contains("test-project") == mode.remote, "Check billing project for index discovery")
     }
@@ -129,10 +137,17 @@ object PhasedVcfWomRender extends App {
       assert(command.contains("index=''") == !mode.indexed, "Check optional index rendering")
       val region = s"--chunk-index ${mode.part} --chunk-count ${if (mode.indexed) 6 else 1}"
       assert(command.contains(region + " --chunk-size-mb 10"), "Check interval parameters")
+      assert(command.contains("--threads 3"), "Check extraction threads")
+      assert(command.contains("requested_cpu=3 memory_gib=7 extra_disk_gb=29 preemptible_attempts=1"), "Check resource log")
+      val byName = inputs.map { case (input, value) => input.name -> value }
+      def runtime(key: String) = task.runtimeAttributes.attributes(key).evaluateValue(byName, io)
+        .fold(errors => sys.error(errors.toString), identity)
+      assert(runtime("cpu") == WomInteger(3))
+      assert(runtime("memory") == WomString("7 GiB"))
+      assert(runtime("preemptible") == WomInteger(1))
 
       // Batch plans output uploads with task inputs alone. A sibling output named stem
       // previously resolved to an empty string here, leaving paths such as ".qc.tsv".
-      val byName = inputs.map { case (input, value) => input.name -> value }
       val planned = task.outputs.filter(_.womType == WomSingleFileType).map { output =>
         val files = output.expression.evaluateFiles(byName, io, output.womType)
           .fold(errors => sys.error(errors.toString), identity)

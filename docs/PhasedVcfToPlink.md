@@ -143,11 +143,20 @@ This setting also restores the previous download method if the VM cannot access 
 | `min_mac` | `1` | Minimum observed minor allele count, at least 1. |
 | `min_maf` | `0.0` | Minimum minor allele frequency, from 0 to 0.5. |
 | `include_thresholds_in_prefix` | `true` | Append `.macX.mafY` to the prefix. Set this to `false` to omit both labels without changing the filters. |
-| `threads` | `4` | Requested CPUs per subset or PLINK task. |
-| `extra_disk_gb` | `100` | Additional local SSD space in GB per extraction, gather or PLINK task. Increase for large subsets. |
+| `extraction_cpu` | `2` | vCPUs per extraction task. |
+| `extraction_memory_gb` | `4` | RAM in GiB per extraction task. |
+| `extraction_extra_disk_gb` | `20` | Extra SSD space in GB per extraction task for the subset VCF and temporary files. |
+| `extraction_preemptible` | `0` | Maximum number of preemptible attempts per extraction task before Cromwell uses a standard VM. Set to `0` for standard VMs only. |
+| `threads` | `4` | vCPUs and threads per PLINK task. |
+| `extra_disk_gb` | `100` | Extra SSD space in GB per gather or PLINK task. |
 
-The subset task requests 16 GiB of RAM. In streaming mode, allow disk for the sample list and any index.
-Allow enough space for the compressed subset VCF. With `stream_gcs=false`, the task also reserves space for the full source VCF.
+The four extraction inputs apply to each region or whole chromosome that `SubsetPhasedVcf` processes.
+Use positive integers for CPU, RAM and disk. Use a nonnegative integer for preemptible attempts.
+To keep an earlier Terra configuration, copy the old `threads` value to `extraction_cpu` and the old `extra_disk_gb` value to `extraction_extra_disk_gb`.
+Set `extraction_memory_gb` to `16` to keep the previous RAM request.
+
+The extraction task adds the sizes of the sample list and any local index to the extra disk request.
+With `stream_gcs=false`, the task also reserves space for the full source VCF.
 The gather task needs space for the region subsets and the combined chromosome VCF.
 The PLINK task requests 8 GiB of RAM and disk for twice the subset VCF size, small inputs and extra space.
 Terra can run multiple chromosomes in parallel.

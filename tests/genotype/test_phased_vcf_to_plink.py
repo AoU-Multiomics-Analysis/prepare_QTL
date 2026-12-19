@@ -19,10 +19,11 @@ EXAMPLES = ROOT / "examples/genotype"
 SMOKE = os.getenv("PHASED_VCF_SMOKE_TEST", "")
 PREFIX = "RNA.v9_A-1"
 RESOURCES = dict(threads=2, extra_disk_gb=50)
+EXTRACTION = dict(extraction_cpu=2, extraction_memory_gb=4, extraction_extra_disk_gb=20, extraction_preemptible=0)
 DEFAULTS = dict(min_mac=1, min_maf=0.0, **RESOURCES)
 # Keep unrelated validation tests offline. The discovery test enables streaming with mock GCS.
 VALIDATION = dict(chunk_size_mb=10, output_prefix=PREFIX, include_thresholds_in_prefix=True,
-                  stream_gcs=False, billing_project="", **DEFAULTS)
+                  stream_gcs=False, billing_project="", **DEFAULTS, **EXTRACTION)
 
 
 def mock_gcs():
@@ -152,6 +153,7 @@ class PhasedVcfTests(unittest.TestCase):
             kwargs.setdefault("chromosome_length", lengths[kwargs["chromosome"]])
         if name == "SubsetPhasedVcf":
             kwargs = {"stream_vcf": None, "vcf": None, "billing_project": "", "index_file": None,
+                      "memory_gb": 4, "preemptible_attempts": 0,
                       "chunk_index": 0, "chunk_count": 1, "chunk_size_mb": 10, **kwargs}
 
         def file_uri(p):
@@ -237,11 +239,16 @@ class PhasedVcfTests(unittest.TestCase):
         check_scope(wf)
         self.assertEqual(str(self.tasks["ValidateInputs"].meta["volatile"]).lower(), "true")
         self.assertEqual(wf.name, "PhasedVcfToPlink")
+        for key, expected in dict(threads=4, extra_disk_gb=100, **EXTRACTION).items():
+            self.assertEqual(str(wf.available_inputs[key].type), "Int")
+            self.assertEqual(wf.available_inputs[key].expr.literal.value, expected, key)
         self.assertEqual({d.name for d in wf.inputs if not d.expr}, {"manifest", "sample_list", "output_prefix"})
         self.assertEqual({d.name: str(d.type) for d in wf.outputs},
                          dict(chromosomes="Array[Int]", qc_report="File", dropped_samples="File", **{
                              name: "Array[File]" for name in ("pgen", "pvar", "psam", "plink_log")}))
         inputs = json.loads((EXAMPLES / "PhasedVcfToPlink.inputs.json").read_text())
+        for key, expected in dict(chunk_size_mb=10, **EXTRACTION).items():
+            self.assertEqual(inputs[f"{wf.name}.{key}"], expected)
         WDL.values_from_json(inputs, wf.available_inputs, wf.required_inputs, namespace=wf.name)
         del inputs["PhasedVcfToPlink.output_prefix"]
         with self.assertRaisesRegex(WDL.Error.InputError, "output_prefix"):
@@ -270,8 +277,12 @@ class PhasedVcfTests(unittest.TestCase):
                     calls.update({c.name: c for c in block.body if isinstance(c, WDL.Tree.Call)})
             calls.update({c.name: c for c in self.workflow.body if isinstance(c, WDL.Tree.Call)})
             for key in ("output_prefix", "include_thresholds_in_prefix", "min_mac", "min_maf",
-                        "stream_gcs", "billing_project"):
+                        "stream_gcs", "billing_project", *EXTRACTION):
                 self.assertEqual(str(calls["ValidateInputs"].inputs[key]), key)
+            self.assertEqual(str(calls["MakePlink"].inputs["threads"]), "threads")
+            for name in ("MakePlink", "GatherRegions"):
+                self.assertEqual(str(calls[name].inputs["extra_disk_gb"]), "extra_disk_gb")
+                self.assertNotIn("preemptible", self.tasks[name].runtime)
             for name in ("MakePlink", "CollectQc"):
                 self.assertEqual(str(calls[name].inputs["output_prefix"]), "ValidateInputs.file_prefix")
             qc = calls["CollectQc"]
@@ -378,15 +389,25 @@ class PhasedVcfTests(unittest.TestCase):
 
         # Evaluate the scatter branches. Only the localized path needs space for the full input.
         lib = Disk("1.0")
-        for stream, active, expected in [(True, "stream_vcf", 51), (False, "vcf", 251)]:
-            env = WDL.Env.Bindings().bind("stream_gcs", WDL.Value.Boolean(stream))
+        overrides = dict(extraction_cpu=6, extraction_memory_gb=12, extraction_extra_disk_gb=50, extraction_preemptible=2)
+        for stream, active, settings, expected in [
+            (True, "stream_vcf", EXTRACTION, 21), (False, "vcf", EXTRACTION, 221),
+            (True, "stream_vcf", overrides, 51), (False, "vcf", overrides, 251),
+        ]:
+            env = WDL.values_from_json(settings, wf.available_inputs)
+            env = env.bind("stream_gcs", WDL.Value.Boolean(stream))
             env = env.bind("vcf", WDL.Value.File("gs://source-bucket/chr22.vcf.bgz"))
             for node in region_scatter.body:
                 if isinstance(node, WDL.Tree.Conditional) and str(node.expr) != "indexed":
                     for decl in node.body:
                         val = decl.expr.eval(env, lib) if node.expr.eval(env, lib).value else WDL.Value.Null()
                         env = env.bind(decl.name, val)
-            runtime = WDL.Env.Bindings().bind("extra_disk_gb", WDL.Value.Int(50))
+            runtime = WDL.Env.Bindings()
+            for key in ("threads", "memory_gb", "extra_disk_gb", "preemptible_attempts"):
+                runtime = runtime.bind(key, call.inputs[key].eval(env, lib))
+            self.assertEqual(task.runtime["cpu"].eval(runtime, lib).value, settings["extraction_cpu"])
+            self.assertEqual(task.runtime["memory"].eval(runtime, lib).value, f"{settings['extraction_memory_gb']} GiB")
+            self.assertEqual(task.runtime["preemptible"].eval(runtime, lib).value, settings["extraction_preemptible"])
             runtime = runtime.bind("sample_list", WDL.Value.File("samples")).bind("index_file", WDL.Value.Null())
             for name in ("stream_vcf", "vcf"):
                 self.assertEqual(str(task.available_inputs[name].type), "File?")
@@ -418,6 +439,10 @@ class PhasedVcfTests(unittest.TestCase):
                 (valid, "A", {"min_maf": 0.51}, "min_maf"),
                 (valid, "A", {"min_mac": 0}, "min_mac"),
                 (valid, "A", {"threads": 0}, "positive"),
+                (valid, "A", {"extraction_cpu": 0}, "extraction_cpu"),
+                (valid, "A", {"extraction_memory_gb": 0}, "extraction_memory_gb"),
+                (valid, "A", {"extraction_extra_disk_gb": 0}, "extraction_extra_disk_gb"),
+                (valid, "A", {"extraction_preemptible": -1}, "extraction_preemptible"),
                 (valid, "A", {"output_prefix": ""}, "output_prefix"),
                 (valid, "A", {"output_prefix": "-RNA"}, "output_prefix"),
                 (valid, "A", {"output_prefix": "../outside"}, "output_prefix"),
