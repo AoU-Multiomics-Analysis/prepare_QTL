@@ -934,10 +934,10 @@ task SubsetPhasedVcf {
   >>>
 
   output {
-    String stem = "chr~{chromosome}" + (if defined(index_file) then ".part~{chunk_index}" else "")
-    File subset_vcf = stem + ".subset.vcf.gz"
-    File selected_samples = stem + ".selected.txt"
-    File qc = stem + ".qc.tsv"
+    # Terra plans each upload from task inputs before other outputs are available.
+    File subset_vcf = if defined(index_file) then "chr~{chromosome}.part~{chunk_index}.subset.vcf.gz" else "chr~{chromosome}.subset.vcf.gz"
+    File selected_samples = if defined(index_file) then "chr~{chromosome}.part~{chunk_index}.selected.txt" else "chr~{chromosome}.selected.txt"
+    File qc = if defined(index_file) then "chr~{chromosome}.part~{chunk_index}.qc.tsv" else "chr~{chromosome}.qc.tsv"
   }
 
   runtime {

@@ -131,6 +131,22 @@ These are local regression tests, not a complete Terra execution. This correctio
 must still be checked in a user-approved Terra run. Do not claim it was tested
 on Terra based only on MiniWDL, Womtool, or container tests.
 
+## Phased VCF output upload failure
+
+The first chromosome 22 window had no sites. The extraction script wrote
+`chr22.part0.qc.tsv`, but Terra tried to upload `.qc.tsv`. The upload failed.
+The same filename error also affected windows with sites and whole chromosomes.
+
+The WDL used a `String stem` output to build three `File` outputs. With only
+task inputs available, Cromwell evaluated the filename prefix as an empty
+string. Each file now gets its name directly from the task inputs.
+
+The [Cromwell test](../tests/genotype/test_phased_vcf_wom_render.scala)
+uses `evaluateFiles` to check the upload paths before execution. The
+[task tests](../tests/genotype/test_phased_vcf_to_plink.py) check that the
+command writes the expected files. In a Terra run, check the task status
+after upload. The script prints `progress=100%` before upload starts.
+
 ## Cromwell source references
 
 - [Identifier lookup maps incoming File values](https://github.com/broadinstitute/cromwell/blob/87/wdl/transforms/new-base/src/main/scala/wdl/transforms/base/linking/expression/values/LookupEvaluators.scala)
