@@ -1,5 +1,10 @@
 {
   "PhasedVcfToPlink.manifest": "gs://example-bucket/genotypes/PhasedVcfToPlink.manifest.tsv",
   "PhasedVcfToPlink.sample_list": "gs://example-bucket/genotypes/PhasedVcfToPlink.samples.txt",
-  "PhasedVcfToPlink.output_prefix": "RNA.v9"
+  "PhasedVcfToPlink.output_prefix": "RNA.v9",
+  "PhasedVcfToPlink.chunk_size_mb": 10,
+  "PhasedVcfToPlink.extraction_cpu": 2,
+  "PhasedVcfToPlink.extraction_memory_gb": 4,
+  "PhasedVcfToPlink.extraction_extra_disk_gb": 20,
+  "PhasedVcfToPlink.extraction_preemptible": 0
 }

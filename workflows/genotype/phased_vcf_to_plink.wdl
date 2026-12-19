@@ -11,6 +11,10 @@ workflow PhasedVcfToPlink {
     Boolean stream_gcs = true
     Int chunk_size_mb = 10
     String billing_project = ""
+    Int extraction_cpu = 2
+    Int extraction_memory_gb = 4
+    Int extraction_extra_disk_gb = 20
+    Int extraction_preemptible = 0
     Int threads = 4
     Int extra_disk_gb = 100
   }
@@ -23,6 +27,8 @@ workflow PhasedVcfToPlink {
       output_prefix = output_prefix,
       include_thresholds_in_prefix = include_thresholds_in_prefix,
       min_mac = min_mac, min_maf = min_maf,
+      extraction_cpu = extraction_cpu, extraction_memory_gb = extraction_memory_gb,
+      extraction_extra_disk_gb = extraction_extra_disk_gb, extraction_preemptible = extraction_preemptible,
       threads = threads, extra_disk_gb = extra_disk_gb, chunk_size_mb = chunk_size_mb
   }
 
@@ -73,7 +79,8 @@ workflow PhasedVcfToPlink {
           chunk_count = chunk_count, chunk_size_mb = chunk_size_mb,
           sample_list = ValidateInputs.samples, billing_project = billing_project,
           min_mac = min_mac, min_maf = min_maf,
-          threads = threads, extra_disk_gb = extra_disk_gb
+          threads = extraction_cpu, memory_gb = extraction_memory_gb,
+          extra_disk_gb = extraction_extra_disk_gb, preemptible_attempts = extraction_preemptible
       }
     }
     if (indexed) {
@@ -124,7 +131,12 @@ workflow PhasedVcfToPlink {
     billing_project: "Optional Google Cloud project ID for Requester Pays index checks and VCF reads."
     min_mac: "Minimum minor allele count in called subset genotypes. At least 1."
     min_maf: "Minimum minor allele frequency in called subset genotypes, from 0 to 0.5."
-    extra_disk_gb: "Additional scratch space per chromosome task, beyond its localized input files."
+    extraction_cpu: "vCPUs per VCF extraction task. Use a positive integer."
+    extraction_memory_gb: "RAM in GiB per VCF extraction task. Use a positive integer."
+    extraction_extra_disk_gb: "Extra SSD space in GB per VCF extraction task, in addition to localized inputs."
+    extraction_preemptible: "Number of preemptible attempts per extraction task before switching to a standard VM. Zero uses standard VMs only."
+    threads: "vCPUs and threads for PLINK 2 only. Use extraction_cpu for VCF extraction."
+    extra_disk_gb: "Additional SSD space in GB for gather and PLINK 2. Use extraction_extra_disk_gb for VCF extraction."
   }
 }
 
@@ -139,6 +151,10 @@ task ValidateInputs {
     Boolean include_thresholds_in_prefix
     Int min_mac
     Float min_maf
+    Int extraction_cpu
+    Int extraction_memory_gb
+    Int extraction_extra_disk_gb
+    Int extraction_preemptible
     Int threads
     Int extra_disk_gb
   }
@@ -171,6 +187,8 @@ task ValidateInputs {
     python3 - "${options[@]}" \
       ~{true="--include-thresholds-in-prefix" false="" include_thresholds_in_prefix} \
       --min-mac ~{min_mac} --min-maf ~{min_maf} \
+      --extraction-cpu ~{extraction_cpu} --extraction-memory-gb ~{extraction_memory_gb} \
+      --extraction-extra-disk-gb ~{extraction_extra_disk_gb} --extraction-preemptible ~{extraction_preemptible} \
       --chunk-size-mb ~{chunk_size_mb} --threads ~{threads} --extra-disk-gb ~{extra_disk_gb} <<'PY'
     import argparse
     from contextlib import closing
@@ -194,6 +212,10 @@ task ValidateInputs {
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--chunk-size-mb", type=int, required=True)
     parser.add_argument("--extra-disk-gb", type=int, required=True)
+    parser.add_argument("--extraction-cpu", type=int, required=True)
+    parser.add_argument("--extraction-memory-gb", type=int, required=True)
+    parser.add_argument("--extraction-extra-disk-gb", type=int, required=True)
+    parser.add_argument("--extraction-preemptible", type=int, required=True)
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", args.output_prefix):
         raise ValueError("Use 1 to 128 characters for output_prefix. Start with a letter or digit. "
@@ -204,6 +226,11 @@ task ValidateInputs {
         raise ValueError("chunk_size_mb must be zero or positive.")
     if args.threads < 1 or args.extra_disk_gb < 1:
         raise ValueError("threads and extra_disk_gb must be positive.")
+    for name in ("extraction_cpu", "extraction_memory_gb", "extraction_extra_disk_gb"):
+        if getattr(args, name) < 1:
+            raise ValueError(f"{name} must be positive.")
+    if args.extraction_preemptible < 0:
+        raise ValueError("extraction_preemptible must be zero or positive.")
 
     # Use one name for every chromosome and both reports. Keep small MAF values in decimal form.
     prefix = args.output_prefix
@@ -427,7 +454,9 @@ task SubsetPhasedVcf {
     Int min_mac
     Float min_maf
     Int threads
+    Int memory_gb
     Int extra_disk_gb
+    Int preemptible_attempts
   }
 
   parameter_meta {
@@ -437,6 +466,7 @@ task SubsetPhasedVcf {
   command <<<
     set -euo pipefail
     echo "stage=SubsetPhasedVcf start_time=$(date -u +%FT%TZ) dimensions=chr~{chromosome}"
+    echo "stage=SubsetPhasedVcf requested_cpu=~{threads} memory_gib=~{memory_gb} extra_disk_gb=~{extra_disk_gb} preemptible_attempts=~{preemptible_attempts}"
     remote='~{sub(select_first([stream_vcf, ""]), "'", "'\"'\"'")}'
     local_vcf='~{sub(select_first([vcf, ""]), "'", "'\"'\"'")}'
     index='~{sub(select_first([index_file, ""]), "'", "'\"'\"'")}'
@@ -944,7 +974,8 @@ task SubsetPhasedVcf {
     # WhatsHap 2.8 supplies pysam and NumPy.
     docker: "quay.io/biocontainers/whatshap@sha256:3dbf3142d8edbacf377592f2200be7b6afea0168ef424af76b7b94331fafb7a6"
     cpu: threads
-    memory: "16 GiB"
+    memory: "~{memory_gb} GiB"
+    preemptible: preemptible_attempts
     # Only the full-localization input contributes the source size to the disk request.
     disks: "local-disk ~{ceil(size(vcf, 'GB') + size(sample_list, 'GB') + size(index_file, 'GB')) + extra_disk_gb} SSD"
   }
